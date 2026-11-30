@@ -1568,10 +1568,24 @@ class OfflineTrainingGroup(BaseModel):
     action_dim: int = Field(gt=0)
 
 
+class OfflineCollectionContract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    episode_time_steps: int = Field(gt=0)
+    seconds_per_time_step: int = Field(gt=0)
+    episodes_per_seed: int = Field(gt=0)
+    behaviour_policy: str = Field(min_length=1)
+    reward_function: str = Field(min_length=1)
+
+
 class OfflineTrainingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_path: str = Field(min_length=1)
     parameters: Dict[str, Any] = Field(default_factory=dict)
+    collection_contract: Optional[OfflineCollectionContract] = None
+    time_limit_transitions_by_seed: Dict[int, Annotated[int, Field(gt=0)]] = Field(
+        default_factory=dict
+    )
+    policy_scope: Literal["cohort", "member"] = "cohort"
     groups: Optional[List[OfflineTrainingGroup]] = None
     train_data_seeds: Optional[List[int]] = Field(default=None, min_length=1)
     val_seeds: Optional[List[int]] = Field(default=None, min_length=1)
@@ -1589,6 +1603,8 @@ class OfflineTrainingConfig(BaseModel):
                 raise ValueError(
                     "Explicit training and validation data seeds must be disjoint and nonempty"
                 )
+        if self.policy_scope == "member" and self.groups:
+            raise ValueError("Per-member training discovers named members from its transition data")
         if self.groups and len({(g.obs_dim, g.action_dim) for g in self.groups}) != len(
             self.groups
         ):
@@ -1612,7 +1628,7 @@ class OfflineAgentHyperparameters(BaseModel):
 class OfflineAgentStageConfig(BaseModel):
     """Offline optimization followed by the shared simulation/evaluation lifecycle."""
 
-    algorithm: Literal["BCAgent", "IQLAgent", "IQLEntityAgent", "CQLEntityAgent"]
+    algorithm: Literal["BCAgent", "IQLAgent", "BCEntityAgent", "IQLEntityAgent", "CQLEntityAgent"]
     count: Literal[1] = 1
     frozen: Literal[True] = True
     hyperparameters: OfflineAgentHyperparameters
@@ -1627,6 +1643,9 @@ class OfflineAgentStageConfig(BaseModel):
                 value is not None
                 for value in (
                     training.groups,
+                    training.collection_contract,
+                    training.time_limit_transitions_by_seed or None,
+                    True if training.policy_scope == "member" else None,
                     training.train_data_seeds,
                     training.val_seeds,
                     training.optimizer_seeds,

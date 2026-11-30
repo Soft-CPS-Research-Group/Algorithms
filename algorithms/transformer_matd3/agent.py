@@ -1771,12 +1771,42 @@ class AgentTransformerMATD3(BaseAgent):
         torch.save(payload, path)
         return str(path)
 
-    def load_checkpoint(self, checkpoint_path: str) -> None:
+    def _bind_recorded_inference_layout(self, payload):
+        """Recover frozen actors at an earlier, explicitly recorded evaluation layout."""
+        if not isinstance(payload, Mapping) or payload.get("checkpoint_mode") != "inference":
+            return payload
+        if not self.frozen or payload.get("building_names") != [
+            state.building_id for state in self._per_building
+        ]:
+            return payload  # The ordinary loader reports the incompatible mode or identity.
+        saved = tuple(payload.get(f"layout_signature_{i}") for i in range(len(self._per_building)))
+        if saved == self._layout_signature:
+            return payload
+        contracts = self._validate_checkpoint_action_contracts(
+            payload.get("signature_action_contracts"),
+            expected_signatures={saved, self._layout_signature},
+        )
+        rebound = dict(payload)
+        for i, (names, low, high) in enumerate(contracts[saved]):
+            bounds = payload.get(f"action_bounds_{i}")
+            if (payload.get(f"action_names_{i}") != names or not isinstance(bounds, tuple)
+                    or len(bounds) != 2 or not np.array_equal(bounds[0], low)
+                    or not np.array_equal(bounds[1], high)):
+                raise ValueError(f"Checkpoint actions differ from the saved contract for building {i}")
+            new_names, new_low, new_high = contracts[self._layout_signature][i]
+            rebound[f"layout_signature_{i}"] = self._layout_signature[i]
+            rebound[f"action_names_{i}"] = new_names
+            rebound[f"action_bounds_{i}"] = (new_low, new_high)
+        return rebound
+
+    def load_checkpoint(self, checkpoint_path: str, *, recorded_layout: bool = False) -> None:
         self._require_attached()
         path = Path(checkpoint_path)
         if not path.exists():
             raise FileNotFoundError(f"checkpoint file not found: {path}")
         payload = torch.load(path, map_location=self.device, weights_only=False)
+        if recorded_layout:
+            payload = self._bind_recorded_inference_layout(payload)
         prepared_replay, prepared_action_contracts = (
             self._validate_checkpoint_payload(payload)
         )

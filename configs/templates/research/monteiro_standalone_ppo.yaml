@@ -44,7 +44,11 @@ evaluation:
   episodes: 1
 checkpointing:
   resume_training: true
-  checkpoint_local_path: /data/models/monteiro/ppo
+  restore_optimizers: false
+  restore_replay_buffer: false
+  restore_exploration_state: false
+  restore_reward_normalizer: false
+  checkpoint_local_path: ./artifacts/frozen_ppo/annual_v1/seed789
 pipeline:
 - algorithm: PPO
   count: 17

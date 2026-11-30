@@ -433,3 +433,80 @@ def test_offline_preflight_requires_the_held_out_seed(tmp_path):
     }}}
     with pytest.raises(ValueError, match="validation seed"):
         validate_offline_cohort(stage, None)
+
+
+def test_shards_keep_members_and_bootstrap_at_time_limits(tmp_path):
+    for seed in (22, 23):
+        for shard in ('winter', 'summer'):
+            df = _make_synthetic_df(seed=seed, n_steps=3, groups=[(4, 1), (4, 1)])
+            df['building_id'] = df.agent_idx.map({0: 'A', 1: 'B'})
+            df['terminated'] = (df.timestep == 1).astype(int)
+            df['reward'] = df.agent_idx + 1
+            _write_parquet(df, tmp_path / f'seed_{seed}_{shard}.parquet')
+    train, val, *_ = load_entity_dataset(
+        tmp_path, obs_dim=4, action_dim=1, building_id='B', train_data_seeds=[22], val_seeds=[23],
+    )
+    for split in (train, val):
+        assert len(split) == 6
+        np.testing.assert_array_equal(split._rewards, [2] * 6)
+        np.testing.assert_array_equal(split._dones, [0, 1, 0, 0, 1, 0])
+
+
+def test_archived_softcps_time_window_keeps_next_value_and_early_terminals(tmp_path):
+    for seed in (22, 23):
+        df = _make_synthetic_df(seed=seed, n_steps=3, groups=[(4, 1)])
+        df['terminated'] = (df.timestep >= 1).astype(int)
+        df['truncated'] = 0
+        _write_parquet(df, tmp_path / f'seed_{seed}.parquet')
+    train, val, *_ = load_entity_dataset(
+        tmp_path, obs_dim=4, action_dim=1, train_data_seeds=[22], val_seeds=[23],
+        time_limits={22: 3, 23: 3},
+    )
+    for split in (train, val):
+        np.testing.assert_array_equal(split._dones, [0, 1, 0])
+
+
+@pytest.mark.parametrize('method', ['IQLEntityAgent', 'BCEntityAgent'])
+def test_private_policies_follow_building_identity_on_reload(tmp_path, method):
+    from algorithms.registry import agent_spec, import_symbol
+
+    cls = import_symbol(agent_spec(method).implementation)
+    for seed in (22, 31):
+        df = _make_synthetic_df(seed=seed, n_steps=5, groups=[(4, 1), (4, 1)])
+        df['building_id'] = df.agent_idx.map({0: 'Home/A', 1: 'Home/B'})
+        _write_parquet(df, tmp_path / f'seed_{seed}.parquet')
+    parameters = {'hidden_layers': [4], 'batch_size': 2, 'device': 'cpu'}
+    parameters.update({'epochs': 1} if method == 'BCEntityAgent' else {'gradient_steps': 1})
+    job = cls({'algorithm': {'hyperparameters': {'offline_training': {
+        'dataset_path': str(tmp_path), 'policy_scope': 'member', 'train_data_seeds': [22],
+        'val_seeds': [31], 'optimizer_seeds': [11, 12], 'parameters': parameters,
+    }}}})
+    models = tmp_path / 'models'
+    job.prepare_training(models)
+    agent = cls.from_model_dir(models)
+    names = [f'obs_feat_{i}' for i in range(4)]
+    def bind(members):
+        agent.attach_environment(observation_names=[names] * 2, action_names=[['act_0']] * 2,
+                                 action_space=[], observation_space=[], metadata={'building_names': members})
+        return agent.predict([np.ones(4)] * 2, deterministic=True)
+    before = bind(['Home/A', 'Home/B'])
+    assert bind(['Home/B', 'Home/A']) == before[::-1]
+    with pytest.raises(ValueError, match='no policy'):
+        bind(['New', 'Home/B'])
+    assert agent.predict([np.ones(4)] * 2, deterministic=True) == before[::-1]
+    bundle = tmp_path / 'bundle'
+    agent.export_artifacts(str(bundle))
+    exported = cls.from_model_dir(bundle)
+    assert set(exported._policy_map) == {(4, 1, 'Home/A'), (4, 1, 'Home/B')}
+
+
+def test_annual_recipe_rejects_short_collection_before_reading_parquets(tmp_path):
+    import json
+    from algorithms.agents.environment_validation import validate_offline_cohort
+
+    (tmp_path / "manifest.json").write_text(json.dumps({"episode_time_steps": 5760}))
+    stage = {"hyperparameters": {"offline_training": {
+        "dataset_path": str(tmp_path), "collection_contract": {"episode_time_steps": 35040},
+    }}}
+    with pytest.raises(ValueError, match="5760.*35040"):
+        validate_offline_cohort(stage, None)

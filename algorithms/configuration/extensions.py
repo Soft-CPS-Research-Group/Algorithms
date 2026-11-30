@@ -93,6 +93,7 @@ class ActorParameters(TypedDict, total=False):
     initial_exploration_training_start_step: int
     initial_log_std: float
     local_action_safety_allow_discretionary_deferrable_start: bool
+    local_action_safety_allow_ev_service_target_to_use_reserved_headroom: bool
     local_action_safety_enabled: bool
     local_action_safety_ev_minimum_mode: str
     local_action_safety_fail_on_infeasible: bool
@@ -345,6 +346,7 @@ PARAMETER_KEYS = {
             "gamma",
             "initial_exploration_strategy",
             "initial_exploration_training_start_step",
+            "local_action_safety_allow_ev_service_target_to_use_reserved_headroom",
             "local_action_safety_allow_discretionary_deferrable_start",
             "local_action_safety_enabled",
             "local_action_safety_ev_minimum_mode",

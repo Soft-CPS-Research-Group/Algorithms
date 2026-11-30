@@ -35,15 +35,40 @@ def validate_transformer_layout(stage, wrapper):
 def validate_offline_cohort(stage, wrapper):
     from pathlib import Path
 
-    from algorithms.offline_rl.entity_dataset import select_entity_seed_files
+    from algorithms.offline_rl.entity_dataset import (
+        member_training_groups,
+        select_entity_seed_files,
+        validate_collection_contract,
+    )
 
     training = stage["hyperparameters"].get("offline_training")
     if training:
-        select_entity_seed_files(
-            Path(training["dataset_path"]).expanduser(),
+        source = Path(training["dataset_path"]).expanduser()
+        simulator = getattr(wrapper, "config", {}).get("simulator", {})
+        validate_collection_contract(
+            source, training.get("collection_contract"), simulator.get("dataset_path")
+        )
+        files = select_entity_seed_files(
+            source,
             training.get("train_data_seeds"),
             training.get("val_seeds"),
         )
+        if training.get("policy_scope") == "member":
+            from algorithms.runtime.simulator import _resolve_agent_observation_dimensions
+
+            groups = member_training_groups(files)
+            available = {
+                (group["building_id"], group["obs_dim"], group["action_dim"]) for group in groups
+            }
+            live = zip(
+                wrapper._resolve_building_names() or (),
+                _resolve_agent_observation_dimensions(wrapper, stage["algorithm"]),
+                wrapper.action_dimension,
+                strict=True,
+            )
+            missing = {key for key in live if key[2] > 0} - available
+            if missing:
+                raise ValueError(f"No per-member training data for {sorted(missing)}")
 
 
 def validate_timarl(stage, wrapper):

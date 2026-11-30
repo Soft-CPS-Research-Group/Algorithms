@@ -72,6 +72,7 @@ class CQLTrainingConfig(IQLTrainingConfig):
 
 OFFLINE_SETTINGS = {
     "BCAgent": BCTrainingConfig,
+    "BCEntityAgent": BCTrainingConfig,
     "IQLAgent": IQLTrainingConfig,
     "IQLEntityAgent": IQLTrainingConfig,
     "CQLEntityAgent": CQLTrainingConfig,

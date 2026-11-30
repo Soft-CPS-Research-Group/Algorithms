@@ -204,7 +204,8 @@ class _StreamingParquetWriter:
     reused for later batches. A new column signals a change to the static layout.
     """
 
-    def __init__(self, path: Path, compression: str = "snappy") -> None:
+    def __init__(self, path: Path, compression: str = "snappy", *, protocol: dict | None = None) -> None:
+        self._protocol = protocol
         self._path = path
         self._compression = compression
         self._writer: Optional[pq.ParquetWriter] = None
@@ -219,6 +220,11 @@ class _StreamingParquetWriter:
 
         if self._writer is None:
             self._schema = table.schema
+            if self._protocol is not None:
+                self._schema = self._schema.with_metadata({
+                    **(self._schema.metadata or {}),
+                    b"collection_protocol": json.dumps(self._protocol, sort_keys=True).encode(),
+                })
             self._path.parent.mkdir(parents=True, exist_ok=True)
             self._writer = pq.ParquetWriter(
                 str(self._path), schema=self._schema, compression=self._compression
@@ -339,6 +345,7 @@ def collect_episode(
         next_raw_obs_list, _, _ = adapter.to_agent_observations(next_obs_payload)
         next_enc_obs_list, _, _ = adapter.to_agent_encoded_observations(next_obs_payload)
 
+        at_time_limit = step + 1 == episode_steps - 1
         for agent_idx in range(n_agents):
             obs_agent = enc_obs_list[agent_idx]
             next_obs_agent = next_enc_obs_list[agent_idx]
@@ -350,11 +357,12 @@ def collect_episode(
                 "episode": int(episode_idx),
                 "timestep": int(step),
                 "agent_idx": int(agent_idx),
+                "building_id": str(env.buildings[agent_idx].name),
                 "obs_dim": int(len(obs_agent)),
                 "action_dim": int(len(act_agent)),
                 "reward": float(rewards[agent_idx]),
-                "terminated": int(bool(terminated)),
-                "truncated": int(bool(truncated)),
+                "terminated": int(terminated and not at_time_limit),
+                "truncated": int(truncated or (terminated and at_time_limit)),
             }
             for name, val in zip(o_names, obs_agent, strict=True):
                 row[_obs_col(name)] = float(val)
@@ -556,6 +564,7 @@ def write_manifest(
         "seeds": [int(s) for s in seeds],
         "episodes_per_seed": int(episodes_per_seed),
         "episode_time_steps": int(episode_steps),
+        "seconds_per_time_step": int(json.loads(Path(schema_path).read_text()).get("seconds_per_time_step", 3600)),
         "n_agents": 17,
         "agent_groups": agent_groups,
         "n_rows_total": int(n_rows_total),
@@ -670,22 +679,31 @@ def main(argv: List[str] | None = None) -> int:
     schema_hash = hashlib.sha256(Path(args.schema).read_bytes()).hexdigest()[:16]
     collect_done_path = out_dir / ".collect.done"
     manifest_path = out_dir / "manifest.json"
-    if args.skip_existing and collect_done_path.exists() and not args.smoke:
-        manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
-        requested = {
-            "schema_hash": schema_hash,
-            "episodes_per_seed": episodes_per_seed,
-            "episode_time_steps": episode_steps,
-            "seeds": sorted(seeds),
-        }
-        if manifest.get("seeds") is not None:
-            manifest["seeds"] = sorted(manifest["seeds"])
-        if any(manifest.get(key) != value for key, value in requested.items()):
-            raise ValueError(
-                "Existing collection has a different protocol. "
-                "Choose a separate output directory or use --no-skip-existing."
-            )
-        if all((out_dir / f"seed_{seed}.parquet").is_file() for seed in seeds):
+    protocol = {
+        "schema_hash": schema_hash,
+        "episodes_per_seed": episodes_per_seed,
+        "episode_time_steps": episode_steps,
+        "offline": args.offline,
+        "columns_version": 2,  # includes the stable building ID
+    }
+    if args.skip_existing and not args.smoke:
+        manifest = {}
+        if collect_done_path.exists():
+            manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+            if (any(manifest.get(k) != protocol[k] for k in ("schema_hash", "episodes_per_seed", "episode_time_steps"))
+                    or sorted(manifest.get("seeds", [])) != sorted(seeds)):
+                raise ValueError("Existing collection has a different protocol. Choose a separate output directory or use --no-skip-existing.")
+        for seed in seeds:
+            path = out_dir / f"seed_{seed}.parquet"
+            if path.exists():
+                metadata = pq.read_schema(path).metadata or {}
+                stored = json.loads(metadata.get(b"collection_protocol", b"null"))
+                # Completed legacy collections predate footer metadata. Their manifest
+                # declares the schema, duration, seed list and individual filenames.
+                legacy_file = stored is None and manifest.get("seed_files", {}).get(str(seed)) == path.name
+                if not legacy_file and stored != dict(protocol, seed=seed):
+                    raise ValueError(f"{path} has no matching collection protocol. Choose a separate output directory or use --no-skip-existing.")
+        if collect_done_path.exists() and all((out_dir / f"seed_{seed}.parquet").is_file() for seed in seeds):
             print(f"[collect] requested collection already complete at {out_dir}", flush=True)
             return 0
     collect_done_path.unlink(missing_ok=True)
@@ -721,7 +739,7 @@ def main(argv: List[str] | None = None) -> int:
         # Use streaming writer to avoid OOM on wide-sparse DataFrames
         with tempfile.TemporaryDirectory(dir=out_dir, prefix=".collect-") as staging:
             pending = Path(staging) / seed_path.name
-            streaming_writer = _StreamingParquetWriter(pending)
+            streaming_writer = _StreamingParquetWriter(pending, protocol=dict(protocol, seed=seed))
             try:
                 for ep in range(episodes_per_seed):
                     start_step = ep * episode_steps

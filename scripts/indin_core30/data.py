@@ -283,6 +283,7 @@ def collect_window(config: dict, window: dict, *, policy_name: str, output: Path
             physical = capture.last
             next_raw, _, _ = adapter.to_agent_observations(next_payload)
             next_encoded, _, _ = adapter.to_agent_encoded_observations(next_payload)
+            at_time_limit = collected + 1 == count
             for i, (obs, nxt, action) in enumerate(zip(encoded, next_encoded, submitted)):
                 if len(obs) != len(names[i]) or len(nxt) != len(names[i]):
                     raise ValueError("Encoded observation layout changed inside a static episode")
@@ -296,7 +297,7 @@ def collect_window(config: dict, window: dict, *, policy_name: str, output: Path
                     "building_id": str(env.buildings[i].name),
                     "obs_dim": len(obs), "action_dim": len(action),
                     "reward": float(reward[i]), "base_reward": float(reward[i]),
-                    "terminated": int(bool(terminated)), "truncated": int(bool(truncated)),
+                    "terminated": int(terminated and not at_time_limit), "truncated": int(truncated or (terminated and at_time_limit)),
                     **{key: value for key, value in physical.items()
                        if key not in {"components", "community_components", "building_net_energy_kwh"}},
                     "building_net_energy_kwh": physical["building_net_energy_kwh"][i],

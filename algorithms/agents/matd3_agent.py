@@ -85,6 +85,9 @@ class MATD3(MADDPG):
         self._joint_local_action_safety_protect_ev_service_target = bool(
             exploration_cfg.get("local_action_safety_protect_ev_service_target", False)
         )
+        self._allow_ev_service_target_to_use_reserved_headroom = bool(
+            exploration_cfg.get("local_action_safety_allow_ev_service_target_to_use_reserved_headroom", False)
+        )
         self._joint_local_action_safety_allow_discretionary_deferrable_start = bool(
             exploration_cfg.get(
                 "local_action_safety_allow_discretionary_deferrable_start",
@@ -170,6 +173,9 @@ class MATD3(MADDPG):
                             ),
                             protect_ev_service_target=(
                                 self._joint_local_action_safety_protect_ev_service_target
+                            ),
+                            allow_ev_service_target_to_use_reserved_headroom=(
+                                self._allow_ev_service_target_to_use_reserved_headroom
                             ),
                             protect_deferrable_must_start=(
                                 self._joint_local_action_safety_protect_deferrable_must_start

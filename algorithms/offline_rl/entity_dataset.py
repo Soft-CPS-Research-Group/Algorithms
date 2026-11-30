@@ -33,6 +33,8 @@ Usage example
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from functools import cache, partial
 from pathlib import Path
@@ -125,7 +127,7 @@ class EntityOfflineDataset(Dataset):
     next_obs:
         Float32 tensor ``(N, obs_dim)``.
     dones:
-        Float32 tensor ``(N,)``.  1.0 if terminal OR truncated.
+        Float32 tensor ``(N,)``.  1.0 on termination. A time-limit truncation still bootstraps.
     """
 
     def __init__(
@@ -179,6 +181,7 @@ def _discover_group_cols_from_schema(
     *,
     obs_dim: int,
     action_dim: int,
+    building_id: Optional[str] = None,
 ) -> Tuple[List[str], List[str]]:
     """Identify the named cohort even when its members are in later row groups."""
     for path in parquet_files:
@@ -187,8 +190,11 @@ def _discover_group_cols_from_schema(
         features = sorted(c for c in columns if c.startswith(OBS_PREFIX))
         actions = sorted(c for c in columns if c.startswith(ACTION_PREFIX))
         for index in range(parquet.num_row_groups):
-            dims = parquet.read_row_group(index, columns=["obs_dim", "action_dim"]).to_pandas()
+            keys = ["obs_dim", "action_dim"] + (["building_id"] if building_id is not None else [])
+            dims = parquet.read_row_group(index, columns=keys).to_pandas()
             matching = (dims["obs_dim"] == obs_dim) & (dims["action_dim"] == action_dim)
+            if building_id is not None:
+                matching &= dims["building_id"].eq(building_id)
             if not matching.any():
                 continue
             frame = parquet.read_row_group(index, columns=features + actions).to_pandas()
@@ -208,12 +214,40 @@ CohortSplit = Tuple[EntityOfflineDataset, EntityOfflineDataset, AgentGroupSpec, 
 def cohort_dataset_loader(
     data_dir: Path, obs_dim: int, action_dim: int,
     train_data_seeds: Optional[Sequence[int]], val_seeds: Optional[Sequence[int]],
+    building_id: Optional[str] = None, time_limits: dict[int, int] | None = None,
 ) -> Callable[[], CohortSplit]:
     """Read and standardise once per cohort, on the first optimiser seed that needs it."""
     return cache(partial(
         load_entity_dataset, data_dir, obs_dim=obs_dim, action_dim=action_dim,
-        train_data_seeds=train_data_seeds, val_seeds=val_seeds, standardise=True,
+        train_data_seeds=train_data_seeds, val_seeds=val_seeds, standardise=True, building_id=building_id, time_limits=time_limits,
     ))
+
+
+def _file_seed(path: Path) -> int:
+    # Core-30 splits a seed by collection policy and time window.
+    seed = path.stem.split("_", 2)[1]
+    if not seed.isdecimal():
+        raise ValueError(f"Expected seed_<number>[_<shard>].parquet, got {path.name}")
+    return int(seed)
+
+
+def validate_collection_contract(data_dir: Path, expected: dict | None, schema_path=None) -> None:
+    if not expected:
+        return
+    path = data_dir / "manifest.json"
+    if not path.is_file():
+        raise ValueError(f"Missing collection manifest for the requested protocol: {path}")
+    actual = json.loads(path.read_text())
+    # Earlier manifests identify the schema by digest but omit its time resolution.
+    if "seconds_per_time_step" not in actual and schema_path and Path(schema_path).is_file():
+        source = Path(schema_path).read_bytes()
+        if hashlib.sha256(source).hexdigest()[:16] == actual.get("schema_hash"):
+            actual["seconds_per_time_step"] = json.loads(source).get("seconds_per_time_step", 3600)
+    for key, value in expected.items():
+        if actual.get(key) != value:
+            raise ValueError(
+                f"Collection {path} declares {key}={actual.get(key)!r}, expected {value!r}"
+            )
 
 
 def select_entity_seed_files(
@@ -226,18 +260,37 @@ def select_entity_seed_files(
     if not parquet_files:
         raise FileNotFoundError(f"No seed_*.parquet files found in {data_dir}")
 
-    files_by_seed = {int(path.stem.removeprefix("seed_")): path for path in parquet_files}
-    if val_seeds and set(val_seeds).difference(files_by_seed):
+    available = {_file_seed(path) for path in parquet_files}
+    if val_seeds and set(val_seeds).difference(available):
         raise ValueError("Missing parquet for a requested validation seed")
     if train_data_seeds is not None:
         if not train_data_seeds or not val_seeds or set(train_data_seeds).intersection(val_seeds):
             raise ValueError("Explicit training and validation seeds must be disjoint and nonempty")
         selected = set(train_data_seeds).union(val_seeds)
-        if selected.difference(files_by_seed):
-            raise ValueError(f"Missing seed parquets: {sorted(selected.difference(files_by_seed))}")
-        parquet_files = [files_by_seed[seed] for seed in sorted(selected)]
+        if selected.difference(available):
+            raise ValueError(f"Missing seed parquets: {sorted(selected.difference(available))}")
+        parquet_files = [path for path in parquet_files if _file_seed(path) in selected]
 
     return parquet_files
+
+
+def member_training_groups(files: Sequence[Path]) -> list[dict]:
+    """Discover stable member IDs from collection records, independently of row order."""
+    groups = {}
+    for path in files:
+        table = pq.ParquetFile(path)
+        if "building_id" not in table.schema_arrow.names:
+            raise ValueError(f"Per-member training requires a building_id column in {path}")
+        keys = table.read(columns=["building_id", "obs_dim", "action_dim"]).to_pandas().drop_duplicates()
+        for member, obs, act in keys.itertuples(index=False, name=None):
+            if not isinstance(member, str) or not member:
+                raise ValueError(f"Missing building_id in {path}")
+            if act > 0 and groups.setdefault(member, (int(obs), int(act))) != (obs, act):
+                raise ValueError(f"Inconsistent dimensions for member {member} in {path}")
+    if not groups:
+        raise ValueError("No controllable members in the offline dataset")
+    return [dict(building_id=member, obs_dim=obs, action_dim=act)
+            for member, (obs, act) in sorted(groups.items())]
 
 
 def load_entity_dataset(
@@ -247,6 +300,8 @@ def load_entity_dataset(
     action_dim: int,
     val_seeds: Optional[Sequence[int]] = None,
     train_data_seeds: Optional[Sequence[int]] = None,
+    building_id: Optional[str] = None,
+    time_limits: dict[int, int] | None = None,
     reward_scale: float = 1.0,
     standardise: bool = True,
     device: str = "cpu",
@@ -275,27 +330,44 @@ def load_entity_dataset(
     # A dimensional match is insufficient when different seeds have different devices.
     cohort_columns = None
     dfs = []
-    all_seeds = [int(path.stem.removeprefix("seed_")) for path in parquet_files]
+    all_seeds = [_file_seed(path) for path in parquet_files]
+    found_seeds: set[int] = set()
     filters = [("obs_dim", "=", obs_dim), ("action_dim", "=", action_dim)]
+    if building_id is not None:
+        filters.append(("building_id", "=", building_id))
     for seed, path in zip(all_seeds, parquet_files):
         size = pq.read_table(path, columns=["obs_dim"], filters=filters).num_rows
         if not size:
-            if train_data_seeds is not None or seed in (val_seeds or []):
-                raise ValueError(f"No rows for group ({obs_dim}, {action_dim}) in {path}")
             continue
-        columns = _discover_group_cols_from_schema([path], obs_dim=obs_dim, action_dim=action_dim)
+        found_seeds.add(seed)
+        columns = _discover_group_cols_from_schema([path], obs_dim=obs_dim, action_dim=action_dim, building_id=building_id)
         if cohort_columns is not None and columns != cohort_columns:
             raise ValueError(f"Named cohort layout differs in {path}")
         cohort_columns = columns
         obs_cols, act_cols = columns
         next_obs_cols = [NEXT_OBS_PREFIX + c[len(OBS_PREFIX):] for c in obs_cols]
         meta = ["seed", "reward", "terminated", "truncated"]
+        horizon = (time_limits or {}).get(seed)
+        if horizon is not None:
+            meta.append("timestep")
         frame = pq.read_table(path, columns=meta + obs_cols + act_cols + next_obs_cols,
                               filters=filters).to_pandas()
         if not frame["seed"].eq(seed).all():
             raise ValueError(f"Transition seed differs from parquet filename: {path}")
+        if horizon is not None:
+            # SoftCPS 2.2 reports the last step of a time window as terminated.
+            # Ordinary early terminals keep their mask. Never bootstrap into a new episode.
+            cutoff = frame["timestep"].eq(horizon - 1)
+            if not frame["timestep"].between(0, horizon - 1).all():
+                raise ValueError(f"{path} does not match the declared {horizon}-transition window")
+            if frame.loc[cutoff, next_obs_cols].isna().all(axis=1).any():
+                raise ValueError(f"Missing next observation at the time limit in {path}")
+            frame.loc[cutoff, "terminated"] = 0
         dfs.append(frame)
 
+    missing = (set(train_data_seeds or ()) | set(val_seeds or ())) - found_seeds
+    if missing:
+        raise ValueError(f"No rows for group ({obs_dim}, {action_dim}), member {building_id}, seeds {sorted(missing)}")
     if not dfs:
         raise ValueError(f"No rows for group ({obs_dim}, {action_dim}) in {data_dir}")
     combined = pd.concat(dfs, ignore_index=True)
@@ -337,19 +409,13 @@ def load_entity_dataset(
     train_acts = _to_array(train_df, act_cols)
     train_rewards = train_df["reward"].to_numpy(dtype=np.float32) * float(reward_scale)
     train_next_obs = _to_array(train_df, next_obs_cols)
-    train_dones = np.maximum(
-        train_df["terminated"].to_numpy(dtype=np.float32),
-        train_df["truncated"].to_numpy(dtype=np.float32),
-    )
+    train_dones = train_df["terminated"].to_numpy(dtype=np.float32)
 
     val_obs = _to_array(val_df, obs_cols)
     val_acts = _to_array(val_df, act_cols)
     val_rewards = val_df["reward"].to_numpy(dtype=np.float32) * float(reward_scale)
     val_next_obs = _to_array(val_df, next_obs_cols)
-    val_dones = np.maximum(
-        val_df["terminated"].to_numpy(dtype=np.float32),
-        val_df["truncated"].to_numpy(dtype=np.float32),
-    )
+    val_dones = val_df["terminated"].to_numpy(dtype=np.float32)
 
     # Observation standardisation (fit on train only)
     standardiser = ObservationStandardiser.fit(

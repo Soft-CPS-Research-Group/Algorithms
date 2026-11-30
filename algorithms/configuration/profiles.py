@@ -61,7 +61,11 @@ def resolve_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
                 parameters = offline.setdefault("parameters", {})
                 if not isinstance(parameters, dict):
                     raise ValueError("offline_training.parameters must be a mapping")
-                length_key = "epochs" if stage.get("algorithm") == "BCAgent" else "gradient_steps"
+                length_key = (
+                    "epochs"
+                    if stage.get("algorithm") in {"BCAgent", "BCEntityAgent"}
+                    else "gradient_steps"
+                )
                 parameters[length_key] = min(int(parameters.get(length_key, 2)), 2)
     from algorithms.configuration.episodes import episode_plan
 

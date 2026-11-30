@@ -35,7 +35,7 @@ The first check validates the YAML. The second loads and resets the environment.
 ## Available today and remaining work
 
 - **Controllers.** The catalogue includes MADDPG, MATD3, Transformer agents, TI-MARL, hierarchical coordinators and offline learners. Run `algorithms-job --list-agents` to see their registered names and capabilities. [Agent catalogue](docs/agent_catalogue.md) Research comparisons for Chapter 7 have their own [controller recipes](configs/templates/comparators/README.md).
-- **Master’s research controllers.** Choose the hierarchical coordination, entity Transformer or cohort-based offline RL recipes. [Methods, configs and Docker inputs](configs/templates/research/README.md)
+- **Master’s research controllers.** The P18, P19 and P20 recipes cover offline policy sharing, changing equipment and hierarchical price coordination. The guide identifies the datasets and available checkpoints for each. [Methods, configs and Docker inputs](configs/templates/research/README.md)
 - **Comparison.** Core30 uses two BAUs (charge to the user target or to 100%), Basic, Smart, Community and the weekly cost oracle. Savings use the user-target BAU as the reference. The long-run comparison of the MARL candidates against this set is still pending. [Comparison protocol (PT)](docs/baseline_comparison_core30.md) · [Weekly oracle](docs/oracles/total_energy_milp.md)
 - **Inference.** A job can export a policy after evaluation. Supported neural policies use ONNX and supported rule-based policies use executable JSON. Check deployment eligibility for the specific bundle. TI-MARL and complete coordinator pipelines still require specialized inference adapters. [Bundle formats and support](docs/inference_bundle.md#delivery-formats)
 

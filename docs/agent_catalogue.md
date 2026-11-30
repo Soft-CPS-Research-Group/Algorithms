@@ -17,15 +17,14 @@ are separate properties.
 | Community optimization | `MILP` | Reoptimizes each step with measured state and at most 24 h of perfect forecasts. Static entity, one controller, evaluation only; research bundle requiring the live solver. The default physical profile rejects unsupported nonlinear devices. See the [oracle guide](oracles/total_energy_milp.md). |
 | Oracle replays | `FixedServiceOracleReplayPolicy`, `TotalHomeOracleReplayPolicy`, `TotalOracleReplayPolicy` | Use `TotalOracleReplayPolicy` with the complete individual/community model for new Core30 references. Fixed-service and total-home implementations remain diagnostic/historical. See the [weekly oracle procedure](oracles/total_energy_milp.md). |
 | Historical Transformer | `TransformerMADDPG` | Recovered experimental joint actor. Static topology, uniform nonzero action dimensions. Joint ONNX includes learned tokenizer and actor; deterministic parity checked. Complete research checkpoint retained. |
-| Offline policies | `BCAgent`, `IQLAgent`, `IQLEntityAgent`, `CQLEntityAgent` | Recovered trainers and policies. Common job preparation, simulation, KPI and model export. Static, matching dataset layout required. |
+| Offline policies | `BCAgent`, `IQLAgent`, `BCEntityAgent`, `IQLEntityAgent`, `CQLEntityAgent` | Common offline fitting, evaluation and export. Entity policies can rebind compatible named layouts. |
 | Capacity coordinator | `CCLevel2Capacity` | Recovered distinct capacity-aware teacher/network. Does not replace current CCLevel2. Research checkpoint. |
 | Recovered signal workers | `SignalAwareRBCCommunity`, `SignalDirectedRBC` | Community price multiplier / directional stationary-battery worker. Common hierarchy; requires manager context for serving. |
 
 `BCAgent` and flat `IQLAgent` retain the historical Building_5 experiment: the
 learned policy controls that building and OfflineRBC controls companions. They
-expect its original 35-feature/two-action schema. Entity IQL/CQL dispatch one
-Gaussian policy per trained group, with explicit named-input validation. They do
-not claim compatibility with arbitrary datasets just because dimensions match.
+expect its original 35-feature/two-action schema. Entity BC, IQL and CQL-var select a trained policy by its named layout. With
+`policy_scope=member`, they also require the original building ID.
 
 The [master’s research recipes](../configs/templates/research/README.md) map the three dissertations to runnable configurations. Historical smoke and evaluation recipes live in `configs/templates/experimental/`. The three `*_smoke.yaml`
 recipes execute short jobs on the bundled dataset. The offline evaluation recipes
