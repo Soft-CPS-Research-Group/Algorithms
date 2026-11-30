@@ -77,6 +77,8 @@ def _native_artifact(source, index):
         node = nodes[node["children"][0]]
     position = index
     if node["kind"] == "ensemble":
+        if index >= len(node["children"]):
+            return None
         node = nodes[node["children"][index]]
         position = 0
     if node["kind"] != "agent" or node["format"] != "onnx" or node.get("input_signal") != "none":
@@ -117,7 +119,16 @@ def _verify_widths(root, source, layout, index):
     return samples
 
 
-def prepare(root, destination, building, site_id, *, device="cpu", action_conversions=None):
+def prepare(
+    root,
+    destination,
+    building,
+    site_id,
+    *,
+    device="cpu",
+    action_conversions=None,
+    typed_bindings=None,
+):
     from algorithms.export.consumer import verify_bundle
     from algorithms.export.verification import onnx_session
 
@@ -126,6 +137,12 @@ def prepare(root, destination, building, site_id, *, device="cpu", action_conver
         raise ValueError("Use a new destination outside the sealed source bundle")
     source_path = confined_path(root, "artifact_manifest.json")
     source = read_json(source_path)
+    if typed_bindings is not None:
+        from algorithms.ti_marl.runtime.site_delivery import prepare_typed
+
+        if action_conversions:
+            raise ValueError("Typed commands already carry physical units")
+        return prepare_typed(root, destination, source, building, site_id, device, typed_bindings)
     if source.get("contract") != "algorithms.bundle.v2" or not source["deployment"]["eligible"]:
         raise ValueError(
             f"Requires a verified Algorithms bundle: {source.get('deployment', {}).get('reasons')}"
@@ -286,6 +303,7 @@ def main():
         type=Path,
         help="JSON mapping from action names to units and signed scale factors",
     )
+    parser.add_argument("--typed-bindings", type=Path, help="TI-MARL installation channel mappings")
     args = parser.parse_args()
     print(
         prepare(
@@ -294,6 +312,7 @@ def main():
             args.building,
             args.site_id,
             device=args.device,
+            typed_bindings=read_json(args.typed_bindings) if args.typed_bindings else None,
             action_conversions=read_json(args.action_conversions)
             if args.action_conversions
             else None,

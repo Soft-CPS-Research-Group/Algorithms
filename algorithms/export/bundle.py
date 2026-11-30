@@ -331,6 +331,13 @@ def complete_manifest(manifest, context, wrapper):
         "requirements": manifest["deployment"]["requires"],
         "reasons": manifest["deployment"]["reasons"],
     }
+    if manifest["deployment"]["eligible"]:
+        from algorithms.export.site_delivery import _native_artifact
+
+        manifest["site_delivery"]["devices_by_building"] = {
+            building: ["cpu", "gpu"] if _native_artifact(manifest, index) else ["cpu"]
+            for index, building in enumerate(manifest["environment"].get("building_names", []))
+        }
     manifest["evaluation"] = getattr(wrapper, "evaluated_policy", None)
     manifest["environment"]["units_status"] = "not_declared_by_simulator_metadata"
     manifest["randomness"] = context.config["runtime"].get("randomness")

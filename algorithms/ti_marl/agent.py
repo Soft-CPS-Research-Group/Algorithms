@@ -1562,8 +1562,8 @@ class TypedController(BaseAgent):
         # combined resolved registry is useful for inspection and provenance.
         interface_files = []
         registry = self.compiler.interface_registry
-        for index, definition in enumerate(registry.interfaces.values()):
-            rel = f"interfaces/site-{index}.yaml"
+        for definition in registry.interfaces.values():
+            rel = f"interfaces/{Path(definition.source_path).name}"
             path = root / rel
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(Path(definition.source_path).read_bytes())
@@ -1577,6 +1577,7 @@ class TypedController(BaseAgent):
         serving_contract = {
             "version": "ti_marl.serving.v1",
             "input": "typed_runtime_v1",
+            "method_variant": self.method_variant,
             "output": "TypedActionCommand",
             "actor": deployment_path.name,
             "interfaces": interface_path.name,

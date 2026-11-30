@@ -15,7 +15,7 @@ from algorithms.ti_marl.runtime.forecasts import ForecastInputs, reservation_env
 class TypedSitePolicy:
     """One sequential session. The installation owns telemetry, clock and actuator bindings."""
 
-    def __init__(self, actor_path, compiler):
+    def __init__(self, actor_path, compiler, *, device="cpu"):
         state = torch.load(actor_path, map_location="cpu", weights_only=True)
         contract = state["serving_contract"]
         if (
@@ -57,7 +57,7 @@ class TypedSitePolicy:
                 raise ValueError(f"Unknown typed decision setting {key!r}")
             setattr(actor, key, value)
         actor.load_state_dict(state["actor"], strict=True)
-        self.actor = actor.eval()
+        self.actor = actor.to(device).eval()
         self.compiler = compiler
         self.forecasts = ForecastInputs(
             dt, metered_export_reserve=contract["metered_export_reserve"]
