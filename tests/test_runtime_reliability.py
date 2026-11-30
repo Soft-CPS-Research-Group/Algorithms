@@ -260,8 +260,11 @@ def test_tracking_session_closes_its_failed_run_only(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "mlflow", backend)
     paths = _prepare_paths(tmp_path, "failed-tracking")
     settings = {"tracking": {"mlflow_enabled": True}}
+    start_run = mlflow.start_run
+    with tracking_session({"tracking": {"mlflow_enabled": False}}, paths):
+        assert start_run() is None
     with pytest.raises(ValueError, match="job failure"), tracking_session(settings, paths):
-        mlflow.start_run()
+        start_run()
         raise ValueError("job failure")
     assert closed == ["FAILED"]
     with tracking_session(settings, paths):

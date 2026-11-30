@@ -106,7 +106,7 @@ class OptionalMLflow:
         return self._artifact("log_artifacts", path, artifact_path, **kwargs)
 
     def __getattr__(self, name):
-        if self.policy is not None and name in {
+        if name in {
             "set_tracking_uri",
             "set_experiment",
             "start_run",
@@ -117,7 +117,10 @@ class OptionalMLflow:
         }:
 
             def call(*args, **kwargs):
-                if not self.policy["enabled"] or self.policy["failed"]:
+                # A caller may retain this method across independent job sessions.
+                if self.policy is not None and (
+                    not self.policy["enabled"] or self.policy["failed"]
+                ):
                     return None
                 return self._backend(name, *args, **kwargs)
 
