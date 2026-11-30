@@ -3,9 +3,11 @@
 import hashlib
 import json
 import math
+import time
 from pathlib import Path
 
 from citylearn.internal.comparison import context, digest, inventory
+from loguru import logger
 
 from algorithms.runtime.atomic import atomic_json
 from algorithms.runtime.weekly_ev_service import WeeklyEVService, paired_ev_service, session_key
@@ -86,6 +88,9 @@ def run_bau_prefix(controller, start, payload, info):
     controller._attach_model_environment_metadata(model=bau)
     bau.on_episode_start(episode=0, training=False)
     feedback = getattr(controller.model, "interval_reward_feedback", None)
+    logger.info("Replaying {} BAU steps to the weekly handover", start)
+    log_interval = controller.config.get("tracking", {}).get("log_progress_interval_seconds", 60.0)
+    next_log_at = time.monotonic() + log_interval
     for step in range(start):
         rows, _, _ = controller._entity_adapter.to_agent_observations(payload)
         actions = controller._clip_actions(bau.predict(rows, deterministic=True))
@@ -101,6 +106,10 @@ def run_bau_prefix(controller, start, payload, info):
         if callable(feedback):
             # Stateful post-action meters need an uninterrupted physical history.
             info.update(feedback(controller.env, step, info))
+        now = time.monotonic()
+        if now >= next_log_at:
+            logger.info("BAU handover replay | step {}/{}", step + 1, start)
+            next_log_at = now + log_interval
         if step % STEPS_PER_DAY == 0:
             controller._write_phase_progress(
                 phase="bau_prefix",
@@ -111,6 +120,7 @@ def run_bau_prefix(controller, start, payload, info):
                 global_step_total=None,
                 force=True,
             )
+    logger.info("Reached weekly handover at step {}", start)
     return payload, info, actions_hash.hexdigest()
 
 

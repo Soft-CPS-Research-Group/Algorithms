@@ -158,3 +158,16 @@ and checkpoint upload flags can opt in. `mlflow_failure_policy: local` retains l
 records after a remote failure; `abort` fails the attempt. Artifact retention has
 no automatic expiry. Explicit checkpoint downloads remain possible independently
 of whether logging is enabled.
+
+The job log reports setup, training or evaluation, completed episodes, export and failures.
+During a rollout it reports the first completed step and then one line per 60 seconds of
+advancing steps. Set `tracking.log_progress_interval_seconds` to change that interval.
+The worker UI reads `logs/<job_id>.log` (`log_destination: job_file`). When using
+`docker logs` directly, set `tracking.log_destination: stderr`. Select one destination
+because a Docker worker already appends its container stream to the job log. Debug
+action vectors require `log_level: DEBUG`. Import timing is opt-in with `OPEVA_STARTUP_TRACE=1`.
+
+`progress/progress.json` gives the latest machine-readable status. `logs/metrics.jsonl`
+holds numeric observations and episode summaries. `results/tracking.json` reports their
+record count, byte size and cumulative local write time alongside MLflow calls and time.
+The simulator KPI exports and Chapter 7 action audit have independent settings.

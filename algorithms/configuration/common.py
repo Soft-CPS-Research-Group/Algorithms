@@ -106,6 +106,8 @@ class TrackingConfig(BaseModel):
         description="Optional run labels preserved in resolved configs and artifacts.",
     )
     log_level: str = Field(default="INFO", description="Loguru log level")
+    log_destination: Literal["job_file", "stderr"] = "job_file"
+    log_progress_interval_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     log_frequency: int = Field(default=1, ge=1, description="Log metrics every N environment steps")
     mlflow_step_sample_interval: int = Field(
         default=10,

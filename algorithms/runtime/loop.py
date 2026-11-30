@@ -36,7 +36,9 @@ def run_episodes(
     self.learning_step = getattr(self, "learning_step", 0)
 
     total_rewards_across_episodes = []  # To track overall reward trends
-    audit_settings = self.config.get("tracking", {}).get("action_audit")
+    tracking = self.config.get("tracking", {})
+    progress_log_interval = tracking.get("log_progress_interval_seconds", 60.0)
+    audit_settings = tracking.get("action_audit")
     audit_view = None
     if audit_settings:
         from algorithms.comparators.interface import ComparatorView
@@ -51,6 +53,9 @@ def run_episodes(
         episode_deterministic = bool(deterministic) or (
             deterministic_finish and episode >= episodes - 1
         )
+        phase_name = "evaluation" if episode_deterministic else "training"
+        logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
+        next_log_at = 0.0
         export_this_episode = self._configure_episode_exports(
             episode, episodes, deterministic=episode_deterministic
         )
@@ -708,7 +713,7 @@ def run_episodes(
                     time.perf_counter() - step_profile_start_time
                 )
             should_log_step = self._should_log_step(self.global_step) or should_profile_step
-            if should_log_step:
+            if should_log_step and (metrics_active(mlflow) or self.local_metrics_logger):
                 diagnostics_start_time = time.perf_counter()
                 metrics = {f"Agent_{i}_Reward": reward for i, reward in enumerate(rewards)}
                 if cpu_usage is not None:
@@ -734,21 +739,18 @@ def run_episodes(
                 elif self.local_metrics_logger:
                     self.local_metrics_logger.log(metrics, self.global_step)
 
+            now = time.monotonic()
+            if now >= next_log_at:
                 logger.info(
-                    "Time step: {}/{}, Episode: {}/{}, Actions: {}, Rewards: {}, CPU: {}%, RAM: {}%, "
-                    "GPU Allocated: {} MB, GPU Reserved: {} MB Step Duration: {}",
-                    time_step + 1,
-                    self.episode_time_steps,
+                    "{} episode {}/{} | step {}/{} | last step {:.2f}s",
+                    phase_name,
                     episode + 1,
                     episodes,
-                    actions,
-                    rewards,
-                    cpu_usage,
-                    ram_usage,
-                    gpu_mem_allocated,
-                    gpu_mem_reserved,
+                    time_step + 1,
+                    episode_step_total,
                     step_duration,
                 )
+                next_log_at = now + progress_log_interval
 
             self._write_phase_progress(
                 phase="step_end",
@@ -972,10 +974,10 @@ def run_episodes(
             self.local_metrics_logger.log(episode_metrics, episode)
 
         logger.info(
-            "Completed episode {}/{}, reward summary: {}, duration: {:.2f}s",
+            "Completed {} episode {}/{} in {:.2f}s",
+            phase_name,
             episode + 1,
             episodes,
-            rewards_summary,
             episode_duration,
         )
 

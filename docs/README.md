@@ -32,6 +32,8 @@ algorithms-job --config "$config" --profile smoke --job_id first-job
 
 O primeiro comando `algorithms-job` valida o YAML. O segundo carrega e inicializa o simulador. O último corre um episódio curto de treino e outro de avaliação determinística. Abre `runs/jobs/first-job/results/result.json` e procura `"status": "completed"`. Na mesma pasta do job, `config.resolved.yaml` guarda a configuração efetiva, `results/kpis.json` contém as métricas da avaliação e `bundle/artifact_manifest.json` descreve o modelo exportado. Para correr no Core30, obtém o dataset em separado e indica o caminho do respetivo schema no YAML. [Instalação noutras plataformas (EN)](runtime/installation.md) · [Seleção dos datasets Portugal](portugal_evaluation_protocol_v2.md)
 
+A UI do worker mostra as fases do job e o avanço do episódio em `logs/<job_id>.log`. Para acompanhar diretamente com `docker logs`, usa `tracking.log_destination: stderr`. O MLflow é opcional e vem desligado. [Configuração dos logs](runtime/reliability.md#tracking)
+
 ## O que existe e o que falta
 
 - **Controladores.** O catálogo inclui MADDPG, MATD3, agentes Transformer, TI-MARL, coordenadores hierárquicos e agentes com aprendizagem offline. `algorithms-job --list-agents` mostra os nomes registados e as capacidades de cada um. [Catálogo (EN)](agent_catalogue.md)

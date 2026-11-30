@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 _STARTUP_TRACE_ENABLED = (
-    os.environ.get("OPEVA_STARTUP_TRACE", "1").strip().lower() not in {"0", "false", "no", "off"}
+    os.environ.get("OPEVA_STARTUP_TRACE", "0").strip().lower() not in {"0", "false", "no", "off"}
     and os.path.basename(sys.argv[0]) == "run_experiment.py"
 )
 _STARTUP_TRACE_T0 = time.monotonic()
@@ -222,26 +222,25 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
     mlflow_enabled = bool(tracking.get("mlflow_enabled", False))
     log_level = str(tracking.get("log_level", "INFO")).upper()
     active_log_file = path_info["log_dir"] / f"{job_id}.log"
-    # Keep a single canonical log file per job (`<job_id>.log`).
-    # The worker already captures container stdout/stderr separately, so
-    # removing default sinks avoids duplicate lines in the same file.
+    # The worker merges container output into the job file. Select one sink.
     logger.remove()
-    file_sink_id = logger.add(str(active_log_file), level=log_level)
-    _startup_trace(f"loguru file sink configured log_file={active_log_file}")
-    logger.info("Logging bootstrap to {}", active_log_file)
+    destination = (
+        sys.stderr if tracking.get("log_destination") == "stderr" else str(active_log_file)
+    )
+    file_sink_id = logger.add(destination, level=log_level)
+    _startup_trace(f"job log destination={destination}")
 
     config_hash = _compute_config_hash(config)
     git_sha = _discover_git_sha(Path(__file__).resolve().parents[2])
     tracking_uri = _resolve_tracking_uri(runtime, path_info["mlflow_dir"])
     mlflow_ui_base_url = (os.environ.get("MLFLOW_UI_BASE_URL") or "").strip() or None
 
-    if not mlflow_enabled:
-        logger.warning("MLflow disabled; metrics will be stored in local JSONL logs only.")
-
     logger.info(
-        "Starting experiment '{}' (job_id={})",
-        metadata.get("experiment_name"),
+        "Starting experiment | {} job {} with {} (MLflow {})",
+        config.get("job", {}).get("profile", "train"),
         job_id,
+        summarise_pipeline_algorithms(config),
+        "on" if mlflow_enabled else "off",
     )
 
     runtime["log_dir"] = str(path_info["log_dir"])
@@ -256,6 +255,7 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
 
     tracking_context = tracking_session(config, path_info)
     tracking_state = tracking_context.__enter__()
+    error_info = (None, None, None)
     try:
         start_mlflow_run(config=config)
         run = mlflow.active_run()
@@ -269,7 +269,6 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
         if run is None:
             run_id = f"local-{job_id}"
             run_name = metadata.get("run_name") or run_id
-            logger.info("MLflow disabled; using local run id {}", run_id)
         else:
             run_id = run.info.run_id
             run_name = run.info.run_name or metadata.get("run_name") or run_id
@@ -296,8 +295,6 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
         runtime["mlflow_run_url"] = _build_mlflow_run_url(
             mlflow_ui_base_url, experiment_id, run_id if run else None
         )
-
-        logger.info("Logging to {}", active_log_file)
 
         # Persist job metadata for orchestrators/consumers.
         job_info_path = path_info["job_info_path"]
@@ -362,6 +359,7 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
 
         # Environment construction is shared with preflight and research utilities.
         simulator_cfg = config["simulator"]
+        logger.info("Loading simulator and dataset {}", simulator_cfg.get("dataset_name"))
         env = create_environment(config, path_info["simulation_data_dir"], env_factory=CityLearnEnv)
 
         wrapper = Wrapper(
@@ -426,6 +424,7 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
         ]
         prepare_training = getattr(agent, "prepare_training", None)
         if callable(prepare_training):
+            logger.info("Preparing controller {}", algorithm_name)
             from algorithms.runtime.randomness import call_hook
 
             call_hook(
@@ -462,7 +461,7 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
             runtime["loaded_checkpoint"] = str(checkpoint_path)
         _write_resolved_config(config, resolved_config_path)
 
-        logger.info("Starting training loop")
+        logger.info("Starting episode loop")
         wrapper.learn(
             episodes=int(simulator_cfg.get("episodes", 1) or 1),
             deterministic_finish=bool(simulator_cfg.get("deterministic_finish", False)),
@@ -501,15 +500,13 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
             mlflow_enabled,
             artifact_profile,
         )
+        logger.info("Exporting job outputs")
         result_payload = finalize_outputs(context, wrapper, agent, algorithm_name)
 
         logger.info("Finalizing experiment resources")
-    except Exception as exc:
-        logger.exception("Experiment failed")
-        try:
-            _mark_failed_outputs(path_info, exc)
-        except OSError:
-            logger.exception("Could not persist failure outputs")
+    except BaseException:
+        error_info = sys.exc_info()
+        logger.exception("Experiment interrupted or failed")
         raise
     finally:
         # Run every finalizer even if a previous one fails. Cleanup must never
@@ -524,20 +521,21 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
             close_environment = getattr(env, "close", None)
             if callable(close_environment):
                 finalizers.append(close_environment)
-        finalizers.append(end_mlflow_run)
         for cleanup in finalizers:
             try:
                 cleanup()
             except Exception:
                 logger.exception("Resource cleanup failed: {}", cleanup)
         try:
-            tracking_context.__exit__(*sys.exc_info())
+            tracking_context.__exit__(*error_info)
+            if error_info[0] is None:
+                commit_completion(context, wrapper, result_payload)
+                logger.info("Job {} completed", job_id)
         finally:
             try:
                 logger.remove(file_sink_id)
             except ValueError:
                 pass
-    commit_completion(context, wrapper, result_payload)
 
 
 if __name__ == "__main__":
