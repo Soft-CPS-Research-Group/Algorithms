@@ -21,8 +21,8 @@ simulator:
     local_price_ratio_to_grid_import: 0.8
     grid_export_price: 0
   simulation_start_time_step: 0
-  simulation_end_time_step: 768
-  episode_time_steps: 769
+  simulation_end_time_step: 864
+  episode_time_steps: 865
   export:
     profile: final
     mode: end
@@ -33,6 +33,10 @@ training:
   steps_between_training_updates: 1
 evaluation:
   episodes: 1
+  comparison_week:
+    start_time_step: 96
+    training_tariffs_path: ./datasets/rec_pt_2023_core_30_v2/shared/pricing_omie.parquet
+    bau_result_path: ./datasets/thesis-controller-inputs/bau-week.json
 pipeline:
 - algorithm: MILP
   count: 1

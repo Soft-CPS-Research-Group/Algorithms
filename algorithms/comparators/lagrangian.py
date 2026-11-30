@@ -104,9 +104,9 @@ class MAPPOLagrangian(ComparatorInterface):
             cost = terms["proposal_exceedance_kwh"] = math.fsum(measured)
         info["thesis_reward_terms"] = terms
         reward = operating_reward(
-            info, reference_sites=self.settings.reference_sites, penalties=self.penalties
+            info, reference_sites=self.initial_population, penalties=self.penalties
         ).value
-        return reward, cost / self.settings.reference_sites
+        return reward, cost / self.initial_population
 
     def update(
         self,
@@ -160,7 +160,7 @@ class MAPPOLagrangian(ComparatorInterface):
             + settings.multiplier_lr
             * (
                 sum(s.community_reward for s in cost_steps) / len(cost_steps)
-                - settings.cost_tolerance_kwh / settings.reference_sites
+                - settings.cost_tolerance_kwh / self.initial_population
             ),
         )
         targets = [

@@ -55,7 +55,9 @@ class MILPPolicy(BaseAgent):
             raise ValueError("MILP horizon must contain an integer number of time steps.")
         self.horizon_steps = int(round(steps))
         self.continuation_steps = int(round(self.continuation_hours / self.forecast.timestep_hours))
-        if self.continuation_hours and self.end - self.start != self.horizon_steps + self.continuation_steps:
+        week = (config.get("evaluation") or {}).get("comparison_week") or {}
+        scored_start = week.get("start_time_step", self.start)
+        if self.continuation_hours and self.end - scored_start != self.horizon_steps + self.continuation_steps:
             raise ValueError("The thesis oracle requires one week and its 24-hour continuation in one episode")
         self.options = SolveOptions(
             time_limit_seconds=self.settings.time_limit_seconds,
@@ -81,6 +83,8 @@ class MILPPolicy(BaseAgent):
         self._step = 0
         self._episode = 0
         self._started = {}
+        self._resolved_at_boundary = set()
+        self._boundary_storage = {}
         self._rows = []
         self._decision_log = None
         self._plan_step = None
@@ -140,12 +144,46 @@ class MILPPolicy(BaseAgent):
         self._step = 0
         self._episode = episode
         self._started.clear()
+        self._resolved_at_boundary.clear()
+        self._boundary_storage.clear()
         self._plan_step = None
         self._planned_starts.clear()
 
     def set_episode_context(self, *, episode_step=None, next_episode_step=None):
         if episode_step is not None:
             self._step = int(episode_step)
+
+    def accept_bau_boundary(self, storage_kwh, records, appliances):
+        """Carry executed starts across the handover, including a tail whose start window closed."""
+        from algorithms.oracles.citylearn_total_energy import _phase
+        from algorithms.oracles.total_energy_milp import DeferrableCycle
+
+        self._boundary_storage = dict(storage_kwh)
+        for row in records:
+            bid, aid = row["member_id"], row["appliance_id"]
+            cid = row["cycle_id"]
+            key = f"{bid}::{aid}::{cid}"
+            if row["state"] in {"completed", "missed", "cancelled"}:
+                self._resolved_at_boundary.add(key)
+            elif row["state"] == "running":
+                building = self.forecast.schema["buildings"][bid]
+                equipment = building["deferrable_appliances"][aid]
+                phase = _phase(
+                    (equipment.get("attributes") or {}).get("phase_connection"),
+                    default_split=(building.get("electrical_service") or {}).get(
+                        "default_split", "balanced"
+                    ),
+                )
+                cycle = DeferrableCycle(
+                    key,
+                    bid,
+                    f"deferrable_appliance_{aid}",
+                    0,
+                    0,
+                    tuple(appliances[(bid, aid, cid)]),
+                    phase_connection=phase,
+                )
+                self._started[key] = (int(row["start_time_step"]), cycle)
 
     def _value(self, observations, bid, namespace, asset, *features):
         group = self._owners[bid]
@@ -227,6 +265,15 @@ class MILPPolicy(BaseAgent):
         now = self.start + self._step
         end = self._decision_end(now)
         problem = self._build_problem(now, end, observations)
+        if self._resolved_at_boundary:
+            problem = replace(
+                problem,
+                deferrable_cycles=tuple(
+                    c
+                    for c in problem.deferrable_cycles
+                    if c.cycle_id not in self._resolved_at_boundary
+                ),
+            )
         storage, ev = self._measured(problem, observations)
         problem, running = update_measured_problem(
             problem,
@@ -241,7 +288,13 @@ class MILPPolicy(BaseAgent):
             problem = replace(
                 problem,
                 stationary_storage=tuple(
-                    replace(asset, final_energy_min_kwh=max(asset.minimum_energy_kwh, asset.initial_energy_kwh))
+                    replace(
+                        asset,
+                        final_energy_min_kwh=max(
+                            asset.minimum_energy_kwh,
+                            self._boundary_storage.get(asset.building_id, asset.initial_energy_kwh),
+                        ),
+                    )
                     for asset in problem.stationary_storage
                 ),
                 metadata={**problem.metadata, "scored_week_steps": self.horizon_steps},

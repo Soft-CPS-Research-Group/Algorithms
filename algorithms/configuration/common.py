@@ -522,9 +522,19 @@ class SimulatorConfig(BaseModel):
         return self
 
 
+class ComparisonWeekConfig(BaseModel):
+    """Fixed 15-minute seasonal panel, on the dataset clock."""
+
+    model_config = ConfigDict(extra="forbid")
+    start_time_step: int = Field(ge=0)
+    training_tariffs_path: str = Field(min_length=1)
+    bau_result_path: Optional[str] = Field(default=None, min_length=1)
+
+
 class EvaluationConfig(BaseModel):
     episodes: int = Field(default=1, ge=0, le=1)
     policy: Literal["final"] = "final"
+    comparison_week: Optional[ComparisonWeekConfig] = None
 
 
 class TrainingConfig(BaseModel):

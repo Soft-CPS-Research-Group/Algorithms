@@ -10,8 +10,10 @@ class OnPolicyLearner:
         self.settings = settings
         self.rollout = []
         value_modules = [network.value]
+        if hasattr(network, "state"):
+            value_modules.append(network.state)
         if hasattr(network, "central"):
-            value_modules.extend((network.state, network.central))
+            value_modules.append(network.central)
         value_params = [p for module in value_modules for p in module.parameters()]
         value_ids = {id(p) for p in value_params}
         self.optimizer = torch.optim.Adam(

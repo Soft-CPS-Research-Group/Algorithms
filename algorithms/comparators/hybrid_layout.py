@@ -163,11 +163,15 @@ class PaddedInventory:
             "ev_session": settings.pad_ev,
             "deferrable": settings.pad_deferrable,
         }
-        fields = {kind: set() for kind in ("site", *self.counts)}
+        fields = {kind: set() for kind in ("site", "pv", *self.counts)}
         for definition in registry.interfaces.values():
             types = {a.actuator_id: a.group_type for a in definition.actuators}
             for sensor in definition.sensors:
-                kind = types.get(sensor.sensor_id, "site")
+                kind = (
+                    "pv"
+                    if sensor.sensor_type == "pv_monitor"
+                    else types.get(sensor.sensor_id, "site")
+                )
                 for part in sensor.observations:
                     if part.policy_input:
                         key = self.field_key(
@@ -178,6 +182,8 @@ class PaddedInventory:
         self.action_slots = sum(self.counts.values())
         self.input_size = (
             2 * len(self.spec["site"])
+            + 1
+            + 2 * len(self.spec["pv"])
             + sum(n * (1 + 2 * len(self.spec[kind])) for kind, n in self.counts.items())
             + 576
         )
@@ -190,18 +196,25 @@ class PaddedInventory:
     def project(self, snapshot, declared_sites, orders):
         curves = {c.site: c for c in snapshot.outlooks}
         sites, rows, slots, outside = [], [], {}, []
+        pv_by_site = {}
+        for module in snapshot.modules:
+            if module.module_type == "pv":
+                pv_by_site.setdefault(module.owner_agent_id, set()).add(module.entity_id)
         for site in declared_sites:
+            panels = pv_by_site.get(site, set())
             groups = {kind: {} for kind in self.counts}
             for group in snapshot.groups_for(site):
                 groups[group.group_type][group.group_id] = group
-            if any(len(groups[kind]) > count for kind, count in self.counts.items()):
+            if len(panels) > 1 or any(
+                len(groups[kind]) > count for kind, count in self.counts.items()
+            ):
                 outside.append(site)
                 continue
 
             by_module = {
                 g.module_id: kind for kind, group in groups.items() for g in group.values()
             }
-            observed = {"site": {}}
+            observed = {"site": {}, "pv": {}}
             for part in snapshot.parts_for(site):
                 if not part.policy_input or not part.valid:
                     continue
@@ -209,13 +222,18 @@ class PaddedInventory:
                     raise ValueError(
                         f"Padded MAPPO requires a declared scalar slot for {part.part_id}"
                     )
-                kind = by_module.get(part.sensor_id, "site")
+                if part.sensor_type == "pv_monitor":
+                    if part.source_entity_id not in panels:
+                        continue
+                    kind = "pv"
+                else:
+                    kind = by_module.get(part.sensor_id, "site")
                 key = self.field_key(kind, part.sensor_id, part.channel_id, part.observation_id)
                 value = part.values[0]
                 if math.isfinite(value):
                     pool = (
-                        observed["site"]
-                        if kind == "site"
+                        observed[kind]
+                        if kind in {"site", "pv"}
                         else observed.setdefault(part.sensor_id, {})
                     )
                     normalised = (
@@ -229,6 +247,8 @@ class PaddedInventory:
                     row.extend(source.get(name, (0.0, 0.0)))
 
             append(self.spec["site"], observed["site"])
+            row.append(float(bool(panels)))
+            append(self.spec["pv"], observed["pv"])
             allocated = []
             for kind, count in self.counts.items():
                 ranked = sorted(groups[kind], key=lambda key: orders(site, kind, key))

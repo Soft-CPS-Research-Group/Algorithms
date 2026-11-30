@@ -107,10 +107,12 @@ class AttentionSettings(MAPPOSettings):
         return self
 
 
-class PaddedSettings(AttentionSettings):
+class PaddedSettings(MAPPOSettings):
+    reference_sites: int | None = Field(default=None, gt=0)
+    hidden_size: int = Field(default=256, gt=0)
     pad_storage: int = Field(default=1, ge=0)
-    pad_ev: int = Field(default=4, ge=0)
-    pad_deferrable: int = Field(default=4, ge=0)
+    pad_ev: int = Field(default=18, ge=0)
+    pad_deferrable: int = Field(default=3, ge=0)
 
     @model_validator(mode="after")
     def nonempty_layout(self):
@@ -169,6 +171,7 @@ class MATD3Stage(MAPPOStage):
 
 
 class LagrangianSettings(PPOSettings):
+    reference_sites: int | None = Field(default=None, gt=0)
     attention_heads: int = Field(default=4, gt=0)
     attention_layers: int = Field(default=2, gt=0)
     cost_tolerance_kwh: float = Field(ge=0, allow_inf_nan=False)

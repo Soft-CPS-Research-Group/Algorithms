@@ -117,6 +117,7 @@ class ComparatorInterface(BaseAgent):
     def on_episode_start(self, *, episode, training):
         self.compiler.reset_runtime_state()
         self.snapshot = None
+        self.initial_population = None
         self.next_snapshot = self.following = None
         if self.forecasts is not None:
             self.forecasts = ForecastInputs(
@@ -137,7 +138,10 @@ class ComparatorInterface(BaseAgent):
             self.snapshot = self._prepare_outlook(snapshot, observation_payload, info)
         if self.initial_population is None:
             population = len(self.snapshot.agent_ids)
-            if getattr(self.settings, "reference_sites", population) != population:
+            expected = getattr(self.settings, "reference_sites", None)
+            if hasattr(self.settings, "reference_sites") and population == 0:
+                raise ValueError("The initial reward reference population must be positive")
+            if expected is not None and expected != population:
                 raise ValueError(
                     f"reference_sites must match the initial active population ({population})"
                 )

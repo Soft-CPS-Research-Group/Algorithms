@@ -250,6 +250,8 @@ def validate_inputs(config, schema):
         "samples_path",
         "archive_path",
         "validation_archive_path",
+        "training_tariffs_path",
+        "bau_result_path",
     }
 
     def agent_assets(value, label):
@@ -263,7 +265,9 @@ def validate_inputs(config, schema):
             for index, child in enumerate(value):
                 yield from agent_assets(child, f"{label}[{index}]")
 
-    for label, asset in agent_assets(config.get("pipeline", []), "pipeline"):
+    assets = list(agent_assets(config.get("pipeline", []), "pipeline"))
+    assets.extend(agent_assets(config.get("evaluation", {}), "evaluation"))
+    for label, asset in assets:
         if not asset.exists():
             raise FileNotFoundError(f"Missing agent input {label}: {asset}")
         files = (

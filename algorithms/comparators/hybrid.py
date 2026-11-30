@@ -261,7 +261,7 @@ class HybridComparator(ComparatorInterface):
             terms["proposal_exceedance_kwh"] = measured
         info["thesis_reward_terms"] = terms
         return operating_reward(
-            info, reference_sites=self.settings.reference_sites, penalties=self.penalties
+            info, reference_sites=self.initial_population, penalties=self.penalties
         ).value
 
     def observe_transition(self, **kwargs):

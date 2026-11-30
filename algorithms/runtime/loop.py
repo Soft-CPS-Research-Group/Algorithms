@@ -46,7 +46,10 @@ def run_episodes(
             episode, episodes, deterministic=episode_deterministic
         )
 
-        self._entity_model_observations_direct = self._can_use_direct_entity_model_observations()
+        week_settings = (self.config.get("evaluation") or {}).get("comparison_week")
+        self._entity_model_observations_direct = (
+            not week_settings and self._can_use_direct_entity_model_observations()
+        )
         self._write_phase_progress(
             phase="episode_reset_start",
             episode=episode,
@@ -56,7 +59,8 @@ def run_episodes(
             global_step_total=None,
         )
         self._prepare_episode_reset()
-        raw_observations, reset_info = self.simulator.reset()
+        reset_options = {"seed": self.config["simulator"]["random_seed"]} if week_settings else {}
+        raw_observations, reset_info = self.simulator.reset(**reset_options)
         if self._entity_interface_mode:
             self._entity_current_payload = raw_observations
             self._entity_current_info = dict(reset_info or {})
@@ -105,7 +109,9 @@ def run_episodes(
                 else None,
                 "seed": self.config.get("simulator", {}).get("random_seed"),
                 "window": [
-                    getattr(self.episode_tracker, "episode_start_time_step", None),
+                    week_settings["start_time_step"]
+                    if week_settings
+                    else getattr(self.episode_tracker, "episode_start_time_step", None),
                     getattr(self.episode_tracker, "episode_end_time_step", None),
                 ],
                 "topology": self.describe_environment(),
@@ -127,9 +133,22 @@ def run_episodes(
             step_total=episode_step_total,
             global_step_total=global_step_total,
         )
+        comparison = None
+        if week_settings:
+            from algorithms.runtime.comparison_week import ComparisonWeek
+
+            comparison = ComparisonWeek(week_settings)
+            raw_observations, reset_info = comparison.begin(self, raw_observations, reset_info)
+            self._entity_current_payload = raw_observations
+            self._entity_current_info = reset_info
+            observations = self._apply_entity_layout(
+                raw_observations,
+                force_attach=False,
+                model_observations=self._entity_model_observations_direct,
+            )
         terminated = False
         truncated = False
-        time_step = 0
+        time_step = comparison.start if comparison else 0
         rewards_list = []  # Stores rewards per step
 
         while not (terminated or truncated):
@@ -241,6 +260,8 @@ def run_episodes(
                 simulator_step.as_tuple()
             )
             self._last_step_duration_seconds = simulator_step.duration_seconds
+            if comparison:
+                comparison.record(self.env, time_step)
             if self._entity_interface_mode:
                 self._entity_next_payload = next_observations_raw
                 self._entity_step_info = dict(step_info or {})
@@ -720,6 +741,8 @@ def run_episodes(
 
             time_step += 1
 
+        if comparison:
+            comparison.finish(self)
         on_episode_end = getattr(self.model, "on_episode_end", None)
         if callable(on_episode_end):
             episode_boundary_step = max(time_step - 1, 0)

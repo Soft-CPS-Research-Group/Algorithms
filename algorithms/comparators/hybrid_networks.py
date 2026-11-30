@@ -20,6 +20,17 @@ def action_vector(modes, fractions):
     return torch.cat((modes, fractions.unsqueeze(-1)), dim=-1).flatten(-2)
 
 
+def padded_encoder(inputs, width):
+    return nn.Sequential(
+        nn.Linear(inputs, width),
+        nn.LayerNorm(width),
+        nn.GELU(),
+        nn.Linear(width, width),
+        nn.LayerNorm(width),
+        nn.GELU(),
+    )
+
+
 def scale_fraction(bounds, modes, unit):
     index = modes[..., None, None].expand(*modes.shape, 1, 2)
     low, high = bounds.gather(-2, index).squeeze(-2).unbind(-1)
@@ -68,21 +79,24 @@ class OnPolicyNetwork(nn.Module):
             )
             self.decoder = nn.TransformerEncoder(layer, settings.attention_layers)
             self.head = nn.Linear(width, slots * 9)
-        else:
-            count = 1 if family == "PaddedMAPPO" else site_count
-            self.heads = nn.ModuleList(mlp(inputs, width, slots * 9) for _ in range(count))
-        if family in {"MAT", "PaddedMAPPO"}:
             self.state = nn.Linear(inputs, width)
             layer = nn.TransformerEncoderLayer(
                 width, settings.attention_heads, width * 4, dropout=0, batch_first=True
             )
             self.central = nn.TransformerEncoder(layer, settings.attention_layers)
             self.value = nn.Linear(width, 1)
+        elif family == "PaddedMAPPO":
+            self.actor = nn.Sequential(padded_encoder(inputs, width), nn.Linear(width, slots * 9))
+            self.state = padded_encoder(inputs, width)
+            self.value = nn.Linear(width, 1)
         else:
+            self.heads = nn.ModuleList(mlp(inputs, width, slots * 9) for _ in range(site_count))
             self.value = mlp(inputs * site_count, width, site_count)
 
     def values(self, rows):
-        if self.family in {"MAT", "PaddedMAPPO"}:
+        if self.family == "PaddedMAPPO":
+            return self.value(self.state(rows).mean(dim=0)).expand(len(rows))
+        if self.family == "MAT":
             return self.value(self.central(self.state(rows).unsqueeze(0))).reshape(-1)
         return self.value(rows.flatten())
 
@@ -103,7 +117,7 @@ class OnPolicyNetwork(nn.Module):
     def policy(self, rows, masks, bounds, deterministic=False, given=None):
         if self.family != "MAT":
             outputs = (
-                self.heads[0](rows)
+                self.actor(rows)
                 if self.family == "PaddedMAPPO"
                 else torch.stack([net(row) for net, row in zip(self.heads, rows, strict=True)])
             )
