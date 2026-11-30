@@ -32,7 +32,6 @@ from algorithms.oracles.total_energy_milp import (
     solve_total_energy_schedule,
 )
 
-
 _NUMERICAL_TOLERANCE = 1.0e-8
 DecompositionMode = Literal["bounded", "relaxation", "schedule"]
 BuildingResult = Union[TotalEnergyResult, TotalEnergyBoundedResult]
@@ -82,30 +81,21 @@ def split_individual_total_energy_problems(
                 timestep_hours=problem.timestep_hours,
                 building_ids=(building_id,),
                 price_eur_per_kwh=problem.price_eur_per_kwh,
-                base_net_load_kwh=problem.base_net_load_kwh[
-                    building_index : building_index + 1, :
-                ],
+                base_net_load_kwh=problem.base_net_load_kwh[building_index : building_index + 1, :],
                 settlement="individual",
                 stationary_storage=tuple(
-                    item
-                    for item in problem.stationary_storage
-                    if item.building_id == building_id
+                    item for item in problem.stationary_storage if item.building_id == building_id
                 ),
                 ev_sessions=tuple(
-                    item
-                    for item in problem.ev_sessions
-                    if item.building_id == building_id
+                    item for item in problem.ev_sessions if item.building_id == building_id
                 ),
                 deferrable_cycles=tuple(
-                    item
-                    for item in problem.deferrable_cycles
-                    if item.building_id == building_id
+                    item for item in problem.deferrable_cycles if item.building_id == building_id
                 ),
                 electrical_services=tuple(
-                    item
-                    for item in problem.electrical_services
-                    if item.building_id == building_id
+                    item for item in problem.electrical_services if item.building_id == building_id
                 ),
+                future_passive_error_kw=problem.future_passive_error_kw,
                 metadata=metadata,
             )
         )
@@ -195,6 +185,12 @@ def _aggregate_soft_service_value(
         for session in problem.ev_sessions
         if session.allow_departure_shortfall
     }
+    if attribute in {"minimum_service_shortfall_kwh", "lexicographic_shortfall_tolerance_kwh"}:
+        soft_buildings.update(
+            cycle.building_id
+            for cycle in problem.deferrable_cycles
+            if cycle.allow_service_shortfall
+        )
     if not soft_buildings:
         return None
     values = [getattr(results_by_building[name], attribute) for name in soft_buildings]
@@ -211,6 +207,8 @@ def _aggregate_solver_info(
     )
     if all_optimal:
         status, status_code = "optimal", 0
+    elif all_have_solution and all(item.solver.status_code == 0 for item in results):
+        status, status_code = "within_tolerance", 0
     elif all_have_solution:
         status, status_code = "limit_reached", 1
     elif first_failure is not None:
@@ -378,6 +376,9 @@ def combine_individual_total_energy_results(
     realized_shortfall = _aggregate_soft_service_value(
         problem, results_by_building, "realized_total_ev_shortfall_kwh"
     )
+    minimum_service = _aggregate_soft_service_value(
+        problem, results_by_building, "minimum_service_shortfall_kwh"
+    )
     aggregate_tolerance = _aggregate_soft_service_value(
         problem, results_by_building, "lexicographic_shortfall_tolerance_kwh"
     )
@@ -392,11 +393,13 @@ def combine_individual_total_energy_results(
         )
 
     selected_starts: dict[str, Optional[int]] = {}
+    programme_shortfalls: dict[str, float] = {}
     ev_final: dict[str, float] = {}
     ev_shortfall: dict[str, float] = {}
     for item in ordered:
         for target, source, label in (
             (selected_starts, item.selected_deferrable_starts, "cycle"),
+            (programme_shortfalls, item.programme_shortfall_by_cycle_kwh, "programme shortfall"),
             (ev_final, item.ev_final_energy_kwh, "EV session"),
             (ev_shortfall, item.ev_departure_shortfall_kwh, "EV session"),
         ):
@@ -416,6 +419,11 @@ def combine_individual_total_energy_results(
         ev_final_energy_kwh=ev_final,
         ev_departure_shortfall_kwh=ev_shortfall,
         minimum_total_ev_shortfall_kwh=minimum_shortfall,
+        minimum_service_shortfall_kwh=minimum_service,
+        realized_programme_shortfall_kwh=math.fsum(programme_shortfalls.values())
+        if solver.has_solution
+        else None,
+        programme_shortfall_by_cycle_kwh=programme_shortfalls,
         realized_total_ev_shortfall_kwh=realized_shortfall,
         lexicographic_shortfall_tolerance_kwh=aggregate_tolerance,
     )

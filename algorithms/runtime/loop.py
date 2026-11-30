@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import TYPE_CHECKING, Any, Dict, Mapping
 
@@ -35,6 +36,14 @@ def run_episodes(
     self.learning_step = getattr(self, "learning_step", 0)
 
     total_rewards_across_episodes = []  # To track overall reward trends
+    audit_settings = self.config.get("tracking", {}).get("action_audit")
+    audit_view = None
+    if audit_settings:
+        from algorithms.comparators.interface import ComparatorView
+        from algorithms.configuration.common import ActionAuditConfig
+        from algorithms.runtime.action_audit import RequestedActionAudit
+
+        audit_view = ComparatorView(ActionAuditConfig.model_validate(audit_settings))
 
     for episode in range(getattr(self, "_resume_episode", 0), episodes):
         self._at_episode_boundary = False
@@ -135,7 +144,7 @@ def run_episodes(
         )
         comparison = None
         if week_settings:
-            from algorithms.runtime.comparison_week import ComparisonWeek
+            from algorithms.runtime.comparison_week import WEEK, ComparisonWeek
 
             comparison = ComparisonWeek(week_settings)
             raw_observations, reset_info = comparison.begin(self, raw_observations, reset_info)
@@ -146,6 +155,11 @@ def run_episodes(
                 force_attach=False,
                 model_observations=self._entity_model_observations_direct,
             )
+        audit = (
+            RequestedActionAudit(self, audit_view, episode, episode_deterministic)
+            if audit_view is not None
+            else None
+        )
         terminated = False
         truncated = False
         time_step = comparison.start if comparison else 0
@@ -254,21 +268,30 @@ def run_episodes(
                 step_total=episode_step_total,
                 global_step_total=global_step_total,
             )
+            if audit:
+                period = "episode"
+                if comparison:
+                    period = (
+                        "scored_week" if time_step < comparison.start + WEEK else "service_followup"
+                    )
+                audit_record = audit.before(self, actions, time_step, period=period)
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             simulator_step = self.simulator.step(env_actions)
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
             )
             self._last_step_duration_seconds = simulator_step.duration_seconds
+            if should_profile_step:
+                runtime_profile_metrics["Runtime/env_step_seconds"] = (
+                    time.perf_counter() - phase_start_time
+                )
+            if audit:
+                audit.after(audit_record, step_info)
             if comparison:
                 comparison.record(self.env, time_step)
             if self._entity_interface_mode:
                 self._entity_next_payload = next_observations_raw
                 self._entity_step_info = dict(step_info or {})
-            if should_profile_step:
-                runtime_profile_metrics["Runtime/env_step_seconds"] = (
-                    time.perf_counter() - phase_start_time
-                )
             self._write_phase_progress(
                 phase="env_step_end",
                 episode=episode,
@@ -342,6 +365,20 @@ def run_episodes(
                 )
                 feedback = getattr(self.model, "interval_reward_feedback", None)
                 if callable(feedback):
+                    if audit:
+                        from algorithms.ti_marl.runtime.reward_feedback import merge_reward_evidence
+
+                        # Training charges the same pre-correction request measured
+                        # for evaluation, including any site under BAU fallback.
+                        excess = [
+                            site["requested_exceedance_kwh"]
+                            for site in audit_record["sites"].values()
+                        ]
+                        if all(value is not None for value in excess):
+                            self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
+                                self._entity_step_info.get("thesis_reward_terms", {}),
+                                {"proposal_exceedance_kwh": math.fsum(excess)},
+                            )
                     self._entity_step_info.update(
                         feedback(self.env, time_step, self._entity_step_info)
                     )
@@ -741,6 +778,8 @@ def run_episodes(
 
             time_step += 1
 
+        if audit:
+            audit.finish()
         if comparison:
             comparison.finish(self)
         on_episode_end = getattr(self.model, "on_episode_end", None)

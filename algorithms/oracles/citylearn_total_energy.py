@@ -22,6 +22,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
@@ -214,7 +215,10 @@ def _parse_profile(raw: Any) -> tuple[float, ...]:
 
 
 def _connected_intervals(frame: pd.DataFrame) -> list[tuple[int, int, str]]:
-    """Return maximal ``state == 1`` intervals as ``[start, end)``."""
+    """Return scheduled sessions, including consecutive visits of the same vehicle."""
+    from citylearn.internal.kpi import CityLearnKPIService
+
+    from algorithms.runtime.weekly_ev_service import is_departure
 
     required = {"electric_vehicle_charger_state", "electric_vehicle_id"}
     missing = required - set(frame.columns)
@@ -224,6 +228,16 @@ def _connected_intervals(frame: pd.DataFrame) -> list[tuple[int, int, str]]:
         dtype=np.float64
     )
     identifiers = frame["electric_vehicle_id"].fillna("").astype(str).to_numpy()
+    schedule = SimpleNamespace(
+        electric_vehicle_charger_state=states,
+        electric_vehicle_id=identifiers,
+        electric_vehicle_session_id=frame["electric_vehicle_session_id"].to_numpy()
+        if "electric_vehicle_session_id" in frame
+        else None,
+        electric_vehicle_departure_time=frame["electric_vehicle_departure_time"].to_numpy()
+        if "electric_vehicle_departure_time" in frame
+        else None,
+    )
     connected = states == 1.0
     intervals: list[tuple[int, int, str]] = []
     cursor = 0
@@ -235,7 +249,11 @@ def _connected_intervals(frame: pd.DataFrame) -> list[tuple[int, int, str]]:
         if not identifier or identifier.lower() == "nan":
             raise ValueError(f"Connected charger row {cursor} has no EV id.")
         end = cursor + 1
-        while end < len(frame) and connected[end] and identifiers[end].strip() == identifier:
+        while (
+            end < len(frame)
+            and identifiers[end].strip() == identifier
+            and not is_departure(CityLearnKPIService, schedule, end - 1)
+        ):
             end += 1
         intervals.append((cursor, end, identifier))
         cursor = end
@@ -403,14 +421,13 @@ def _arrival_soc(
     frame: pd.DataFrame,
     session_start: int,
     *,
-    ev_id: str,
     default_soc: float,
     default_source: str,
     episode_start: int,
 ) -> tuple[float, str]:
     if "electric_vehicle_current_soc" in frame:
         candidate = frame.iloc[session_start]["electric_vehicle_current_soc"]
-        if pd.notna(candidate):
+        if pd.notna(candidate) and float(candidate) >= 0:
             return _soc(candidate, default=default_soc), "current_soc"
     arrival_column = "electric_vehicle_estimated_soc_arrival"
     # A non-zero CityLearn episode is reset at its local time step zero.  The
@@ -421,21 +438,27 @@ def _arrival_soc(
     if session_start == episode_start and episode_start > 0:
         if arrival_column in frame:
             candidate = frame.iloc[session_start][arrival_column]
-            if pd.notna(candidate):
+            if pd.notna(candidate) and float(candidate) >= 0:
                 return (
                     _soc(candidate, default=default_soc),
                     "arrival_at_episode_start",
                 )
         return float(default_soc), f"{default_source}_episode_reset"
     if arrival_column in frame:
-        if session_start > 0:
-            previous = frame.iloc[session_start - 1]
-            previous_id = str(previous.get("electric_vehicle_id", "")).strip()
-            if previous_id == ev_id and pd.notna(previous[arrival_column]):
-                return _soc(previous[arrival_column], default=default_soc), "incoming_previous"
-        candidate = frame.iloc[session_start][arrival_column]
-        if pd.notna(candidate):
-            return _soc(candidate, default=default_soc), "arrival_at_start"
+        from citylearn.data import ChargerSimulation
+
+        index = ChargerSimulation.arrival_soc_index(
+            frame["electric_vehicle_charger_state"].to_numpy(),
+            frame["electric_vehicle_id"].to_numpy(),
+            frame[arrival_column].to_numpy(dtype=float),
+            session_start,
+            frame["electric_vehicle_session_id"].to_numpy()
+            if "electric_vehicle_session_id" in frame
+            else None,
+        )
+        if index is not None:
+            source = "incoming_previous" if index < session_start else "arrival_at_start"
+            return _soc(frame.iloc[index][arrival_column], default=default_soc), source
     return float(default_soc), str(default_source)
 
 
@@ -597,6 +620,13 @@ def build_citylearn_total_energy_problem(
             if bool(charger.get("autosize", False)):
                 raise UnsupportedEquipmentModel("Autosized EV chargers are not supported.")
             frame = read_frame(dataset_root, charger.get("charger_simulation"))
+            if physics == "conservative" and "electric_vehicle_estimated_soc_arrival" in frame:
+                estimates = frame["electric_vehicle_estimated_soc_arrival"].astype(float)
+                frame = frame.assign(
+                    electric_vehicle_estimated_soc_arrival=estimates.where(
+                        estimates <= 1, estimates / 100
+                    )
+                )
             if end > len(frame):
                 raise ValueError(f"Requested source window exceeds charger {charger_id!r}.")
             attributes = dict(charger.get("attributes") or {})
@@ -659,7 +689,6 @@ def build_citylearn_total_energy_problem(
                 arrival_soc, initial_source = _arrival_soc(
                     frame,
                     clipped_start,
-                    ev_id=ev_id,
                     default_soc=schema_initial_soc,
                     default_source=schema_initial_source,
                     episode_start=start,

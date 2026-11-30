@@ -70,6 +70,7 @@ class ConstructorPriceRule(ComparatorInterface):
         )
 
         self.rule_inputs = RuleInputs(self.rule)
+        self.proposals = None
 
     def attach_environment(self, **kwargs):
         super().attach_environment(**kwargs)
@@ -79,11 +80,14 @@ class ConstructorPriceRule(ComparatorInterface):
         if training:
             raise ValueError("ConstructorPriceRule is an evaluation comparator")
         super().on_episode_start(episode=episode, training=training)
+        self.proposals = None
         self.rule.on_episode_start(episode=episode, training=training)
 
     def predict(self, observations, deterministic=None, *, context=None):
-        proposals = self.rule_inputs.predict(self.snapshot, observations)
-        requested = self.codec.decode_teacher_actions(self.snapshot, proposals, group_modes=MODES)
+        self.proposals = self.rule_inputs.predict(self.snapshot, observations)
+        requested = self.codec.decode_teacher_actions(
+            self.snapshot, self.proposals, group_modes=MODES
+        )
         dispatched = []
         for bundle in requested:
             domain = self.reservation(bundle.agent_id)
@@ -96,6 +100,9 @@ class ConstructorPriceRule(ComparatorInterface):
             except ReservationUnavailable:
                 dispatched.append(domain.verified_fallback(bundle.agent_id))
         return self.codec.encode(self.snapshot, dispatched)
+
+    def audit_action_proposal(self):
+        return self.proposals
 
     def update(self, *args, **kwargs):
         return None

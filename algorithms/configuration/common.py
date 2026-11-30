@@ -84,7 +84,21 @@ class RuntimeConfig(BaseModel):
     )
 
 
+class ActionAuditConfig(BaseModel):
+    """Typed observation, forecast and service contract used by the Chapter 7 action check."""
+
+    typed_interfaces_dir: str
+    simulator_bindings_path: str
+    issued_forecasts_path: str | None = None
+    reservation_error_kw: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    metered_export_reserve: bool = False
+    ev_service_tolerance_ratio: float = Field(default=0.05, ge=0, le=1)
+    reserve_programmes_in_certified_window: bool = True
+    reservation_budget_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+
+
 class TrackingConfig(BaseModel):
+    action_audit: Optional[ActionAuditConfig] = None
     metrics_enabled: bool = True
     mlflow_enabled: bool = Field(default=False, description="If false, skips MLflow tracking")
     tags: Dict[str, Any] = Field(

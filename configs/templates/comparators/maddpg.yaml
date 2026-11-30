@@ -6,6 +6,10 @@ metadata:
 job:
   profile: train
 tracking:
+  action_audit:
+    typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
+    simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
   mlflow_enabled: false
 simulator:
   dataset_name: core_30
@@ -28,7 +32,8 @@ simulator:
     mode: end
     include_business_as_usual: false
 training:
-  episodes: 1
+  # Eight training weeks give 5376 transitions, including the 5000-step warm-up.
+  episodes: 8
   seed: 22
   steps_between_training_updates: 4
 checkpointing:

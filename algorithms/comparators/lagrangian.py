@@ -44,6 +44,7 @@ class MAPPOLagrangian(ComparatorInterface):
             torch.optim.Adam(self.cost_critic.parameters(), lr=settings.critic_lr),
         )
         self.multiplier = 0.0
+        self.last_requested_exceedance_kwh = None
         self.rollout = []
         self.penalties = settings.reward_penalties.model_copy(
             update={"proposal_exceedance_kwh": 0.0}
@@ -83,9 +84,10 @@ class MAPPOLagrangian(ComparatorInterface):
             self.compiler.compile(next_observation_payload), next_observation_payload, self.info
         )
 
-    def _term_pair(self):
-        info = dict(self.info)
-        terms = dict(info.get("thesis_reward_terms", {}))
+    def _requested_exceedance(self):
+        reported = self.info.get("thesis_reward_terms", {}).get("proposal_exceedance_kwh")
+        if reported is not None:
+            return reported
         measured = [
             prelimit_exceedance_kwh(
                 self.snapshot,
@@ -95,13 +97,21 @@ class MAPPOLagrangian(ComparatorInterface):
             )
             for b in self.bundles
         ]
-        cost = terms.get("proposal_exceedance_kwh")
+        if any(value is None for value in measured):
+            return None
+        return math.fsum(measured)
+
+    def observe_transition(self, **kwargs):
+        self.last_requested_exceedance_kwh = self._requested_exceedance()
+
+    def _term_pair(self):
+        self.observe_transition()
+        cost = self.last_requested_exceedance_kwh
         if cost is None:
-            if any(value is None for value in measured):
-                raise ValueError(
-                    "The simulator did not provide complete requested-exceedance evidence"
-                )
-            cost = terms["proposal_exceedance_kwh"] = math.fsum(measured)
+            raise ValueError("The simulator did not provide complete requested-exceedance evidence")
+        info = dict(self.info)
+        terms = dict(info.get("thesis_reward_terms", {}))
+        terms["proposal_exceedance_kwh"] = cost
         info["thesis_reward_terms"] = terms
         reward = operating_reward(
             info, reference_sites=self.initial_population, penalties=self.penalties
@@ -206,18 +216,22 @@ class MAPPOLagrangian(ComparatorInterface):
                                 for k, score, _ in scores
                             ]
                         )
-                        ratio = changes.sum().exp()
+                        # V1-Independent applies the site advantage to each
+                        # sampled choice, clipping each probability ratio.
+                        ratio = changes.exp()
                         detached = changes.detach()
                         estimates.append((detached.expm1() - detached).mean())
                         adv = advantages[i][site] / (1.0 + self.multiplier)
                         clipped = ratio.clamp(1 - settings.clip_eps, 1 + settings.clip_eps)
-                        entropy = torch.stack([e for _, _, e in scores]).sum()
+                        entropy = torch.stack([e for _, _, e in scores])
                         losses.append(
-                            -torch.minimum(ratio * adv, clipped * adv)
-                            - settings.entropy_coeff * entropy
+                            (
+                                -torch.minimum(ratio * adv, clipped * adv)
+                                - settings.entropy_coeff * entropy
+                            ).sum()
                         )
                     if losses:
-                        (torch.stack(losses).mean() / len(indices)).backward()
+                        (torch.stack(losses).sum() / len(indices)).backward()
                         mean_kl_sum += float(torch.stack(estimates).mean())
                 for model in (self.actor, *critics):
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
@@ -247,7 +261,10 @@ class MAPPOLagrangian(ComparatorInterface):
             optimizer.load_state_dict(saved)
 
     def get_diagnostic_metrics(self):
-        return {"MAPPOLagrangian/cost_multiplier": self.multiplier}
+        metrics = {"MAPPOLagrangian/cost_multiplier": self.multiplier}
+        if self.last_requested_exceedance_kwh is not None:
+            metrics["MAPPOLagrangian/requested_exceedance_kwh"] = self.last_requested_exceedance_kwh
+        return metrics
 
     def export_artifacts(self, output_dir, context=None):
         path = Path(self.save_checkpoint(output_dir, 0))

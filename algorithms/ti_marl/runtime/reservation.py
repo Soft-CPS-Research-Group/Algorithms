@@ -921,6 +921,30 @@ class SiteReservation:
             "horizon_seconds": self.edges[-1],
         }
 
+    def check_request(self, commands):
+        """Check the exact first action with all future discrete choices still free.
+
+        The model is private to this audit. Add equalities, preserving every
+        existing bound, including the protected service and forced-mode rows.
+        """
+        if commands.keys() != self.units.keys():
+            raise ReservationUnavailable("Requested actions do not cover the site's equipment")
+        for key, (mode, signed_kw) in commands.items():
+            if not math.isfinite(signed_kw):
+                raise ReservationUnavailable(f"{key}: unknown requested power")
+            if mode not in self.equipment_modes(key):
+                raise ReservationInfeasible(f"{key}: requested mode is unavailable")
+            for candidate in self.modes[key]:
+                bit = self.binary.get((key, 0, candidate))
+                if bit is not None:
+                    selected = float(candidate == mode)
+                    self.model.row({bit: 1.0}, selected, selected)
+            col = self.controls.get((key, 0, mode))
+            if col is not None:
+                power = abs(signed_kw)
+                self.model.row({col: 1.0}, power, power)
+        self.model.solve()
+
     def reconcile(self, raw):
         """Minimum altered modes, then minimum normalised power change (V0)."""
         if self.fixed_modes:

@@ -24,6 +24,7 @@ from algorithms.oracles.total_energy_milp import solve_total_energy_schedule
 
 
 class MILPPolicy(BaseAgent):
+    allow_programme_shortfall = False
     _use_raw_observations = True
     requires_final_pipeline_stage = True
 
@@ -265,11 +266,12 @@ class MILPPolicy(BaseAgent):
         now = self.start + self._step
         end = self._decision_end(now)
         problem = self._build_problem(now, end, observations)
-        if self._resolved_at_boundary:
+        service_first = self.weekly or self.allow_programme_shortfall
+        if self._resolved_at_boundary or service_first:
             problem = replace(
                 problem,
                 deferrable_cycles=tuple(
-                    c
+                    replace(c, allow_service_shortfall=c.must_run) if service_first else c
                     for c in problem.deferrable_cycles
                     if c.cycle_id not in self._resolved_at_boundary
                 ),
@@ -319,6 +321,9 @@ class MILPPolicy(BaseAgent):
             "solver": result.solver.to_dict(),
             "model_cost_eur": result.cost_eur,
             "model_ev_shortfall_kwh": result.minimum_total_ev_shortfall_kwh,
+            "realized_model_ev_shortfall_kwh": result.realized_total_ev_shortfall_kwh,
+            "model_programme_shortfall_kwh": result.realized_programme_shortfall_kwh,
+            "minimum_model_service_shortfall_kwh": result.minimum_service_shortfall_kwh,
             "problem_sha256": hashlib.sha256(problem.to_json().encode()).hexdigest(),
             "observed_storage_energy_kwh": {f"{b}/{a}": v[0] for (b, a), v in storage.items()},
             "observed_ev_energy_kwh": {f"{b}/{a}": v[0] for (b, a), v in ev.items()},
@@ -332,6 +337,11 @@ class MILPPolicy(BaseAgent):
             ),
             "service_phase_optimal": result.service_phase_optimal,
         }
+        if self.weekly and self._plan_step is None:
+            row["carried_running_programmes"] = {
+                cid: {"start": at, "profile": cycle.load_profile_kwh}
+                for cid, (at, cycle) in self._started.items()
+            }
         if result.schedule is None:
             return self._no_plan({**row, "decision_seconds": time.perf_counter() - begin, "failed": True})
         schedule = result.schedule

@@ -745,7 +745,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             ],
         }
 
-        if metadata["topology_mode"] == "dynamic" and "LocalMPC" in self._algorithm_names:
+        if metadata["topology_mode"] == "dynamic":
             # Only changes already applied by the simulator are observable.
             metadata["applied_topology_changes"] = tuple(
                 (event["id"], event["target_member_id"])

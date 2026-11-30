@@ -59,13 +59,10 @@ class IndividualDomain:
         return bundle
 
 
-class ComparatorInterface(BaseAgent):
-    requires_entity_observation_context = True
-    requires_final_pipeline_stage = True
-    _use_raw_observations = True
+class ComparatorView:
+    """Decision-time observations and reservations shared by actors and the passive audit."""
 
-    def __init__(self, config, settings):
-        super().__init__()
+    def __init__(self, settings):
         self.settings = settings
         self._attachment = None
         self.compiler = TypedInterfaceCompiler(
@@ -156,6 +153,16 @@ class ComparatorInterface(BaseAgent):
             reserve_programmes_in_certified_window=self.settings.reserve_programmes_in_certified_window,
             budget_seconds=self.settings.reservation_budget_seconds,
         )
+
+
+class ComparatorInterface(ComparatorView, BaseAgent):
+    requires_entity_observation_context = True
+    requires_final_pipeline_stage = True
+    _use_raw_observations = True
+
+    def __init__(self, config, settings):
+        BaseAgent.__init__(self)
+        ComparatorView.__init__(self, settings)
 
 
 def preparation_artifact(source, output_dir):

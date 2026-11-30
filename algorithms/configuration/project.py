@@ -91,6 +91,13 @@ class ProjectConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_cross_constraints(self) -> "ProjectConfig":
+        if self.tracking.action_audit is not None and (
+            self.simulator.interface != "entity"
+            or self.simulator.central_agent
+            or len(self.pipeline) != 1
+            or self.pipeline[0].count != 1
+        ):
+            raise ValueError("Action auditing requires one controller and per-site entity actions")
         week = self.evaluation.comparison_week
         if week is not None:
             sim = self.simulator

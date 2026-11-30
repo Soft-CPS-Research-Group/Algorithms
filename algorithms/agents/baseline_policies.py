@@ -96,8 +96,12 @@ class _OperationalBaselinePolicy(RulePolicyBase):
     defer_ev_on_reduction = True
 
     def __init__(self, config: Dict[str, Any]) -> None:
-        super().__init__(config)
         hyper = config.get("algorithm", {}).get("hyperparameters") or {}
+        self._charger_observations_only = bool(hyper.get("thesis_thresholds")) or (
+            getattr(self, "_uses_user_target", False)
+            and config.get("simulator", {}).get("interface") == "entity"
+        )
+        super().__init__(config)
         self.thesis_thresholds = hyper.get("thesis_thresholds")
         self._last_passive_kw: dict[str, float] = {}
         self.storage_min_soc: float = float(hyper.get("storage_min_soc", 0.20))
@@ -294,6 +298,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         del deterministic, context
         actions: List[List[float]] = []
         self._dispatch_budgets = {}
+        observations = [self._meter_row(row, idx) for idx, row in enumerate(observations)]
         self._shared_community_budget = None
         self._observed_storage_info = {}
 
@@ -308,7 +313,9 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             self._refresh_storage_info(agent_idx, np.asarray(raw_obs, dtype=float), obs_map)
             self._init_dispatch_budget(agent_idx, np.asarray(raw_obs, dtype=float), obs_map)
 
-        if self.uses_community_dispatch and observations:
+        # The thesis rule receives a published aggregate. Reconstructing it
+        # from private meters would bypass a missing community observation.
+        if self.uses_community_dispatch and observations and not self.thesis_thresholds:
             passive_nets = [
                 self._observed_passive_net_kw(np.asarray(obs, dtype=float), self._obs_index[idx])
                 for idx, obs in enumerate(observations)
@@ -452,6 +459,34 @@ class _OperationalBaselinePolicy(RulePolicyBase):
     def on_episode_start(self, *, episode, training):
         super().on_episode_start(episode=episode, training=training)
         self._last_passive_kw.clear()
+
+    def _meter_row(self, raw, index):
+        row = np.where(np.isin(raw, (self._missing_observation_value, -9999.0)), np.nan, raw)
+        if not self._charger_observations_only:
+            return row
+        names = self._obs_index[index]
+        # Headroom and settled net power depend on the passive balance. A
+        # fault in a primitive can leave its pre-fault derivatives in the row.
+        if any(
+            name in names and not np.isfinite(row[names[name]])
+            for name in ("non_shiftable_load", "solar_generation")
+        ):
+            for name, column in names.items():
+                if "forecast" in name or "community" in name:
+                    continue
+                if (
+                    "headroom_kw" in name
+                    or "surplus_power_kw" in name
+                    or name
+                    in {
+                        "net_power_kw",
+                        "import_power_kw",
+                        "export_power_kw",
+                        "net_electricity_consumption",
+                    }
+                ):
+                    row[column] = np.nan
+        return row
 
     def _set_site_thresholds(self, agent_idx):
         site = self._agent_buildings[agent_idx]
@@ -1356,7 +1391,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             building_name=building_name,
             feature="soc",
             generic_names=["electric_vehicle_soc", "connected_electric_vehicle_at_charger_soc"],
-            default=0.0,
+            default=float("nan") if self._charger_observations_only else 0.0,
         )
         required_soc = self._get_ev_value(
             obs,
@@ -1368,8 +1403,14 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                 "electric_vehicle_required_soc_departure",
                 "connected_electric_vehicle_at_charger_required_soc_departure",
             ],
-            default=current_soc,
+            default=float("nan") if self._charger_observations_only else current_soc,
         )
+        if self._charger_observations_only and not (
+            math.isfinite(current_soc) and math.isfinite(required_soc)
+        ):
+            # The SOC or the request is unknown. Keep this connector idle
+            # and let the other equipment at the site continue.
+            state, current_soc, required_soc = 0.0, 0.0, 0.0
         fallback_capacity = (
             self.default_capacity
             if charger_info is None
@@ -2079,6 +2120,8 @@ class NormalTargetPolicy(NormalPolicy):
     assuming unobserved charger/battery efficiencies. If that command is below
     the charger minimum, stop below the target instead of overshooting it.
     """
+
+    _uses_user_target = True
 
     def __init__(self, config: Dict[str, Any]) -> None:
         config = dict(config)

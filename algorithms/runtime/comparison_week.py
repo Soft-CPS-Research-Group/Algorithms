@@ -8,6 +8,7 @@ from pathlib import Path
 from citylearn.internal.comparison import context, digest, inventory
 
 from algorithms.runtime.atomic import atomic_json
+from algorithms.runtime.weekly_ev_service import WeeklyEVService, paired_ev_service, session_key
 from algorithms.ti_marl.runtime.reward_feedback import _settled_cost
 
 STEPS_PER_DAY = 96
@@ -125,12 +126,19 @@ class ComparisonWeek:
             raise ValueError("Expected a completed BAU weekly result")
         self.costs = []
         self.cohort = set()
+        self.evs = WeeklyEVService()
+        self.next_step = self.start
 
     def begin(self, controller, payload, info):
         env = controller.env
         if env.seconds_per_time_step != 900 or env.episode_tracker.episode_start_time_step != 0:
             raise ValueError("Weekly comparisons require quarter hours and a common dataset origin")
         payload, info, history = run_bau_prefix(controller, self.start, payload, info)
+        if env.time_step != self.start:
+            raise ValueError(
+                "BAU prefix reached a different handover interval from the scored week"
+            )
+        self.evs.begin(env)
         records = [r for r in env.get_deferrable_service_audit()["records"] if r["included"]]
         self.previous_resolved = {
             programme_key(r) for r in records if r["state"] in {"completed", "missed", "cancelled"}
@@ -141,8 +149,10 @@ class ComparisonWeek:
         if self.reference is not None:
             ref = self.reference
             if (
-                ref["controller"] != "NormalTargetPolicy"
-                or ref["schema"] != "comparison-week-v1"
+                ref.get("controller") != "NormalTargetPolicy"
+                or ref.get("schema") != "comparison-week-v2"
+                or not isinstance(ref.get("ev_sessions"), list)
+                or not ref.get("programme_cohort_sha256")
                 or ref["start_time_step"] != self.start
                 or ref["scored_steps"] != WEEK
                 or ref["continuation_steps"] != STEPS_PER_DAY
@@ -164,11 +174,16 @@ class ComparisonWeek:
         return payload, info
 
     def record(self, env, step):
-        if env.time_step != step + 1:
-            raise ValueError("Weekly accounting must follow the completed physical interval")
+        if (
+            step != self.next_step
+            or env.time_step != step + 1
+            or step >= self.start + WEEK + STEPS_PER_DAY
+        ):
+            raise ValueError("Weekly accounting must follow every completed interval exactly once")
+        self.evs.record(env, step, enrol=step < self.start + WEEK)
         if step < self.start + WEEK:
             cost = _settled_cost(env, step)
-            if cost is None or not math.isfinite(cost) or step != self.start + len(self.costs):
+            if cost is None or not math.isfinite(cost):
                 raise ValueError(f"Missing or unordered weekly settlement at step {step}")
             self.costs.append(cost)
         if step + 1 == self.start + WEEK:
@@ -178,28 +193,90 @@ class ComparisonWeek:
                 programme_key(r) for r in records if r["included"]
             } - self.previous_resolved
             self.week_service = self.programme_service(records)
+            self.week_ev_service = self.evs.summary()
+        self.next_step += 1
 
-    def programme_service(self, records):
+    def programme_service(self, records, cohort=None):
+        cohort = self.cohort if cohort is None else cohort
         states = {state: 0 for state in ("completed", "missed", "pending", "running", "cancelled")}
+        energies = {
+            name: []
+            for name in (
+                "requested_energy_kwh",
+                "served_energy_kwh",
+                "final_unserved_energy_kwh",
+                "outstanding_energy_kwh",
+            )
+        }
         found = set()
         for row in records:
             key = programme_key(row)
-            if key in self.cohort:
+            if key in cohort:
                 if key in found or not row["included"]:
                     raise ValueError("Duplicate or excluded programme in the weekly service cohort")
                 states[row["state"]] += 1
                 found.add(key)
-        if self.cohort != found:
+                for name, observed in energies.items():
+                    value = row.get(name)
+                    if value is not None and math.isfinite(value) and value >= 0:
+                        observed.append(value)
+        if cohort != found:
             raise ValueError("Incomplete weekly programme service audit")
-        return states
+        return {
+            **states,
+            **{
+                name: math.fsum(values) if len(values) == len(cohort) else None
+                for name, values in energies.items()
+            },
+        }
 
     def finish(self, controller):
         env = controller.env
-        if env.time_step != self.start + WEEK + STEPS_PER_DAY or len(self.costs) != WEEK:
+        if (
+            env.time_step != self.start + WEEK + STEPS_PER_DAY
+            or self.next_step != env.time_step
+            or len(self.costs) != WEEK
+        ):
             raise ValueError("Incomplete comparison week or continuation")
         billed = math.fsum(self.costs)
+        ev_service = self.evs.summary()
+        ev_keys = [session_key(r) for r in self.evs.sessions]
+        cohort_hash = digest(sorted(ev_keys, key=lambda key: json.dumps(key)))
+        programme_hash = digest(sorted(self.cohort))
+        reference = self.reference
+        if reference is not None and (
+            reference.get("ev_cohort_sha256") != cohort_hash
+            or reference.get("programme_cohort_sha256") != programme_hash
+        ):
+            raise ValueError("The service cohort differs from the paired BAU week")
+        paired = paired_ev_service(
+            self.evs.sessions,
+            reference["ev_sessions"] if reference is not None else self.evs.sessions,
+        )
+        adjustment = -self.price * (self.final - self.initial)
+        deficit_cost = ev_service["deficit_cost_eur"] if not ev_service["pending_count"] else None
+        records = env.get_deferrable_service_audit()["records"]
+        due = (
+            {
+                programme_key(r)
+                for r in records
+                if r["included"] and self.start <= r["deadline_time_step"] < self.start + WEEK
+            }
+            if all(r.get("deadline_time_step") is not None for r in records if r["included"])
+            else None
+        )
         result = {
-            "schema": "comparison-week-v1",
+            "schema": "comparison-week-v2",
+            "ev_cohort_sha256": cohort_hash,
+            "programme_cohort_sha256": programme_hash,
+            "matched_ev_service": paired,
+            "ev_service_at_week_end": self.week_ev_service,
+            "same_evs_after_continuation": ev_service,
+            "ev_sessions": self.evs.sessions,
+            "equal_service_billed_eur": billed + deficit_cost if deficit_cost is not None else None,
+            "equal_service_adjusted_eur": billed + adjustment + deficit_cost
+            if deficit_cost is not None
+            else None,
             "controller": controller.config["pipeline"][0]["algorithm"],
             "start_time_step": self.start,
             "scored_steps": WEEK,
@@ -209,11 +286,12 @@ class ComparisonWeek:
             "billed_eur": billed,
             "initial_stationary_kwh": self.initial,
             "final_stationary_kwh": self.final,
-            "adjusted_eur": billed - self.price * (self.final - self.initial),
+            "adjusted_eur": billed + adjustment,
             "programme_service_at_week_end": self.week_service,
-            "same_programmes_after_continuation": self.programme_service(
-                env.get_deferrable_service_audit()["records"]
-            ),
+            "same_programmes_after_continuation": self.programme_service(records),
+            "programmes_due_in_scored_week": self.programme_service(records, due)
+            if due is not None
+            else None,
         }
         atomic_json(
             Path(controller.config["runtime"]["job_dir"]) / "results/comparison-week.json", result

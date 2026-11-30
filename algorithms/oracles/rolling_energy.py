@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from algorithms.oracles.citylearn_total_energy import (
+    _connected_intervals,
     build_citylearn_total_energy_problem,
 )
 from algorithms.oracles.total_energy_milp import DeferrableCycle, TotalEnergyProblem
@@ -107,8 +108,15 @@ class BoundedDatasetForecast:
         if self.weekly and built.diagnostics.runtime_drift_initial_soc_ev_session_ids:
             raise ValueError("Weekly oracle requires known arrival SOC for future EV sessions.")
         sessions = []
+        continuing_sessions = []
         for session in problem.ev_sessions:
-            frame = visible[self._charger_files[(session.building_id, session.action_name)]]
+            filename = self._charger_files[(session.building_id, session.action_name)]
+            frame = visible[filename]
+            if self.weekly and start > 0 and session.start_time_step == 0:
+                source = self._cache[(Path(built.diagnostics.dataset_root) / filename).resolve()]
+                cut = source.iloc[start - 1 : start + 1]
+                if any(a == 0 and b == 2 for a, b, _ in _connected_intervals(cut)):
+                    continuing_sessions.append(session.session_id)
             # A right-censored connection has no invented departure. Its
             # announced user target is nevertheless the horizon reserve; this
             # prevents endless deferral and borrowing charge beyond the job.
@@ -137,6 +145,7 @@ class BoundedDatasetForecast:
                 **problem.metadata,
                 "source_start_time_step": start,
                 "source_end_time_step_exclusive": end,
+                "continuing_ev_sessions_at_boundary": continuing_sessions,
                 "forecast": f"perfect_dataset_values_bounded_to_{limit}h",
                 "global_optimum_claim": False,
             },
@@ -210,6 +219,7 @@ def update_measured_problem(
                 latest_start_time_step=0,
                 load_profile_kwh=tail,
                 must_run=True,
+                allow_service_shortfall=False,
             )
         )
         running_actions.add(cycle_id)

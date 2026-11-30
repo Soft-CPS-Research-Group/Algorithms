@@ -267,6 +267,10 @@ def validate_inputs(config, schema):
 
     assets = list(agent_assets(config.get("pipeline", []), "pipeline"))
     assets.extend(agent_assets(config.get("evaluation", {}), "evaluation"))
+    assets.extend(
+        agent_assets((config.get("tracking") or {}).get("action_audit"), "tracking.action_audit")
+    )
+    asset_records = {}
     for label, asset in assets:
         if not asset.exists():
             raise FileNotFoundError(f"Missing agent input {label}: {asset}")
@@ -276,14 +280,15 @@ def validate_inputs(config, schema):
             else [asset]
         )
         for path in files:
-            records.append(
-                {
+            if path not in asset_records:
+                asset_records[path] = {
                     "path": str(path),
                     "sha256": file_hash(path),
                     "bytes": path.stat().st_size,
-                    "references": [label],
                 }
-            )
+            # Keep the existing per-reference provenance and checkpoint digest
+            # while hashing a shared forecast archive only once.
+            records.append({**asset_records[path], "references": [label]})
     report = {
         "version": "algorithms.inputs.v1",
         "resolved_schema": schema,

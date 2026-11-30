@@ -49,6 +49,7 @@ class SiteMPC(MILPPolicy):
     """Reuse the oracle's service-first objectives and CityLearn action conversion."""
 
     declaration: dict[str, Any] | None
+    allow_programme_shortfall = True
 
     def __init__(
         self,
@@ -254,6 +255,8 @@ class SiteMPC(MILPPolicy):
         now: int,
         observations: ObservationRows,
         running: RunningCycles,
+        *,
+        end: int | None = None,
     ) -> pd.DataFrame:
         """Resolve the programme currently announced and restore a confirmed running tail."""
 
@@ -336,7 +339,7 @@ class SiteMPC(MILPPolicy):
                     request.profile_id,
                     earliest,
                     last - now,
-                    read("must_run") > 0.5,
+                    read("must_run") > 0.5 and (end is None or last < end),
                 ]
             ],
             columns=columns,
@@ -378,7 +381,7 @@ class SiteMPC(MILPPolicy):
         if not pv_active and pv_now > 1e-5:
             raise SiteUnavailable("measured PV generation without an attached PV model")
         price_now = self._local("electricity_pricing", "district__electricity_pricing")
-        active_targets: dict[str, float] = {}
+        active_targets: dict[str, tuple[float, int]] = {}
         # Cloned devices may share a source profile or connection file. Their
         # current connections and announced requests are still independent.
         charger = {}
@@ -475,19 +478,23 @@ class SiteMPC(MILPPolicy):
                         raise SiteUnavailable(
                             f"Cannot identify the announced EV and departure on {identifier}"
                         )
-                    final = min(size - 1, int(math.ceil(until)) - 1)
+                    remaining_steps = int(math.ceil(until))
+                    final = min(size - 1, remaining_steps - 1)
                     final = max(0, final)
                     data.loc[:final, "electric_vehicle_charger_state"] = 1
                     data.loc[:final, "electric_vehicle_id"] = current_id
                     data.loc[:final, "electric_vehicle_current_soc"] = meter("connected_ev_soc")
                     target = self._soc(meter("connected_ev_required_soc_departure"))
                     data.loc[:final, "electric_vehicle_required_soc_departure"] = target
-                    active_targets[f"electric_vehicle_storage_{identifier}"] = target
+                    active_targets[f"electric_vehicle_storage_{identifier}"] = (
+                        target,
+                        max(0, remaining_steps - size),
+                    )
                 return data
             if name in appliance:
                 aid, declaration = appliance[name]
                 return self._request_frame(
-                    aid, declaration, definition, root, now, observations, running
+                    aid, declaration, definition, root, now, observations, running, end=end
                 )
             return self._source(root, name)
 
@@ -528,6 +535,16 @@ class SiteMPC(MILPPolicy):
         sessions = []
         for session in problem.ev_sessions:
             identifier = session.action_name.removeprefix("electric_vehicle_storage_")
+            target, steps_after_horizon = active_targets[session.action_name]
+            # A later departure is not due at the planning boundary. Reserve
+            # only what even full-rate later charging cannot supply. This
+            # optimistic bound needs no forecast beyond the next 24 hours.
+            later_capacity = (
+                steps_after_horizon
+                * problem.timestep_hours
+                * session.max_charge_kw
+                * session.charge_efficiency
+            )
             sessions.append(
                 replace(
                     session,
@@ -535,7 +552,7 @@ class SiteMPC(MILPPolicy):
                     first_discharge_kw=available("charger", identifier, "discharge"),
                     required_final_energy_kwh=max(
                         session.minimum_energy_kwh,
-                        session.capacity_kwh * active_targets[session.action_name],
+                        session.capacity_kwh * target - later_capacity,
                     ),
                 )
             )

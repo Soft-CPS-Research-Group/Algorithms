@@ -5,19 +5,9 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from algorithms.configuration.agents import RuleBasedHyperparameters, TIMARLRewardPenalties
+from algorithms.configuration.common import ActionAuditConfig as ComparatorInterface
 from algorithms.configuration.milp import WeeklyOracleHyperparameters
 from algorithms.configuration.model import StrictModel
-
-
-class ComparatorInterface(StrictModel):
-    typed_interfaces_dir: str
-    simulator_bindings_path: str
-    issued_forecasts_path: str | None = None
-    reservation_error_kw: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    metered_export_reserve: bool = False
-    ev_service_tolerance_ratio: float = Field(default=0.05, ge=0, le=1)
-    reserve_programmes_in_certified_window: bool = True
-    reservation_budget_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
 
 
 class ConstructorPriceSettings(ComparatorInterface):
@@ -93,10 +83,12 @@ class PPOSettings(ActorCriticSettings):
 
 
 class MAPPOSettings(PPOSettings):
+    hidden_size: int = Field(default=256, gt=0)
     gae_lambda: float = Field(default=1.0, ge=0, le=1)
 
 
 class AttentionSettings(MAPPOSettings):
+    hidden_size: int = Field(default=128, gt=0)
     attention_heads: int = Field(default=4, gt=0)
     attention_layers: int = Field(default=2, gt=0)
 
@@ -109,7 +101,6 @@ class AttentionSettings(MAPPOSettings):
 
 class PaddedSettings(MAPPOSettings):
     reference_sites: int | None = Field(default=None, gt=0)
-    hidden_size: int = Field(default=256, gt=0)
     pad_storage: int = Field(default=1, ge=0)
     pad_ev: int = Field(default=18, ge=0)
     pad_deferrable: int = Field(default=3, ge=0)
@@ -210,6 +201,7 @@ class GNNDTSettings(LearnedSettings):
     context_steps: Literal[20] = 20
     batch_size: Literal[64] = 64
     passes: int = Field(default=50, ge=1, le=50)
+    return_horizon_steps: int = Field(default=96, gt=0, le=672)
     return_percentile: Literal[50, 75, 90] = 75
     return_target: float | None = Field(default=None, allow_inf_nan=False)
     learning_rate: Literal[0.0001, 0.0003, 0.001] = 0.0003
@@ -257,7 +249,7 @@ class PASPOSettings(LearnedSettings):
     phase: Literal["gather", "train", "evaluate"]
     fixed_modes: dict[str, Literal["IDLE", "START", "CHARGE_EV"]]
     samples_path: str | None = None
-    preparation_seed: int = Field(default=22, ge=0)
+    preparation_seed: int | None = Field(default=None, ge=0)
     learning_rate: float = Field(default=0.0003, gt=0, allow_inf_nan=False)
     rollout_steps: int = Field(default=256, gt=0)
     ppo_epochs: int = Field(default=4, gt=0)
