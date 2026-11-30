@@ -93,7 +93,15 @@ class AlgorithmHyperparameters(BaseModel):
     )
 
 
+class RuleThresholdRatios(BaseModel):
+    pv_surplus: float = Field(ge=0, le=1)
+    local_import: float = Field(ge=0, le=1)
+    low_headroom: float = Field(ge=0, le=1)
+    community_import_kw_per_member: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+
 class RuleBasedHyperparameters(BaseModel):
+    thesis_thresholds: RuleThresholdRatios | None = None
     basic_price_policy: Literal["fixed_thresholds", "forecast_relative"] = "fixed_thresholds"
     basic_storage_policy: Literal["price_only", "self_consumption"] = "price_only"
     basic_cheap_price_eur_kwh: float = Field(
@@ -726,6 +734,12 @@ class RuleBasedAlgorithmConfig(BaseModel):
             raise ValueError(
                 "NormalTargetPolicy follows the user target; ev_normal_target_soc must be 0"
             )
+        if hyper.get("thesis_thresholds") is not None:
+            if name not in {"Smart", "RBCSmartLocalPolicy", "RBCCommunityPolicy"}:
+                raise ValueError("thesis_thresholds applies only to the Local and Community RBC pair")
+            thresholds = RuleThresholdRatios.model_validate(hyper["thesis_thresholds"])
+            if (name == "RBCCommunityPolicy") != (thresholds.community_import_kw_per_member is not None):
+                raise ValueError("Specify community_import_kw_per_member for the Community RBC only")
         defaults = policy_defaults(name, hyper)
         for key, default in defaults.items():
             hyper.setdefault(key, default)

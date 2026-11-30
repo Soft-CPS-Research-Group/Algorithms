@@ -214,6 +214,7 @@ class RulePolicyBase(BaseAgent):
             "step_hours": self.step_hours,
         }
         for attr in (
+            "thesis_thresholds",
             "basic_price_policy",
             "basic_storage_policy",
             "basic_cheap_price_eur_kwh",

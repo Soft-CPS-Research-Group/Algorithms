@@ -25,9 +25,11 @@ class BoundedDatasetForecast:
     """Perfect foresight restricted at the data boundary, not after optimization."""
 
     def __init__(
-        self, schema_path: str | Path, building_ids=None, *, physics="conservative", weekly=False
+        self, schema_path: str | Path, building_ids=None, *, physics="conservative", weekly=False,
+        continuation_hours=0,
     ):
         self.weekly = weekly
+        self.continuation_hours = continuation_hours
         self.physics = physics
         self.schema_path = Path(schema_path).resolve()
         payload = self.schema_path.read_bytes()
@@ -54,7 +56,7 @@ class BoundedDatasetForecast:
     def problem(
         self, start: int, end: int, *, episode_end: int | None = None
     ) -> TotalEnergyProblem:
-        limit = 168 if self.weekly else 24
+        limit = (168 + self.continuation_hours) if self.weekly else 24
         if start < 0 or end <= start or (end - start) * self.timestep_hours > limit + 1e-9:
             raise ValueError(f"A forecast must cover a positive window of at most {limit} hours.")
         if episode_end is not None and (not self.weekly or episode_end < end):

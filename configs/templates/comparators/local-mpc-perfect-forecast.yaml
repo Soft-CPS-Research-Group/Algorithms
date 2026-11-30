@@ -1,0 +1,47 @@
+# Development recipe. Set the eligible episode calendar and campaign budget before training or evaluation.
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: Chapter 7 comparators
+  run_name: local-mpc-perfect-forecast
+job:
+  profile: evaluate
+tracking:
+  mlflow_enabled: false
+simulator:
+  dataset_name: core_30
+  dataset_path: ./datasets/rec_pt_2023_core_30_v2/evaluation/core_30_normal.json
+  interface: entity
+  topology_mode: static
+  central_agent: false
+  building_ids: null
+  reward_function: RewardFunction
+  community_market:
+    enabled: true
+    local_price_ratio_to_grid_import: 0.8
+    grid_export_price: 0
+  simulation_start_time_step: 0
+  simulation_end_time_step: 672
+  episode_time_steps: 673
+  export:
+    profile: final
+    mode: end
+    include_business_as_usual: false
+training:
+  episodes: 0
+  seed: 22
+  steps_between_training_updates: 1
+evaluation:
+  episodes: 1
+pipeline:
+- algorithm: LocalMPC
+  count: 1
+  hyperparameters:
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+    forecast_error_kw: 0.0
+    time_limit_seconds: 10
+    mip_relative_gap: 0.01
+    demand_and_solar: perfect
+outputs:
+  model_artifacts: bundle
+bundle:
+  require_deployable: false

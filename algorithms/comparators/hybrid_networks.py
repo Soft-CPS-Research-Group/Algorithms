@@ -1,0 +1,128 @@
+"""Hybrid action distributions for fixed-input actor–critic comparators."""
+
+import torch
+from torch import nn
+from torch.distributions import Beta, Categorical
+from torch.nn import functional as F
+
+
+def mlp(in_features, width, output):
+    return nn.Sequential(
+        nn.Linear(in_features, width),
+        nn.ReLU(),
+        nn.Linear(width, width),
+        nn.ReLU(),
+        nn.Linear(width, output),
+    )
+
+
+def action_vector(modes, fractions):
+    return torch.cat((modes, fractions.unsqueeze(-1)), dim=-1).flatten(-2)
+
+
+def scale_fraction(bounds, modes, unit):
+    index = modes[..., None, None].expand(*modes.shape, 1, 2)
+    low, high = bounds.gather(-2, index).squeeze(-2).unbind(-1)
+    return low + (high - low) * unit
+
+
+def mixed_distribution(logits, params, mask, bounds, deterministic, given=None):
+    cat = Categorical(logits=logits.masked_fill(~mask, -torch.inf))
+    mode = (
+        given[0]
+        if given is not None
+        else (logits.masked_fill(~mask, -torch.inf).argmax(-1) if deterministic else cat.sample())
+    )
+    chosen_params = params.gather(-2, mode[..., None, None].expand(*mode.shape, 1, 2)).squeeze(-2)
+    distribution = Beta(
+        F.softplus(chosen_params[..., 0]) + 1, F.softplus(chosen_params[..., 1]) + 1
+    )
+    raw = (
+        given[1]
+        if given is not None
+        else (distribution.mean if deterministic else distribution.sample())
+    )
+    raw = raw.clamp(1e-5, 1 - 1e-5)
+    interval = bounds.gather(-2, mode[..., None, None].expand(*mode.shape, 1, 2)).squeeze(-2)
+    continuous = interval[..., 1] - interval[..., 0] > 1e-7
+    log_prob = cat.log_prob(mode) + torch.where(continuous, distribution.log_prob(raw), 0.0)
+    entropy = cat.entropy() + torch.where(continuous, distribution.entropy(), 0.0)
+    fractions = scale_fraction(bounds, mode, raw)
+    return mode, raw, fractions, log_prob.sum(-1), entropy.sum(-1)
+
+
+class OnPolicyNetwork(nn.Module):
+    """Independent local heads, or MAT's causal action decoder over sites."""
+
+    def __init__(self, family, inputs, slots, site_count, settings):
+        super().__init__()
+        self.family = family
+        self.slots = slots
+        width = settings.hidden_size
+        if family == "MAT":
+            self.embedding = mlp(inputs, width, width)
+            self.previous_action = nn.Linear(slots * 4, width, bias=False)
+            self.site_positions = nn.Parameter(torch.zeros(site_count, width))
+            layer = nn.TransformerDecoderLayer(
+                width, settings.attention_heads, width * 4, dropout=0, batch_first=True
+            )
+            self.decoder = nn.TransformerDecoder(layer, settings.attention_layers)
+            self.head = nn.Linear(width, slots * 9)
+        else:
+            count = 1 if family == "PaddedMAPPO" else site_count
+            self.heads = nn.ModuleList(mlp(inputs, width, slots * 9) for _ in range(count))
+        if family in {"MAT", "PaddedMAPPO"}:
+            self.state = nn.Linear(inputs, width)
+            layer = nn.TransformerEncoderLayer(
+                width, settings.attention_heads, width * 4, dropout=0, batch_first=True
+            )
+            self.central = nn.TransformerEncoder(layer, settings.attention_layers)
+            self.value = nn.Linear(width, 1)
+        else:
+            self.value = mlp(inputs * site_count, width, site_count)
+
+    def values(self, rows):
+        if self.family in {"MAT", "PaddedMAPPO"}:
+            return self.value(self.central(self.state(rows).unsqueeze(0))).reshape(-1)
+        return self.value(rows.flatten())
+
+    def _heads(self, hidden):
+        logits, shapes = hidden.reshape(-1, self.slots, 9).split((3, 6), -1)
+        return logits, shapes.unflatten(-1, (3, 2))
+
+    def _mat_heads(self, memory, shifted):
+        count = memory.shape[0]
+        tokens = memory + self.previous_action(shifted) + self.site_positions[:count]
+        mask = torch.ones(count, count, dtype=torch.bool, device=memory.device).triu(1)
+        local_memory_only = ~torch.eye(count, dtype=torch.bool, device=memory.device)
+        decoded = self.decoder(
+            tokens.unsqueeze(0), memory.unsqueeze(0), tgt_mask=mask, memory_mask=local_memory_only
+        )[0]
+        return self._heads(self.head(decoded))
+
+    def policy(self, rows, masks, bounds, deterministic=False, given=None):
+        if self.family != "MAT":
+            outputs = (
+                self.heads[0](rows)
+                if self.family == "PaddedMAPPO"
+                else torch.stack([net(row) for net, row in zip(self.heads, rows, strict=True)])
+            )
+            logits, shapes = self._heads(outputs)
+            return mixed_distribution(logits, shapes, masks, bounds, deterministic, given)
+
+        memory = self.embedding(rows)
+        if given is not None:
+            fractions = scale_fraction(bounds, given[0], given[1])
+            sequence = action_vector(F.one_hot(given[0], 3).float(), fractions)
+            shifted = torch.cat((torch.zeros_like(sequence[:1]), sequence[:-1]), dim=0)
+            logits, shapes = self._mat_heads(memory, shifted)
+            return mixed_distribution(logits, shapes, masks, bounds, deterministic, given)
+
+        shifted = [rows.new_zeros(self.slots * 4)]
+        outputs = []
+        for i in range(len(rows)):
+            logits, shapes = self._mat_heads(memory[: i + 1], torch.stack(shifted))
+            choice = mixed_distribution(logits[-1], shapes[-1], masks[i], bounds[i], deterministic)
+            outputs.append(choice)
+            shifted.append(action_vector(F.one_hot(choice[0], 3).float(), choice[2]))
+        return tuple(torch.stack(parts) for parts in zip(*outputs, strict=True))

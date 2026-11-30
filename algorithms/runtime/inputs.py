@@ -246,6 +246,10 @@ def validate_inputs(config, schema):
         "dataset_path",
         "schedule_path",
         "bc_oracle_schedule_path",
+        "issued_forecasts_path",
+        "samples_path",
+        "archive_path",
+        "validation_archive_path",
     }
 
     def agent_assets(value, label):

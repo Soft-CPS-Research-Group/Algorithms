@@ -1,0 +1,156 @@
+"""MADDPG and MATD3 over mixed actions with unreconciled joint replay."""
+
+import random
+from copy import deepcopy
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from algorithms.comparators.hybrid_networks import action_vector, mlp
+
+
+class OffPolicyLearner(nn.Module):
+    def __init__(self, family, input_size, slots, sites, settings):
+        super().__init__()
+        self.settings = settings
+        self.slots = slots
+        self.twin = family == "ThesisMATD3"
+        self.actors = nn.ModuleList(mlp(input_size, 256, slots * 6) for _ in sites)
+        self.critics = nn.ModuleList(
+            nn.ModuleList(
+                mlp(len(sites) * (input_size + slots * 4), 256, 1) for _ in range(1 + self.twin)
+            )
+            for _ in sites
+        )
+        self.target_actors = deepcopy(self.actors).requires_grad_(False)
+        self.target_critics = deepcopy(self.critics).requires_grad_(False)
+        self.actor_optimizers = [
+            torch.optim.Adam(a.parameters(), lr=settings.actor_lr) for a in self.actors
+        ]
+        self.critic_optimizers = [
+            torch.optim.Adam(c.parameters(), lr=settings.critic_lr) for c in self.critics
+        ]
+        self.replay = []
+        self.replay_cursor = 0
+        self.updates = 0
+
+    def _policy(
+        self, actor, state, mask, bounds, *, draw_mode=False, noise=0.0, clip=0.0, warmup=False
+    ):
+        logits, magnitude = actor(state).unflatten(-1, (self.slots, 6)).split(3, -1)
+        if warmup:
+            logits = torch.zeros_like(logits)
+        logits = logits.masked_fill(~mask, -torch.inf)
+        if draw_mode:
+            one_hot = F.gumbel_softmax(logits, tau=1.0, hard=True)
+        else:
+            one_hot = F.one_hot(logits.argmax(-1), 3).to(magnitude)
+        parameters = torch.rand_like(magnitude) if warmup else (1 + magnitude.tanh()) / 2
+        if noise:
+            parameters = (
+                parameters + (noise * torch.randn_like(parameters)).clamp(-clip, clip)
+            ).clamp(0, 1)
+        mapped = bounds[..., 0] + (bounds[..., 1] - bounds[..., 0]) * parameters
+        return one_hot, (one_hot * mapped).sum(-1)
+
+    @torch.no_grad()
+    def propose(self, rows, masks, bounds, deterministic, warmup):
+        output = [
+            self._policy(
+                actor,
+                rows[i],
+                masks[i],
+                bounds[i],
+                draw_mode=not deterministic,
+                noise=0 if deterministic or warmup else self.settings.exploration_std,
+                clip=self.settings.exploration_clip,
+                warmup=warmup and not deterministic,
+            )
+            for i, actor in enumerate(self.actors)
+        ]
+        modes, fractions = (torch.stack(x) for x in zip(*output, strict=True))
+        return modes.argmax(-1), fractions, action_vector(modes, fractions)
+
+    @staticmethod
+    def _critic_input(state, actions):
+        return torch.cat((state.flatten(1), actions.flatten(1)), dim=-1)
+
+    def remember(self, transition):
+        if len(self.replay) < self.settings.replay_capacity:
+            self.replay.append(transition)
+        else:
+            self.replay[self.replay_cursor] = transition
+        self.replay_cursor = (self.replay_cursor + 1) % self.settings.replay_capacity
+
+    def train_step(self, gamma):
+        settings = self.settings
+        if len(self.replay) < settings.replay_batch_size:
+            return
+        batch = random.sample(self.replay, settings.replay_batch_size)
+        rows, actions, rewards, masks_now, bounds_now, next_rows, masks, bounds, terminal = (
+            torch.stack(items) for items in zip(*batch, strict=True)
+        )
+        with torch.no_grad():
+            target_actions = torch.stack(
+                [
+                    action_vector(
+                        *self._policy(
+                            actor,
+                            next_rows[:, i],
+                            masks[:, i],
+                            bounds[:, i],
+                            noise=settings.target_std if self.twin else 0.0,
+                            clip=settings.target_clip,
+                        )
+                    )
+                    for i, actor in enumerate(self.target_actors)
+                ],
+                1,
+            )
+            target_input = self._critic_input(next_rows, target_actions)
+        inputs = self._critic_input(rows, actions)
+        for networks, targets, optimizer in zip(
+            self.critics, self.target_critics, self.critic_optimizers, strict=True
+        ):
+            with torch.no_grad():
+                future = torch.stack([net(target_input).squeeze(-1) for net in targets]).amin(0)
+                desired = rewards + gamma * (~terminal).float() * future
+            loss = torch.stack(
+                [F.mse_loss(net(inputs).squeeze(-1), desired) for net in networks]
+            ).sum()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+        self.updates += 1
+        if self.twin and self.updates % 2:
+            return
+        # Each site differentiates its own action. Others retain the original
+        # joint replay proposals, as in the centralised MADDPG update.
+        for i, (actor, networks, optimizer) in enumerate(
+            zip(self.actors, self.critics, self.actor_optimizers, strict=True)
+        ):
+            proposal = action_vector(
+                *self._policy(actor, rows[:, i], masks_now[:, i], bounds_now[:, i], draw_mode=True)
+            )
+            replaced = torch.cat(
+                (actions[:, :i], proposal.unsqueeze(1), actions[:, i + 1 :]), dim=1
+            )
+            with torch.no_grad():
+                networks.requires_grad_(False)
+            try:
+                loss = -networks[0](self._critic_input(rows, replaced)).mean()
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+            finally:
+                networks.requires_grad_(True)
+
+        with torch.no_grad():
+            for current, target in (
+                (self.actors, self.target_actors),
+                (self.critics, self.target_critics),
+            ):
+                for p, q in zip(current.parameters(), target.parameters(), strict=True):
+                    q.lerp_(p, settings.polyak)

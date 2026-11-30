@@ -1,0 +1,73 @@
+# Development recipe. Set the eligible episode calendar and campaign budget before training or evaluation.
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: Chapter 7 comparators
+  run_name: gnn-dt
+job:
+  profile: train
+tracking:
+  mlflow_enabled: false
+simulator:
+  dataset_name: core_30
+  dataset_path: ./datasets/rec_pt_2023_core_30_v2/evaluation/core_30_normal.json
+  interface: entity
+  topology_mode: static
+  central_agent: false
+  building_ids: null
+  reward_function: RewardFunction
+  community_market:
+    enabled: true
+    local_price_ratio_to_grid_import: 0.8
+    grid_export_price: 0
+  simulation_start_time_step: 0
+  simulation_end_time_step: 672
+  episode_time_steps: 673
+  export:
+    profile: final
+    mode: end
+    include_business_as_usual: false
+training:
+  episodes: 0
+  seed: 22
+  steps_between_training_updates: 1
+evaluation:
+  episodes: 1
+pipeline:
+- algorithm: GNNDT
+  count: 1
+  hyperparameters:
+    typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
+    simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+    local_rule:
+      basic_price_policy: forecast_relative
+      allow_v2g: false
+      storage_min_soc: 0.1
+      storage_max_soc: 1.0
+      storage_price_charge_soc_ceiling: 1.0
+      storage_price_discharge_soc_floor: 0.1
+      storage_peak_discharge_soc_floor: 0.1
+      community_surplus_charge_soc_ceiling: 0.9
+      ev_price_charge_rate: 0.7
+      ev_service_target_soc: 0
+      ev_service_floor_rate: 0.25
+      ev_service_margin_rate: 0.1
+      ev_service_lookahead_hours: 4
+      ev_deadline_buffer_hours: 0.5
+      flex_trickle_charge: 0
+      price_charge_rate: 0.6
+      price_discharge_rate: 0.45
+      peak_discharge_rate: 0.65
+      thesis_thresholds:
+        pv_surplus: 0.025
+        local_import: 0.7
+        low_headroom: 0.2
+    reference_sites: 30
+    phase: fit
+    archive_path: ./datasets/thesis-controller-inputs/gnn-dt-training.jsonl
+    validation_archive_path: ./datasets/thesis-controller-inputs/gnn-dt-validation.jsonl
+    archive_transitions: 2016
+outputs:
+  model_artifacts: bundle
+bundle:
+  require_deployable: false

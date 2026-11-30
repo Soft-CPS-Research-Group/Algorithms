@@ -34,7 +34,7 @@ The first check validates the YAML. The second loads and resets the environment.
 
 ## Available today and remaining work
 
-- **Controllers.** The catalogue includes MADDPG, MATD3, Transformer agents, TI-MARL, hierarchical coordinators and offline learners. Run `algorithms-job --list-agents` to see their registered names and capabilities. [Agent catalogue](docs/agent_catalogue.md)
+- **Controllers.** The catalogue includes MADDPG, MATD3, Transformer agents, TI-MARL, hierarchical coordinators and offline learners. Run `algorithms-job --list-agents` to see their registered names and capabilities. [Agent catalogue](docs/agent_catalogue.md) Research comparisons for Chapter 7 have their own [controller recipes](configs/templates/comparators/README.md).
 - **Comparison.** Core30 uses two BAUs (charge to the user target or to 100%), Basic, Smart, Community and the weekly cost oracle. Savings use the user-target BAU as the reference. The long-run comparison of the MARL candidates against this set is still pending. [Comparison protocol (PT)](docs/baseline_comparison_core30.md) · [Weekly oracle](docs/oracles/total_energy_milp.md)
 - **Inference.** A job can export a policy after evaluation. Supported neural policies use ONNX and supported rule-based policies use executable JSON. Check deployment eligibility for the specific bundle. TI-MARL and complete coordinator pipelines still require specialized inference adapters. [Bundle formats and support](docs/inference_bundle.md#delivery-formats)
 

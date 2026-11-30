@@ -97,6 +97,8 @@ class _OperationalBaselinePolicy(RulePolicyBase):
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
         hyper = config.get("algorithm", {}).get("hyperparameters") or {}
+        self.thesis_thresholds = hyper.get("thesis_thresholds")
+        self._last_passive_kw: dict[str, float] = {}
         self.storage_min_soc: float = float(hyper.get("storage_min_soc", 0.20))
         self.storage_max_soc: float = float(hyper.get("storage_max_soc", 0.90))
         self.storage_target_soc: float = float(hyper.get("storage_target_soc", 0.50))
@@ -294,7 +296,13 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         self._shared_community_budget = None
         self._observed_storage_info = {}
 
+        if getattr(self, "thesis_thresholds", None) and self.uses_community_dispatch:
+            self.community_import_threshold_kw = (
+                len(observations) * self.thesis_thresholds["community_import_kw_per_member"]
+            )
         for agent_idx, raw_obs in enumerate(observations):
+            if getattr(self, "thesis_thresholds", None):
+                self._set_site_thresholds(agent_idx)
             obs_map = self._obs_index[agent_idx] if agent_idx < len(self._obs_index) else {}
             self._refresh_storage_info(agent_idx, np.asarray(raw_obs, dtype=float), obs_map)
             self._init_dispatch_budget(agent_idx, np.asarray(raw_obs, dtype=float), obs_map)
@@ -313,6 +321,8 @@ class _OperationalBaselinePolicy(RulePolicyBase):
 
         try:
             for agent_idx, raw_obs in enumerate(observations):
+                if getattr(self, "thesis_thresholds", None):
+                    self._set_site_thresholds(agent_idx)
                 obs = np.asarray(raw_obs, dtype=float)
                 obs_map = self._obs_index[agent_idx] if agent_idx < len(self._obs_index) else {}
                 action_names = (
@@ -380,6 +390,9 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                             bounds,
                             str(action_name),
                         )
+                        if getattr(self, "thesis_thresholds", None) and self._reduction_active(obs, obs_map):
+                            if not self._ev_service_is_urgent(ctx):
+                                normalised = 0.0
                         high = bounds[1]
                         value = normalised * high if high > 1.0 else normalised
                         value = self._apply_ev_dynamic_headroom_limit(
@@ -405,6 +418,10 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                         value = self._compute_deferrable_action(
                             agent_idx, obs, obs_map, str(action_name), bounds
                         )
+                        if getattr(self, "thesis_thresholds", None) and self._reduction_active(obs, obs_map):
+                            prefix = self._resolve_deferrable_observation_prefix(str(action_name), obs_map)
+                            if prefix is not None and not self._deferrable_must_start_now(obs, obs_map, prefix):
+                                value = 0.0
                         self._record_deferrable_dispatch(
                             agent_idx, obs, obs_map, str(action_name), value
                         )
@@ -420,6 +437,27 @@ class _OperationalBaselinePolicy(RulePolicyBase):
 
         self.actions = actions
         return actions
+
+    def on_episode_start(self, *, episode, training):
+        super().on_episode_start(episode=episode, training=training)
+        self._last_passive_kw.clear()
+
+    def _set_site_thresholds(self, agent_idx):
+        site = self._agent_buildings[agent_idx]
+        service = (self._dataset_info or {}).get("electrical_service_info", {}).get(site)
+        if service is None or not math.isfinite(service.total_import_kw) or service.total_import_kw <= 0:
+            raise ValueError(f"Thesis RBC requires the declared contracted power for {site}")
+        ratios = self.thesis_thresholds
+        self.pv_surplus_threshold_kw = service.total_import_kw * ratios["pv_surplus"]
+        self.import_peak_threshold_kw = service.total_import_kw * ratios["local_import"]
+        self.low_headroom_threshold_kw = service.total_import_kw * ratios["low_headroom"]
+        self.community_surplus_threshold_kw = self.pv_surplus_threshold_kw
+
+    def _reduction_active(self, obs, obs_map):
+        return (
+            self._get_first_value(obs, obs_map, ["district__dr_active", "dr_active"], default=0) > 0.5
+            and self._get_first_value(obs, obs_map, ["district__dr_direction", "dr_direction"], default=0) < 0
+        )
 
     def _get_storage_info(self, agent_idx: int) -> Optional[StorageInfo]:
         return self._observed_storage_info.get(agent_idx) or super()._get_storage_info(agent_idx)
@@ -928,7 +966,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         return 0.0
 
     def _get_headroom_kw(self, obs: np.ndarray, obs_map: Mapping[str, int]) -> float:
-        return self._get_first_value(
+        measured = self._get_first_value(
             obs,
             obs_map,
             [
@@ -940,6 +978,18 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             ],
             default=float("inf"),
         )
+        if not getattr(self, "thesis_thresholds", None):
+            return measured
+        # This lookup is the same dictionary attached to each raw observation row.
+        index = next(i for i, names in enumerate(self._obs_index) if names is obs_map)
+        site = self._agent_buildings[index]
+        passive = self._observed_passive_net_kw(obs, obs_map)
+        if passive is not None:
+            self._last_passive_kw[site] = passive
+        if math.isfinite(measured):
+            return measured
+        service = self._dataset_info["electrical_service_info"][site]
+        return max(0.0, service.total_import_kw - max(0.0, self._last_passive_kw.get(site, 0.0)))
 
     def _get_community_import_power(self, obs: np.ndarray, obs_map: Mapping[str, int]) -> float:
         import_power = self._get_first_value(

@@ -421,6 +421,7 @@ class TotalEnergyProblem:
     deferrable_cycles: tuple[DeferrableCycle, ...] = ()
     electrical_services: tuple[ElectricalService, ...] = ()
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    future_passive_error_kw: float = 0.0
 
     def __post_init__(self) -> None:
         if not str(self.problem_id).strip():
@@ -500,6 +501,10 @@ class TotalEnergyProblem:
         object.__setattr__(self, "deferrable_cycles", tuple(self.deferrable_cycles))
         object.__setattr__(self, "electrical_services", services)
         object.__setattr__(self, "metadata", dict(self.metadata))
+        object.__setattr__(
+            self, "future_passive_error_kw",
+            _finite("future_passive_error_kw", self.future_passive_error_kw, minimum=0.0),
+        )
 
     @property
     def horizon(self) -> int:
@@ -518,6 +523,7 @@ class TotalEnergyProblem:
             "deferrable_cycles": [item.to_dict() for item in self.deferrable_cycles],
             "electrical_services": [item.to_dict() for item in self.electrical_services],
             "metadata": dict(self.metadata),
+            **({"future_passive_error_kw": self.future_passive_error_kw} if self.future_passive_error_kw else {}),
         }
 
     @classmethod
@@ -1101,15 +1107,16 @@ def _solve(
                 (column, coefficient) for column, coefficient, _ in controls[(building, time_step)]
             ]
             base = float(problem.base_net_load_kwh[building, time_step])
+            reserve = problem.future_passive_error_kw * problem.timestep_hours if time_step else 0.0
             lower = (
                 -np.inf
                 if service.total_export_kw is None
-                else -service.total_export_kw * problem.timestep_hours - base
+                else -service.total_export_kw * problem.timestep_hours - base + reserve
             )
             upper = (
                 np.inf
                 if service.total_import_kw is None
-                else service.total_import_kw * problem.timestep_hours - base
+                else service.total_import_kw * problem.timestep_hours - base - reserve
             )
             if np.isfinite(lower) or np.isfinite(upper):
                 add_row(entries, lower, upper)
@@ -1121,17 +1128,18 @@ def _solve(
                     if fraction:
                         phase_entries.append((column, coefficient * fraction))
                 phase_base = base * base_fractions[phase]
+                phase_reserve = reserve * base_fractions[phase]
                 phase_export = service.phase_export_kw.get(phase)
                 phase_import = service.phase_import_kw.get(phase)
                 phase_lower = (
                     -np.inf
                     if phase_export is None
-                    else -phase_export * problem.timestep_hours - phase_base
+                    else -phase_export * problem.timestep_hours - phase_base + phase_reserve
                 )
                 phase_upper = (
                     np.inf
                     if phase_import is None
-                    else phase_import * problem.timestep_hours - phase_base
+                    else phase_import * problem.timestep_hours - phase_base - phase_reserve
                 )
                 if np.isfinite(phase_lower) or np.isfinite(phase_upper):
                     add_row(phase_entries, phase_lower, phase_upper)
