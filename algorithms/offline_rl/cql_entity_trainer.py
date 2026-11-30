@@ -158,6 +158,7 @@ def train_cql_single_seed(
     action_dim: int,
     seed: int,
     val_seeds: Optional[Sequence[int]] = None,
+    train_data_seeds: Optional[Sequence[int]] = None,
     config: CQLTrainingConfig,
     force: bool = False,
 ) -> Dict[str, Any]:
@@ -215,6 +216,7 @@ def train_cql_single_seed(
         obs_dim=obs_dim,
         action_dim=action_dim,
         val_seeds=val_seeds,
+        train_data_seeds=train_data_seeds,
         standardise=True,
     )
     device = _resolve_device(config.device)
@@ -508,6 +510,7 @@ def train_cql_multi_seed(
     action_dim: int,
     seeds: Sequence[int],
     val_seeds: Optional[Sequence[int]] = None,
+    train_data_seeds: Optional[Sequence[int]] = None,
     config: CQLTrainingConfig,
     force: bool = False,
 ) -> Dict[str, Any]:
@@ -538,6 +541,7 @@ def train_cql_multi_seed(
             action_dim=action_dim,
             seed=int(seed),
             val_seeds=val_seeds,
+            train_data_seeds=train_data_seeds,
             config=config,
             force=force,
         )
@@ -584,6 +588,7 @@ def train_all_groups(
     *,
     seeds: Sequence[int],
     val_seeds: Optional[Sequence[int]] = None,
+    train_data_seeds: Optional[Sequence[int]] = None,
     config: CQLTrainingConfig,
     groups: Optional[Sequence[Tuple[int, int]]] = None,
     force: bool = False,
@@ -617,6 +622,7 @@ def train_all_groups(
             action_dim=action_dim,
             seeds=seeds,
             val_seeds=val_seeds,
+            train_data_seeds=train_data_seeds,
             config=config,
             force=force,
         )

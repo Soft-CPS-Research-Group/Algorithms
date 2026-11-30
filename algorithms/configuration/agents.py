@@ -1573,7 +1573,27 @@ class OfflineTrainingConfig(BaseModel):
     dataset_path: str = Field(min_length=1)
     parameters: Dict[str, Any] = Field(default_factory=dict)
     groups: Optional[List[OfflineTrainingGroup]] = None
-    val_seeds: Optional[List[int]] = None
+    train_data_seeds: Optional[List[int]] = Field(default=None, min_length=1)
+    val_seeds: Optional[List[int]] = Field(default=None, min_length=1)
+    optimizer_seeds: Optional[List[int]] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def check_cohort_protocol(self):
+        for seeds in (self.train_data_seeds, self.val_seeds, self.optimizer_seeds):
+            if seeds is not None and (
+                len(set(seeds)) != len(seeds) or any(seed < 0 or seed >= 2**32 for seed in seeds)
+            ):
+                raise ValueError("Seeds must be distinct unsigned 32-bit integers")
+        if self.train_data_seeds is not None:
+            if not self.val_seeds or set(self.train_data_seeds).intersection(self.val_seeds):
+                raise ValueError(
+                    "Explicit training and validation data seeds must be disjoint and nonempty"
+                )
+        if self.groups and len({(g.obs_dim, g.action_dim) for g in self.groups}) != len(
+            self.groups
+        ):
+            raise ValueError("Duplicate offline training cohort")
+        return self
 
 
 class OfflineAgentHyperparameters(BaseModel):
@@ -1603,6 +1623,16 @@ class OfflineAgentStageConfig(BaseModel):
         if training is not None:
             from algorithms.configuration.offline import validate_offline_parameters
 
+            if self.algorithm in {"BCAgent", "IQLAgent"} and any(
+                value is not None
+                for value in (
+                    training.groups,
+                    training.train_data_seeds,
+                    training.val_seeds,
+                    training.optimizer_seeds,
+                )
+            ):
+                raise ValueError("Cohort and seed selection require an entity offline policy")
             training.parameters = validate_offline_parameters(self.algorithm, training.parameters)
         return self
 

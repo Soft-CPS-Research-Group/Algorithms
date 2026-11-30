@@ -1,0 +1,59 @@
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: research_methods
+  run_name: Sousa iql
+simulator:
+  dataset_name: citylearn_three_phase_electrical_service_demo_15min_parquet
+  dataset_path: /data/datasets/citylearn_three_phase_electrical_service_demo_15min_parquet/schema.json
+  central_agent: false
+  interface: entity
+  topology_mode: static
+  entity_encoding:
+    enabled: true
+    normalization: minmax_space
+    profile: minmax_space
+    clip: true
+  reward_function: CostServiceCommunityFeasiblePrecisionRewardV46
+  export:
+    mode: end
+    export_kpis_on_episode_end: true
+    kpis_final_episode_only: true
+    timeseries_final_episode_only: true
+    final_episode_only: true
+  random_seed: 200
+training:
+  episodes: 0
+  seed: 22
+evaluation:
+  episodes: 1
+pipeline:
+- algorithm: IQLEntityAgent
+  frozen: true
+  hyperparameters:
+    device: cpu
+    offline_training:
+      dataset_path: /data/offline/transitions
+      train_data_seeds:
+      - 22
+      - 23
+      - 24
+      - 25
+      - 26
+      - 27
+      - 28
+      - 29
+      - 30
+      val_seeds:
+      - 31
+      optimizer_seeds:
+      - 22
+      - 23
+      - 24
+      - 25
+      - 26
+      - 27
+      - 28
+      - 29
+      - 30
+      parameters:
+        gradient_steps: 150000

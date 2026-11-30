@@ -331,3 +331,69 @@ def test_load_entity_dataset_reward_scale():
     _, _, r_base, _, _ = train_no_scale[0]
     _, _, r_scaled, _, _ = train_scaled[0]
     assert r_scaled.item() == pytest.approx(r_base.item() * 10.0, rel=1e-5)
+
+
+def test_explicit_seed_split_excludes_unseen_data(tmp_path):
+    for seed, steps in [(22, 3), (31, 5), (200, 7)]:
+        _write_parquet(_make_synthetic_df(seed=seed, n_steps=steps, groups=[(4, 1)]),
+                       tmp_path / f"seed_{seed}.parquet")
+    train, val, *_ = load_entity_dataset(tmp_path, obs_dim=4, action_dim=1,
+                                         train_data_seeds=[22], val_seeds=[31])
+    assert (len(train), len(val)) == (3, 5)
+    with pytest.raises(ValueError, match="disjoint"):
+        load_entity_dataset(tmp_path, obs_dim=4, action_dim=1,
+                            train_data_seeds=[22, 31], val_seeds=[31])
+
+
+@pytest.mark.parametrize("method", ["IQLEntityAgent", "CQLEntityAgent"])
+def test_job_prepares_and_selects_best_initialisation(tmp_path, method):
+    import json
+    from algorithms.offline_rl.cql_entity_agent import CQLEntityAgent
+    from algorithms.offline_rl.iql_entity_agent import IQLEntityAgent
+
+    for seed in [22, 31]:
+        _write_parquet(
+            _make_synthetic_df(seed=seed, n_steps=8, groups=[(4, 1)]),
+            tmp_path / f"seed_{seed}.parquet",
+        )
+    preparation = {
+        "dataset_path": str(tmp_path),
+        "groups": [{"obs_dim": 4, "action_dim": 1}],
+        "train_data_seeds": [22],
+        "val_seeds": [31],
+        "optimizer_seeds": [4, 7],
+        "parameters": {
+            "gradient_steps": 1,
+            "eval_every_n_steps": 1,
+            "hidden_layers": [4],
+            "batch_size": 2,
+        },
+    }
+    cls = {"IQLEntityAgent": IQLEntityAgent, "CQLEntityAgent": CQLEntityAgent}[method]
+    agent = cls(config={"algorithm": {"hyperparameters": {"offline_training": preparation}}})
+    output_dir = tmp_path / "model"
+    agent.prepare_training(output_dir)
+    group_dir = output_dir / "obs4_act1"
+    summary = json.loads((group_dir / "multi_seed_summary.json").read_text())
+    assert summary["seeds"] == [4, 7]
+    scores = summary["per_seed"]
+    assert all(np.isfinite(entry["best_val_policy_mse"]) for entry in scores)
+    best = min(scores, key=lambda entry: (entry["best_val_policy_mse"], entry["seed"]))
+    weights = torch.load(group_dir / f"seed_{best['seed']}" / "policy.pt", weights_only=True)
+    for key, actual in agent._policy_map[(4, 1)].state_dict().items():
+        torch.testing.assert_close(actual, weights[key])
+
+
+def test_cohort_can_first_appear_in_later_parquet_row_group(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for seed in [22, 31]:
+        frame = _make_synthetic_df(seed=seed, n_steps=2)
+        table = pa.Table.from_pandas(frame.sort_values("obs_dim"), preserve_index=False)
+        pq.write_table(table, tmp_path / f"seed_{seed}.parquet", row_group_size=2)
+    train, val, group, _ = load_entity_dataset(
+        tmp_path, obs_dim=6, action_dim=2, train_data_seeds=[22], val_seeds=[31]
+    )
+    assert (len(train), len(val)) == (2, 2)
+    assert (len(group.obs_names), len(group.action_names)) == (6, 2)
