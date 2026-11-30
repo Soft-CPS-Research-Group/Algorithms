@@ -1,6 +1,7 @@
 """Delivery regressions use the immutable tiny bundle fixtures, without a simulator."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -45,13 +46,16 @@ def test_unknown_site_leaves_no_delivery(tmp_path):
 def test_typed_v2_actor_restores_without_a_simulator(tmp_path):
     import torch
 
-    from algorithms.ti_marl.agent import TIMARL
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
     from algorithms.ti_marl.runtime.site_policy import TypedSitePolicy
-    from tests.test_ti_marl_policy_runtime import agent_config, attach_agent
+    from tests.test_ti_marl_policy_runtime import attach_agent, entity_payload
+    from tests.test_ti_marl_prefix import storage_site
 
-    config = agent_config(tmp_path)
-    config["algorithm"]["hyperparameters"]["method_variant"] = "v2"
-    trained = TIMARL(config)
+    trained, snapshot = storage_site(tmp_path)
+    with torch.no_grad():
+        head = trained.actor.mode_heads["stationary_storage"]
+        head.weight.zero_()
+        head.bias.copy_(head.bias.new_tensor((-30.0, 30.0, -30.0)))
     attach_agent(trained, ("Building_1", "Building_2"))
     metadata = trained.export_artifacts(tmp_path / "bundle")
     restored = TypedSitePolicy(
@@ -61,4 +65,20 @@ def test_typed_v2_actor_restores_without_a_simulator(tmp_path):
         torch.equal(tensor.cpu(), restored.actor.state_dict()[name])
         for name, tensor in trained.actor.state_dict().items()
     )
+    trained.actor.eval()
+    with torch.inference_mode():
+        expected = trained.command_builder.build(
+            snapshot, trained.actor(snapshot, deterministic=True).executed
+        )
+        actual = restored.commands.build(
+            snapshot, restored.actor(snapshot, deterministic=True).executed
+        )
+    assert len(actual) == len(expected) == 2
+    assert any(command.value > 0 for command in actual)
+    for observed, reference in zip(actual, expected):
+        assert replace(observed, value=reference.value) == reference
+        assert observed.value == pytest.approx(reference.value, abs=1e-5)
+    incomplete = trained.compiler.adapter.to_frame(entity_payload())
+    with pytest.raises(ReservationUnavailable, match="capacity/SoC"):
+        restored.propose(incomplete, issued_forecasts={}, pv_lag_steps=None)
     assert metadata["deployable"] is False
