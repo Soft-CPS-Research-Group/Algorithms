@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from algorithms.contracts import AgentCapabilities, AgentSpec
+from algorithms.contracts import AgentCapabilities, AgentSpec, LearningKind
 
 AGENT_SPECS = {
     "TransformerMADDPG": AgentSpec(
@@ -758,6 +758,7 @@ AGENT_SPECS = {
         name="ConstructorPriceRule",
         implementation="algorithms.comparators.constructor:ConstructorPriceRule",
         configuration="algorithms.configuration.comparators:ConstructorPriceStage",
+        environment_validator="algorithms.agents.environment_validation:validate_chapter7",
         capabilities=AgentCapabilities(
             learning="none",
             observations="raw",
@@ -780,6 +781,7 @@ AGENT_SPECS = {
         name="LocalMPC",
         implementation="algorithms.comparators.local_mpc:LocalMPC",
         configuration="algorithms.configuration.comparators:LocalMPCStage",
+        environment_validator="algorithms.agents.environment_validation:validate_chapter7",
         capabilities=AgentCapabilities(
             learning="none",
             observations="raw",
@@ -929,20 +931,22 @@ for _rule in ("ThesisLocalRBC", "ThesisCommunityRBC"):
 
 
 # Chapter 7 learning adaptations coexist with the legacy experiment recipes.
-for _name, _implementation, _schema, _learning, _dynamic in (
-    ("ThesisMAPPO", "hybrid:HybridComparator", "HybridStage", "rollout", False),
-    ("MAT", "hybrid:HybridComparator", "HybridStage", "rollout", False),
-    ("ThesisMADDPG", "hybrid:HybridComparator", "HybridStage", "replay", False),
-    ("ThesisMATD3", "hybrid:HybridComparator", "HybridStage", "replay", False),
-    ("PaddedMAPPO", "hybrid:HybridComparator", "HybridStage", "rollout", True),
+_learning_comparators: tuple[tuple[str, str, str, LearningKind, bool], ...] = (
+    ("ThesisMAPPO", "hybrid:HybridComparator", "MAPPOStage", "rollout", False),
+    ("MAT", "hybrid:HybridComparator", "MATStage", "rollout", False),
+    ("ThesisMADDPG", "hybrid:FixedOffPolicyComparator", "MADDPGStage", "replay", True),
+    ("ThesisMATD3", "hybrid:FixedOffPolicyComparator", "MATD3Stage", "replay", True),
+    ("PaddedMAPPO", "hybrid:PaddedMAPPO", "PaddedStage", "rollout", True),
     ("MAPPOLagrangian", "lagrangian:MAPPOLagrangian", "LagrangianStage", "rollout", True),
     ("GNNDT", "gnn_dt:GNNDT", "GNNDTStage", "offline", True),
     ("PASPO", "paspo:PASPO", "PASPOStage", "rollout", False),
-):
+)
+for _name, _implementation, _schema, _learning, _dynamic in _learning_comparators:
     AGENT_SPECS[_name] = AgentSpec(
         name=_name,
         implementation=f"algorithms.comparators.{_implementation}",
         configuration=f"algorithms.configuration.comparators:{_schema}",
+        environment_validator="algorithms.agents.environment_validation:validate_chapter7",
         capabilities=AgentCapabilities(
             learning=_learning,
             observations="raw",
@@ -954,7 +958,7 @@ for _name, _implementation, _schema, _learning, _dynamic in (
             single_building=_name == "PASPO",
             checkpoint_save=True,
             checkpoint_load=True,
-            export_formats=("chapter7_torch",),
+            export_formats=("research_torch",),
             status="experimental",
             dependencies=("training", "solver", "offline"),
         ),
@@ -970,6 +974,10 @@ for _prepare_name, _parent, _prepare_schema in (
         name=_prepare_name,
         configuration=f"algorithms.configuration.comparators:{_prepare_schema}",
         capabilities=replace(
-            _source.capabilities, learning="none", checkpoint_save=False, checkpoint_load=False
+            _source.capabilities,
+            learning="none",
+            checkpoint_save=False,
+            checkpoint_load=False,
+            export_formats=("policy_description",),
         ),
     )

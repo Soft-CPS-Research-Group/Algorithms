@@ -13,6 +13,7 @@ simulator:
   interface: entity
   topology_mode: static
   central_agent: false
+  random_seed: 22
   building_ids:
   - Member_025
   reward_function: RewardFunction

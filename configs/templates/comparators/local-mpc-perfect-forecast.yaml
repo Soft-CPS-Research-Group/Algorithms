@@ -13,6 +13,7 @@ simulator:
   interface: entity
   topology_mode: static
   central_agent: false
+  random_seed: 22
   building_ids: null
   reward_function: RewardFunction
   community_market:
@@ -36,7 +37,8 @@ pipeline:
 - algorithm: LocalMPC
   count: 1
   hyperparameters:
-    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+    forecast_candidate: previous_day
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/mpc-previous-day.jsonl
     forecast_error_kw: 0.0
     time_limit_seconds: 10
     mip_relative_gap: 0.01

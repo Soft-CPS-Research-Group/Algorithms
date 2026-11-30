@@ -106,6 +106,10 @@ def validate_capabilities(project: Any) -> None:
             )
         spec = agent_spec(stage.algorithm)
         cap = spec.capabilities
+        if spec.configuration.startswith("algorithms.configuration.comparators:"):
+            from algorithms.configuration.comparators import validate_comparator_job
+
+            validate_comparator_job(stage, project)
         if project.simulator.interface not in cap.interfaces:
             raise ValueError(f"{stage.algorithm} requires simulator.interface in {cap.interfaces}")
         if cap.final_stage_only and index != len(stages) - 1:

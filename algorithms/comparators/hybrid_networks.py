@@ -63,10 +63,10 @@ class OnPolicyNetwork(nn.Module):
             self.embedding = mlp(inputs, width, width)
             self.previous_action = nn.Linear(slots * 4, width, bias=False)
             self.site_positions = nn.Parameter(torch.zeros(site_count, width))
-            layer = nn.TransformerDecoderLayer(
+            layer = nn.TransformerEncoderLayer(
                 width, settings.attention_heads, width * 4, dropout=0, batch_first=True
             )
-            self.decoder = nn.TransformerDecoder(layer, settings.attention_layers)
+            self.decoder = nn.TransformerEncoder(layer, settings.attention_layers)
             self.head = nn.Linear(width, slots * 9)
         else:
             count = 1 if family == "PaddedMAPPO" else site_count
@@ -92,12 +92,12 @@ class OnPolicyNetwork(nn.Module):
 
     def _mat_heads(self, memory, shifted):
         count = memory.shape[0]
-        tokens = memory + self.previous_action(shifted) + self.site_positions[:count]
+        # The public prefix contains proposals only. A site's private meter
+        # readings must not propagate to later sites through self-attention.
+        tokens = self.previous_action(shifted) + self.site_positions[:count]
         mask = torch.ones(count, count, dtype=torch.bool, device=memory.device).triu(1)
-        local_memory_only = ~torch.eye(count, dtype=torch.bool, device=memory.device)
-        decoded = self.decoder(
-            tokens.unsqueeze(0), memory.unsqueeze(0), tgt_mask=mask, memory_mask=local_memory_only
-        )[0]
+        history = self.decoder(tokens.unsqueeze(0), mask=mask)[0]
+        decoded = history + memory
         return self._heads(self.head(decoded))
 
     def policy(self, rows, masks, bounds, deterministic=False, given=None):

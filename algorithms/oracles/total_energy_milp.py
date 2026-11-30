@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import math
+from time import monotonic
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Optional, Sequence
 
@@ -1160,24 +1161,31 @@ def _solve(
         np.asarray(constraint_upper, dtype=np.float64),
     )
     solver_options = _solver_options(options)
+    deadline = None if options.time_limit_seconds is None else monotonic() + options.time_limit_seconds
     bounds = Bounds(lower_bounds, upper_bounds)
 
     def run_solver(
         solver_objective: np.ndarray,
         *,
         extra_constraint: Optional[LinearConstraint] = None,
+        service_first: bool = False,
     ) -> Any:
         constraints: Any = (
             base_constraints if extra_constraint is None else (base_constraints, extra_constraint)
         )
         # Reuse the bounded oracle's HiGHS adapter. SciPy 1.15.1 otherwise
         # spends minutes converting basis marginals that milp discards.
+        phase_options = dict(solver_options)
+        if deadline is not None:
+            phase_options["time_limit"] = max(0.0, deadline - monotonic())
+        if service_first:
+            phase_options["mip_rel_gap"] = 0.0
         return _milp_primal_only(
             c=solver_objective,
             integrality=integrality,
             bounds=bounds,
             constraints=constraints,
-            options=solver_options,
+            options=phase_options,
         )
 
     minimum_total_shortfall: Optional[float] = None
@@ -1187,10 +1195,11 @@ def _solve(
     service_phase_status: Optional[str] = None
     service_phase_optimal: Optional[bool] = None
     service_phase_shortfall_incumbent: Optional[float] = None
+    economic_phase = True
     if ev_shortfall_variables:
         service_objective = np.zeros(layout.size, dtype=np.float64)
         service_objective[ev_shortfall_variables] = 1.0
-        service_raw = run_solver(service_objective)
+        service_raw = run_solver(service_objective, service_first=True)
         service_status_code = int(service_raw.status)
         service_phase_status = _STATUS_NAMES.get(service_status_code, "unknown")
         service_phase_optimal = service_status_code == 0
@@ -1262,19 +1271,23 @@ def _solve(
                 np.asarray(service_upper, dtype=np.float64),
             )
             raw = run_solver(objective, extra_constraint=service_constraint)
+            if int(raw.status) == 1 and getattr(raw, "x", None) is None:
+                # The service optimum remains feasible when the shared budget expires.
+                raw.x = service_solution
         else:
             # An incumbent from an unfinished service solve is not a proven
             # lexicographic optimum.  Returning it with its non-optimal solver
             # status is honest and avoids a misleading "optimal" economic
             # solve under an uncertified service cap.
             raw = service_raw
+            economic_phase = False
     else:
         raw = run_solver(objective)
     status_code = int(raw.status)
     solution = getattr(raw, "x", None)
     has_solution = solution is not None and np.all(np.isfinite(solution))
-    objective_value = _optional_finite(getattr(raw, "fun", None))
-    dual_bound = _optional_finite(getattr(raw, "mip_dual_bound", None))
+    objective_value = _optional_finite(getattr(raw, "fun", None)) if economic_phase else None
+    dual_bound = _optional_finite(getattr(raw, "mip_dual_bound", None)) if economic_phase else None
     if status_code == 0 and dual_bound is None:
         dual_bound = objective_value
     solver = SolverInfo(
@@ -1285,7 +1298,7 @@ def _solve(
         message=str(raw.message),
         solver_objective_eur=objective_value,
         dual_bound_eur=dual_bound,
-        mip_gap=_optional_finite(getattr(raw, "mip_gap", None)),
+        mip_gap=_optional_finite(getattr(raw, "mip_gap", None)) if economic_phase else None,
     )
     if not has_solution:
         return TotalEnergyResult(
@@ -1312,13 +1325,15 @@ def _solve(
         building_id: float(np.sum(solution[variables]))
         for building_id, variables in ev_shortfall_variables_by_building.items()
     }
-    grid = solution[layout.grid]
-    official_cost = float(np.sum(grid * problem.price_eur_per_kwh[None, :]))
     building_net = np.asarray(problem.base_net_load_kwh, dtype=np.float64).copy()
     for (building, time_step), entries in controls.items():
         building_net[building, time_step] += sum(
             solution[column] * coefficient for column, coefficient, _ in entries
         )
+
+    settled = building_net if problem.settlement == "individual" else building_net.sum(axis=0, keepdims=True)
+    grid = np.maximum(0.0, settled)
+    official_cost = float(np.sum(grid * problem.price_eur_per_kwh[None, :]))
 
     if relaxed:
         return TotalEnergyResult(

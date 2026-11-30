@@ -22,11 +22,15 @@ def audit(job):
     week, remainder = divmod(7 * 86400, seconds)
     if remainder or end - first != total:
         raise ValueError("Incomplete episode or nonintegral week.")
-    decisions = [
-        json.loads(line)
-        for line in (job / "offline_training/milp_decisions.jsonl").read_text().splitlines()
-    ]
-    if [r["source_start"] for r in decisions] != list(range(first, end, int(week))):
+    logs = list((job / "offline_training").rglob("milp_decisions.jsonl"))
+    if len(logs) != 1:
+        raise ValueError("Expected one community oracle decision log.")
+    decisions = [json.loads(line) for line in logs[0].read_text().splitlines()]
+    continuation = decisions[0].get("continuation_steps", 0) if decisions else 0
+    if continuation and (continuation * seconds != 86400 or total != week + continuation):
+        raise ValueError("The scored week requires exactly one further day of execution.")
+    expected_starts = [first] if continuation else list(range(first, end, int(week)))
+    if [r["source_start"] for r in decisions] != expected_starts:
         raise ValueError("Missing, repeated or misaligned weekly solve.")
 
     @lru_cache(None)
@@ -60,7 +64,7 @@ def audit(job):
     max_net_error = 0.0
     for decision in decisions:
         start = decision["source_start"]
-        stop = min(start + int(week), end)
+        stop = min(start + int(week) + continuation, end)
         offset = start - first
         if (
             decision["source_end_exclusive"] != stop
@@ -68,7 +72,7 @@ def audit(job):
             or not decision["solver"]["has_solution"]
         ):
             raise ValueError(f"Incomplete solve at {start}.")
-        block = job / "offline_training" / f"episode-{decision['episode']}" / f"week-{start}"
+        block = logs[0].parent / f"episode-{decision['episode']}" / f"week-{start}"
         issue = json.loads((block / "problem.json").read_text())
         plan = json.loads((block / "result.json").read_text())
         meta = issue["metadata"]
@@ -195,6 +199,8 @@ def audit(job):
     return {
         "passed": True,
         "intervals": total,
+        "scored_intervals": total - continuation,
+        "continuation_intervals": continuation,
         "solves": len(decisions),
         "completed_cycles": len(selected),
         "max_building_replay_error_kwh": max_net_error,

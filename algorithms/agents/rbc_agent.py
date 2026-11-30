@@ -1342,6 +1342,13 @@ class RulePolicyBase(BaseAgent):
 
         with dataset_path.open("r", encoding="utf-8") as handle:
             schema = json.load(handle)
+        override_path = self._config.get("simulator", {}).get("electrical_service_overrides_path")
+        if override_path:
+            from algorithms.runtime.simulator import _apply_simulation_schema_overlays
+
+            schema = _apply_simulation_schema_overlays(
+                schema, {"electrical_service_overrides_path": override_path}
+            )
 
         building_order = list(schema.get("buildings", {}).keys())
         charger_info: Dict[str, List[ChargerInfo]] = {name: [] for name in building_order}

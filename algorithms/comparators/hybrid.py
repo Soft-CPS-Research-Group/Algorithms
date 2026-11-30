@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from algorithms.agents.baseline_policies import NormalTargetPolicy
+from algorithms.comparators.constructor import MODES
 from algorithms.comparators.hybrid_layout import (
     InventoryLayout,
     PaddedInventory,
@@ -16,14 +17,13 @@ from algorithms.comparators.hybrid_layout import (
     inventory_masks,
 )
 from algorithms.comparators.hybrid_networks import OnPolicyNetwork
-from algorithms.comparators.interface import ComparatorInterface
+from algorithms.comparators.interface import ComparatorInterface, IndividualDomain
 from algorithms.comparators.off_policy import OffPolicyLearner
 from algorithms.comparators.on_policy import OnPolicyLearner
-from algorithms.configuration.agents import TIMARLRewardPenalties
-from algorithms.configuration.comparators import HybridSettings
 from algorithms.offline_rl.checkpoint_utils import atomic_save
+from algorithms.registry import agent_spec, import_symbol
+from algorithms.ti_marl.contracts.models import LocalActionBundle
 from algorithms.ti_marl.learning.operating_reward import operating_reward
-from algorithms.ti_marl.runtime.reservation import SiteReservation
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
@@ -31,17 +31,23 @@ from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 class HybridComparator(ComparatorInterface):
     """Apply the same individual masks and minimum-change repair across families."""
 
+    supports_dynamic_topology = False
     requires_deterministic_transition_observation = True
     requires_raw_observation_context = True
 
     def __init__(self, config):
         stage = config["algorithm"]
-        settings = HybridSettings.model_validate(stage["hyperparameters"])
+        schema = import_symbol(agent_spec(stage["name"]).configuration)
+        settings = schema(
+            algorithm=stage["name"], hyperparameters=stage["hyperparameters"]
+        ).hyperparameters
         super().__init__(config, settings)
         self.family = stage["name"]
         self.padded = self.family == "PaddedMAPPO"
         self.off_policy = self.family in {"ThesisMADDPG", "ThesisMATD3"}
-        self.supports_dynamic_topology = self.handles_cross_topology_transitions = self.padded
+        self.changed_inventory = (
+            self.off_policy and config["simulator"]["topology_mode"] == "dynamic"
+        )
         self.seed = config["training"]["seed"]
         self.layout = (
             PaddedInventory(settings, self.compiler.interface_registry) if self.padded else None
@@ -53,10 +59,23 @@ class HybridComparator(ComparatorInterface):
         self.frame = None
         self.next_snapshot = None
         self.action_log = None
-        self.fallback = NormalTargetPolicy(config) if self.padded else None
-        self.penalties = TIMARLRewardPenalties(ev_excess_kwh=0.05)
+        self.fallback = (
+            NormalTargetPolicy(
+                {
+                    **config,
+                    "algorithm": {
+                        "name": "NormalTargetPolicy",
+                        "hyperparameters": {"storage_min_soc": 0.10, "storage_max_soc": 1.0},
+                    },
+                }
+            )
+            if self.padded or self.changed_inventory
+            else None
+        )
+        self.penalties = settings.reward_penalties
         self.interval_reward_feedback = SoftCPSRewardFeedback(
-            measure_ev_excess=True
+            measure_ev_excess=self.penalties.ev_excess_kwh > 0,
+            measure_terminal_stock=self.penalties.stationary_terminal_deficit_kwh > 0,
         ).transition_info
 
     def prepare_training(self, output_dir, context=None):
@@ -64,7 +83,7 @@ class HybridComparator(ComparatorInterface):
         self.action_log.parent.mkdir(parents=True, exist_ok=True)
 
     def attach_environment(self, **kwargs):
-        if not self.padded and kwargs["metadata"]["topology_mode"] != "static":
+        if not self.supports_dynamic_topology and kwargs["metadata"]["topology_mode"] != "static":
             raise ValueError(f"{self.family} requires a fixed training inventory")
         super().attach_environment(**kwargs)
         if self.fallback is not None:
@@ -75,6 +94,8 @@ class HybridComparator(ComparatorInterface):
 
     def on_episode_start(self, *, episode, training):
         super().on_episode_start(episode=episode, training=training)
+        if self.fallback is not None:
+            self.fallback.on_episode_start(episode=episode, training=training)
         self.episode = episode
         self.training_episode = training
         self.next_snapshot = None
@@ -94,16 +115,31 @@ class HybridComparator(ComparatorInterface):
     def _view(self, snapshot):
         if self.padded:
             return self.layout.project(snapshot, snapshot.agent_ids, self._rank)
+        if self.changed_inventory:
+            outside = tuple(s for s in snapshot.agent_ids if s not in self.layout.sites)
+            return (
+                self.layout.sites,
+                self.layout.view(snapshot),
+                self.layout.surviving_slots(snapshot),
+                outside,
+            )
         slots = self.layout.active_slots(snapshot)
         return self.layout.sites, self.layout.view(snapshot), slots, ()
 
     def _initialise(self):
         if self.layout is None:
-            self.layout = InventoryLayout(self.snapshot)
+            if self.changed_inventory:
+                if self.pending_restore is None:
+                    raise ValueError(
+                        "Changed-inventory evaluation needs the original fixed-layout checkpoint"
+                    )
+                self.layout = InventoryLayout.from_signature(self.pending_restore["layout"])
+            else:
+                self.layout = InventoryLayout(self.snapshot)
         if not self.layout.action_slots:
             raise ValueError("At least one action position is required")
         inputs, slots = self.layout.input_size, self.layout.action_slots
-        sites = self.snapshot.agent_ids
+        sites = self.snapshot.agent_ids if self.padded else self.layout.sites
         if self.off_policy:
             self.network = self.learner = OffPolicyLearner(
                 self.family, inputs, slots, sites, self.settings
@@ -117,17 +153,16 @@ class HybridComparator(ComparatorInterface):
 
     def _inputs(self, snapshot, selected, slots):
         domains = {
-            site: SiteReservation.from_snapshot(
+            site: IndividualDomain(
                 snapshot,
                 site,
-                step_seconds=self.forecasts.step_seconds,
-                tolerance_soc=self.settings.ev_service_tolerance_ratio,
-                reserve_programmes_in_certified_window=self.settings.reserve_programmes_in_certified_window,
-                budget_seconds=self.settings.reservation_budget_seconds,
+                self.forecasts.step_seconds,
+                self.settings.ev_service_tolerance_ratio,
+                seed=0,
             )
             for site in selected
         }
-        return domains, inventory_masks(domains, selected, slots, self.layout.action_slots)
+        return inventory_masks(domains, selected, slots, self.layout.action_slots)
 
     def is_initial_exploration_done(self, global_learning_step):
         self.warmup = self.off_policy and global_learning_step < self.settings.warmup_steps
@@ -138,7 +173,7 @@ class HybridComparator(ComparatorInterface):
         if self.network is None:
             self._initialise()
         sites, row, slots, outside = self._view(self.snapshot)
-        domains, masks = self._inputs(self.snapshot, sites, slots)
+        masks = self._inputs(self.snapshot, sites, slots)
         x, mask, bounds = (torch.from_numpy(a) for a in (row, *masks))
         inputs = x, mask, bounds
         if self.off_policy:
@@ -154,14 +189,30 @@ class HybridComparator(ComparatorInterface):
             samples = {"value": torch.empty(0)}
 
         proposals = bundles_for(sites, slots, modes, frac)
-        requested = tuple(domains[b.agent_id].reconcile(b) for b in proposals)
-        if outside:
+        proposals = tuple(b for b in proposals if b.agent_id in self.snapshot.agent_ids)
+        covered = {d.group_id for b in proposals for d in b.decisions}
+        uncovered = tuple(
+            g.group_id for g in self.snapshot.action_groups if g.group_id not in covered
+        )
+        fallback_actions = {}
+        if outside or uncovered:
+            if self.fallback is None:
+                raise ValueError("The active equipment differs from the fixed training inventory")
             bau_rows = self.fallback.predict(observations, deterministic=True)
             fallback_actions = {
                 s: bau_rows[i] for i, s in enumerate(self.codec.building_names) if s in outside
             }
-        else:
-            fallback_actions = {}
+            if self.changed_inventory:
+                bau = self.codec.decode_teacher_actions(self.snapshot, bau_rows, group_modes=MODES)
+                extra = {
+                    b.agent_id: tuple(d for d in b.decisions if d.group_id not in covered)
+                    for b in bau
+                }
+                proposals = tuple(
+                    LocalActionBundle(b.agent_id, b.decisions + extra[b.agent_id])
+                    for b in proposals
+                )
+        requested = tuple(self.reservation(b.agent_id).reconcile(b) for b in proposals)
         submitted = self.codec.encode(self.snapshot, requested)
         raw = self.codec.encode(self.snapshot, proposals)
         for i, site in enumerate(self.codec.building_names):
@@ -177,13 +228,12 @@ class HybridComparator(ComparatorInterface):
             "requested": submitted,
             "bundles": requested,
             "outside": outside,
+            "uncovered": uncovered,
             **samples,
         }
         self.diagnostics = {
             "Chapter7/outside_inventory_sites": len(outside),
-            "Chapter7/outside_inventory_equipment": sum(
-                len(self.snapshot.groups_for(site)) for site in outside
-            ),
+            "Chapter7/outside_inventory_equipment": len(uncovered),
             "Chapter7/reconciled_sites": sum(r != p for r, p in zip(submitted, raw, strict=True)),
         }
         return submitted
@@ -225,6 +275,7 @@ class HybridComparator(ComparatorInterface):
             "requested": self.frame["requested"],
             "execution": self.info.get("entity_action_execution"),
             "outside_inventory_sites": self.frame["outside"],
+            "outside_inventory_equipment": self.frame["uncovered"],
             "requested_exceedance_kwh": self._exceedance(),
         }
         with self.action_log.open("a", encoding="utf-8") as stream:
@@ -257,10 +308,10 @@ class HybridComparator(ComparatorInterface):
         next_sites, next_rows, next_slots, _ = self._view(self.next_snapshot)
         next_x = torch.from_numpy(next_rows)
         if self.off_policy:
-            _, masks = (
+            masks = (
                 self._inputs(self.next_snapshot, next_sites, next_slots)
                 if not terminated
-                else (None, tuple(t.numpy() for t in self.frame["inputs"][1:]))
+                else tuple(t.numpy() for t in self.frame["inputs"][1:])
             )
             next_mask, next_bounds = (torch.from_numpy(item) for item in masks)
             x, mask, bounds = self.frame["inputs"]
@@ -346,8 +397,20 @@ class HybridComparator(ComparatorInterface):
         path.parent.mkdir(parents=True, exist_ok=True)
         self._save(path)
         return {
-            "format": "chapter7_torch",
+            "format": "research_torch",
             "deployable": False,
             "runtime_only_reason": "requires the CityLearn adapter and physical reconciliation solver",
-            "artifacts": [{"agent_index": 0, "path": path.name, "format": "chapter7_torch"}],
+            "artifacts": [{"agent_index": 0, "path": path.name, "format": "research_torch"}],
         }
+
+
+class PaddedMAPPO(HybridComparator):
+    supports_dynamic_topology = True
+    handles_cross_topology_transitions = True
+
+
+class FixedOffPolicyComparator(HybridComparator):
+    """Keep the trained actors in place during frozen reconfiguration panels."""
+
+    supports_dynamic_topology = True
+    handles_cross_topology_transitions = True

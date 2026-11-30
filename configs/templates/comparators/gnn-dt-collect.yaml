@@ -13,6 +13,7 @@ simulator:
   interface: entity
   topology_mode: static
   central_agent: false
+  random_seed: 22
   building_ids: null
   reward_function: RewardFunction
   community_market:
@@ -68,6 +69,6 @@ pipeline:
     eligible_start: 0
     eligible_end_exclusive: 672
 outputs:
-  model_artifacts: bundle
+  model_artifacts: none
 bundle:
   require_deployable: false

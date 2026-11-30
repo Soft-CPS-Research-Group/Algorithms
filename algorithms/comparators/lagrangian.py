@@ -5,49 +5,14 @@ from pathlib import Path
 
 import torch
 
-from algorithms.comparators.interface import ComparatorInterface
-from algorithms.configuration.agents import TIMARLRewardPenalties
+from algorithms.comparators.interface import ComparatorInterface, IndividualDomain
 from algorithms.configuration.comparators import LagrangianSettings
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.ti_marl.learning.operating_reward import operating_reward
 from algorithms.ti_marl.learning.prefix_ppo import PrefixStep, return_targets
 from algorithms.ti_marl.policy.joint import JointActor, PrefixCritic
-from algorithms.ti_marl.runtime.reservation import SiteReservation, group_order_for
-from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor, _profiles
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
-
-
-class IndividualDomain:
-    """Mask equipment modes without reconciling any shared power or service limit."""
-
-    equipment_fraction_bounds = SiteReservation.equipment_fraction_bounds
-    power_scale_kw = SiteReservation.power_scale_kw
-
-    def __init__(self, snapshot, site, seconds, tolerance, seed):
-        obs = _parts_by_sensor(snapshot, site)
-        self.group_order = group_order_for(snapshot, site, seed)
-        self.dt = seconds
-        self.units = {
-            g.group_id: _profiles(g, obs.get(g.module_id, {}), seconds, tolerance, [])
-            for g in snapshot.groups_for(site)
-        }
-        self.modes = {key: {m.name: m for m in unit.modes} for key, unit in self.units.items()}
-        self.diagnostics = {"verified": False, "reconciled": False}
-
-    def equipment_modes(self, key):
-        options = []
-        for name, mode in self.modes[key].items():
-            if mode.available_now:
-                lo, hi = self.equipment_fraction_bounds(key, name)
-                if hi >= lo and (name == "IDLE" or hi > 0):
-                    options.append(name)
-        return options
-
-    @staticmethod
-    def reconcile(bundle):
-        # The constrained learner sends its independent proposals to SoftCPS.
-        return bundle
 
 
 class MAPPOLagrangian(ComparatorInterface):
@@ -80,9 +45,12 @@ class MAPPOLagrangian(ComparatorInterface):
         )
         self.multiplier = 0.0
         self.rollout = []
-        self.penalties = TIMARLRewardPenalties(proposal_exceedance_kwh=0.0, ev_excess_kwh=0.05)
+        self.penalties = settings.reward_penalties.model_copy(
+            update={"proposal_exceedance_kwh": 0.0}
+        )
         self.interval_reward_feedback = SoftCPSRewardFeedback(
-            measure_ev_excess=True
+            measure_ev_excess=self.penalties.ev_excess_kwh > 0,
+            measure_terminal_stock=self.penalties.stationary_terminal_deficit_kwh > 0,
         ).transition_info
 
     def attach_environment(self, **kwargs):
@@ -213,22 +181,34 @@ class MAPPOLagrangian(ComparatorInterface):
                     }
                 )
         for _ in range(settings.ppo_epochs):
-            for optimizer in self.optimizers:
-                optimizer.zero_grad()
-            for i, step in enumerate(reward_steps):
-                for j, critic in enumerate(critics):
-                    values = critic(step.snapshot)
-                    losses = [
-                        (value - targets[j][i][site]).square() for site, value in values.items()
-                    ]
-                    if losses:
-                        (torch.stack(losses).sum() / count).backward()
-                losses = []
-                for site, scores in self.actor.replay(step.snapshot, step.traces).items():
-                    if scores:
-                        log = torch.stack([score for _, score, _ in scores]).sum()
-                        old = sum(step.traces[site].choices[k].old_log_prob for k, _, _ in scores)
-                        ratio = (log - old).exp()
+            order = torch.randperm(len(reward_steps)).tolist()
+            mean_kl_sum = 0.0
+            for start in range(0, len(order), settings.minibatch_size):
+                indices = order[start : start + settings.minibatch_size]
+                for optimizer in self.optimizers:
+                    optimizer.zero_grad()
+                for i in indices:
+                    step = reward_steps[i]
+                    for j, critic in enumerate(critics):
+                        values = critic(step.snapshot)
+                        losses = [
+                            (value - targets[j][i][site]).square() for site, value in values.items()
+                        ]
+                        if losses:
+                            (0.5 * torch.stack(losses).mean() / len(indices)).backward()
+                    losses, estimates = [], []
+                    for site, scores in self.actor.replay(step.snapshot, step.traces).items():
+                        if not scores:
+                            continue
+                        changes = torch.stack(
+                            [
+                                score - step.traces[site].choices[k].old_log_prob
+                                for k, score, _ in scores
+                            ]
+                        )
+                        ratio = changes.sum().exp()
+                        detached = changes.detach()
+                        estimates.append((detached.expm1() - detached).mean())
                         adv = advantages[i][site] / (1.0 + self.multiplier)
                         clipped = ratio.clamp(1 - settings.clip_eps, 1 + settings.clip_eps)
                         entropy = torch.stack([e for _, _, e in scores]).sum()
@@ -236,12 +216,15 @@ class MAPPOLagrangian(ComparatorInterface):
                             -torch.minimum(ratio * adv, clipped * adv)
                             - settings.entropy_coeff * entropy
                         )
-                if losses:
-                    (torch.stack(losses).sum() / count).backward()
-            for model in (self.actor, *critics):
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
-            for optimizer in self.optimizers:
-                optimizer.step()
+                    if losses:
+                        (torch.stack(losses).mean() / len(indices)).backward()
+                        mean_kl_sum += float(torch.stack(estimates).mean())
+                for model in (self.actor, *critics):
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+                for optimizer in self.optimizers:
+                    optimizer.step()
+            if mean_kl_sum / len(order) > settings.target_kl:
+                break
 
     def save_checkpoint(self, output_dir, step):
         path = Path(output_dir) / f"mappo-lagrangian-{step}.pth"
@@ -269,8 +252,8 @@ class MAPPOLagrangian(ComparatorInterface):
     def export_artifacts(self, output_dir, context=None):
         path = Path(self.save_checkpoint(output_dir, 0))
         return {
-            "format": "chapter7_torch",
+            "format": "research_torch",
             "deployable": False,
             "runtime_only_reason": "requires the CityLearn typed observation adapter",
-            "artifacts": [{"agent_index": 0, "path": path.name, "format": "chapter7_torch"}],
+            "artifacts": [{"agent_index": 0, "path": path.name, "format": "research_torch"}],
         }

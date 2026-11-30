@@ -736,10 +736,16 @@ class RuleBasedAlgorithmConfig(BaseModel):
             )
         if hyper.get("thesis_thresholds") is not None:
             if name not in {"Smart", "RBCSmartLocalPolicy", "RBCCommunityPolicy"}:
-                raise ValueError("thesis_thresholds applies only to the Local and Community RBC pair")
+                raise ValueError(
+                    "thesis_thresholds applies only to the Local and Community RBC pair"
+                )
             thresholds = RuleThresholdRatios.model_validate(hyper["thesis_thresholds"])
-            if (name == "RBCCommunityPolicy") != (thresholds.community_import_kw_per_member is not None):
-                raise ValueError("Specify community_import_kw_per_member for the Community RBC only")
+            if (name == "RBCCommunityPolicy") != (
+                thresholds.community_import_kw_per_member is not None
+            ):
+                raise ValueError(
+                    "Specify community_import_kw_per_member for the Community RBC only"
+                )
         defaults = policy_defaults(name, hyper)
         for key, default in defaults.items():
             hyper.setdefault(key, default)

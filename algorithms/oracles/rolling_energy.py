@@ -26,7 +26,7 @@ class BoundedDatasetForecast:
 
     def __init__(
         self, schema_path: str | Path, building_ids=None, *, physics="conservative", weekly=False,
-        continuation_hours=0,
+        continuation_hours=0, simulator_config=None,
     ):
         self.weekly = weekly
         self.continuation_hours = continuation_hours
@@ -34,7 +34,9 @@ class BoundedDatasetForecast:
         self.schema_path = Path(schema_path).resolve()
         payload = self.schema_path.read_bytes()
         self.schema_sha256 = hashlib.sha256(payload).hexdigest()
-        self.schema = json.loads(payload)
+        from algorithms.runtime.simulator import _apply_simulation_schema_overlays
+
+        self.schema = _apply_simulation_schema_overlays(json.loads(payload), simulator_config)
         self.building_ids = building_ids
         self.timestep_hours = float(self.schema["seconds_per_time_step"]) / 3600.0
         self._cache: dict[Path, pd.DataFrame] = {}
@@ -92,6 +94,7 @@ class BoundedDatasetForecast:
 
         built = build_citylearn_total_energy_problem(
             schema_path=self.schema_path,
+            effective_schema=self.schema,
             start_time_step=0,
             end_time_step=end - start,
             settlement="community",
@@ -222,6 +225,6 @@ def update_measured_problem(
             "measured_state": True,
             "stationary_model": "measured initial energy, declared physics profile, fixed terminal SOC reserve",
             "numerical_service_margin_kwh": (1e-4 if margin else 0.0),
-            "community_observations_used": True,
+            "community_observations_used": problem.settlement == "community",
         },
     ), running_actions

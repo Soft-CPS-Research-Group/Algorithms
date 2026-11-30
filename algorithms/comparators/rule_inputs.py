@@ -7,6 +7,7 @@ import numpy as np
 from algorithms.agents.baseline_policies import RBCCommunityPolicy, RBCSmartLocalPolicy
 from algorithms.comparators.interface import ComparatorInterface
 from algorithms.configuration.comparators import ConstructorPriceSettings
+from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED
 
 
 class RuleInputs:
@@ -44,7 +45,9 @@ class RuleInputs:
             return values
         array = np.asarray(curve.values)[:, 1:96]
         quality = np.asarray(curve.quality)[:, 1:96]
-        values[:, : array.shape[1]] = np.where(quality > 0, array, np.nan)
+        values[:, : array.shape[1]] = np.where(
+            np.isin(quality, (ESTIMATED, PUBLISHED)), array, np.nan
+        )
         return values
 
     def observations(self, snapshot, raw):

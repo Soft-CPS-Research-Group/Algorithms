@@ -46,6 +46,7 @@ class MILPPolicy(BaseAgent):
             physics=self.settings.physics,
             weekly=self.weekly,
             continuation_hours=self.continuation_hours,
+            simulator_config=simulator,
         )
         self.start = int(simulator.get("simulation_start_time_step") or 0)
         self.end = int(simulator["simulation_end_time_step"])
@@ -96,6 +97,9 @@ class MILPPolicy(BaseAgent):
 
     def _build_problem(self, now, end, observations):
         return self.forecast.problem(now, end, episode_end=self.end if self.weekly else None)
+
+    def _decision_end(self, now):
+        return min(self.end, now + self.horizon_steps + self.continuation_steps)
 
     def _describe_forecast(self):
         hours = 168 + self.continuation_hours if self.weekly else 24
@@ -215,7 +219,7 @@ class MILPPolicy(BaseAgent):
                 return self._execute(observations, offset)
         begin = time.perf_counter()
         now = self.start + self._step
-        end = min(self.end, now + self.horizon_steps + self.continuation_steps)
+        end = self._decision_end(now)
         problem = self._build_problem(now, end, observations)
         storage, ev = self._measured(problem, observations)
         problem, running = update_measured_problem(

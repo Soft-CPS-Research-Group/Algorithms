@@ -39,6 +39,10 @@ class SiteMPC(MILPPolicy):
             raise ValueError("The thesis LocalMPC requires 15-minute CityLearn intervals")
         self.site = site
 
+    def _decision_end(self, now):
+        # The end of a scored window is not information available to this controller.
+        return now + self.horizon_steps
+
     def _describe_forecast(self):
         return f"site_mpc_{self.local_settings.demand_and_solar}_load_and_pv"
 
@@ -62,6 +66,10 @@ class SiteMPC(MILPPolicy):
         forecast = self.archive.at(now * 900).get(self.site)
         if forecast is None:
             raise ValueError(f"No forecast has arrived for {self.site} at interval {now}")
+        if forecast.get("mpc_candidate") != stage.forecast_candidate:
+            raise ValueError(
+                f"{self.site}: forecast archive does not match the configured MPC candidate {stage.forecast_candidate!r}"
+            )
         size = end - now
         measured = observations[0]
         definition = self.forecast.schema["buildings"][self.site]
@@ -81,6 +89,8 @@ class SiteMPC(MILPPolicy):
         }
 
         def received(channel, current, scale):
+            if forecast["interval_seconds"] != 900:
+                raise ValueError("LocalMPC requires forecasts on the 15-minute grid")
             values = [current]
             for t in range(now + 1, end):
                 ix = math.floor(
@@ -89,7 +99,10 @@ class SiteMPC(MILPPolicy):
                 samples = forecast.get(channel, ())
                 if ix < 0 or ix >= len(samples) or samples[ix] is None:
                     raise ValueError(f"{self.site}: received {channel} does not cover interval {t}")
-                values.append(scale * float(samples[ix]))
+                value = scale * float(samples[ix])
+                if not math.isfinite(value):
+                    raise ValueError(f"{self.site}: nonfinite {channel} forecast for interval {t}")
+                values.append(value)
             return values
 
         def source(root, filename):
@@ -104,6 +117,10 @@ class SiteMPC(MILPPolicy):
                 if stage.demand_and_solar == "perfect":
                     fields = ["non_shiftable_load", "solar_generation"]
                     data = source(root, name).iloc[now:end][fields].reset_index(drop=True).copy()
+                    if len(data) != size:
+                        raise ValueError(
+                            f"{self.site}: perfect demand and solar need the entire 24-hour horizon after interval {now}"
+                        )
                     data.loc[0, fields] = [load_now, pv_now]
                     return data
                 return pd.DataFrame(
@@ -168,6 +185,7 @@ class SiteMPC(MILPPolicy):
 
         problem = build_citylearn_total_energy_problem(
             schema_path=self.forecast.schema_path,
+            effective_schema=self.forecast.schema,
             start_time_step=0,
             end_time_step=size,
             settlement="individual",
@@ -197,6 +215,7 @@ class SiteMPC(MILPPolicy):
                 "source_start_time_step": now,
                 "source_end_time_step_exclusive": end,
                 "forecast": self._describe_forecast(),
+                "forecast_candidate": stage.forecast_candidate,
             },
         )
 

@@ -42,12 +42,38 @@ class InventoryLayout:
             )
             for site in self.sites
         }
+        self._set_dimensions()
+
+    @classmethod
+    def from_signature(cls, signature):
+        layout = cls.__new__(cls)
+        layout.sites = tuple(site for site, _, _ in signature)
+        layout.slots = {site: tuple(Slot(*slot) for slot in slots) for site, slots, _ in signature}
+        layout.features = {site: fields for site, _, fields in signature}
+        layout._set_dimensions()
+        return layout
+
+    def _set_dimensions(self):
         self.action_slots = max(1, max(map(len, self.slots.values())))
         self.input_size = max(map(len, self.features.values())) * 2 + 3 * 96 * 2
         self.signature = tuple(
             (site, tuple((s.group_id, s.kind) for s in self.slots[site]), self.features[site])
             for site in self.sites
         )
+
+    def surviving_slots(self, snapshot):
+        # Absent equipment keeps its trained position but has only an idle action.
+        current = {
+            site: {g.group_id: g.group_type for g in snapshot.groups_for(site)}
+            for site in self.sites
+        }
+        return {
+            site: tuple(
+                slot if current[site].get(slot.group_id) == slot.kind else None
+                for slot in self.slots[site]
+            )
+            for site in self.sites
+        }
 
     def active_slots(self, snapshot):
         current = {

@@ -13,6 +13,7 @@ simulator:
   interface: entity
   topology_mode: dynamic
   central_agent: false
+  random_seed: 22
   building_ids: null
   reward_function: RewardFunction
   community_market:

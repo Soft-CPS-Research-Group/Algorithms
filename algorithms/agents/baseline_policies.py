@@ -93,6 +93,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
     """Shared helpers for deterministic non-learning baselines."""
 
     uses_community_dispatch = False
+    defer_ev_on_reduction = True
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -390,7 +391,11 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                             bounds,
                             str(action_name),
                         )
-                        if getattr(self, "thesis_thresholds", None) and self._reduction_active(obs, obs_map):
+                        if (
+                            self.defer_ev_on_reduction
+                            and getattr(self, "thesis_thresholds", None)
+                            and self._reduction_active(obs, obs_map)
+                        ):
                             if not self._ev_service_is_urgent(ctx):
                                 normalised = 0.0
                         high = bounds[1]
@@ -418,9 +423,15 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                         value = self._compute_deferrable_action(
                             agent_idx, obs, obs_map, str(action_name), bounds
                         )
-                        if getattr(self, "thesis_thresholds", None) and self._reduction_active(obs, obs_map):
-                            prefix = self._resolve_deferrable_observation_prefix(str(action_name), obs_map)
-                            if prefix is not None and not self._deferrable_must_start_now(obs, obs_map, prefix):
+                        if getattr(self, "thesis_thresholds", None) and self._reduction_active(
+                            obs, obs_map
+                        ):
+                            prefix = self._resolve_deferrable_observation_prefix(
+                                str(action_name), obs_map
+                            )
+                            if prefix is not None and not self._deferrable_must_start_now(
+                                obs, obs_map, prefix
+                            ):
                                 value = 0.0
                         self._record_deferrable_dispatch(
                             agent_idx, obs, obs_map, str(action_name), value
@@ -445,7 +456,11 @@ class _OperationalBaselinePolicy(RulePolicyBase):
     def _set_site_thresholds(self, agent_idx):
         site = self._agent_buildings[agent_idx]
         service = (self._dataset_info or {}).get("electrical_service_info", {}).get(site)
-        if service is None or not math.isfinite(service.total_import_kw) or service.total_import_kw <= 0:
+        if (
+            service is None
+            or not math.isfinite(service.total_import_kw)
+            or service.total_import_kw <= 0
+        ):
             raise ValueError(f"Thesis RBC requires the declared contracted power for {site}")
         ratios = self.thesis_thresholds
         self.pv_surplus_threshold_kw = service.total_import_kw * ratios["pv_surplus"]
@@ -455,8 +470,12 @@ class _OperationalBaselinePolicy(RulePolicyBase):
 
     def _reduction_active(self, obs, obs_map):
         return (
-            self._get_first_value(obs, obs_map, ["district__dr_active", "dr_active"], default=0) > 0.5
-            and self._get_first_value(obs, obs_map, ["district__dr_direction", "dr_direction"], default=0) < 0
+            self._get_first_value(obs, obs_map, ["district__dr_active", "dr_active"], default=0)
+            > 0.5
+            and self._get_first_value(
+                obs, obs_map, ["district__dr_direction", "dr_direction"], default=0
+            )
+            < 0
         )
 
     def _get_storage_info(self, agent_idx: int) -> Optional[StorageInfo]:
@@ -973,11 +992,20 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                 "charging_building_headroom_kw",
                 "building_import_headroom_kw",
                 "phase_headroom_kw",
-                "district__community_building_headroom_kw",
-                "district__community_phase_headroom_kw",
-            ],
+            ]
+            + (
+                []
+                if getattr(self, "thesis_thresholds", None)
+                else [
+                    "district__community_building_headroom_kw",
+                    "district__community_phase_headroom_kw",
+                ]
+            ),
             default=float("inf"),
         )
+        return self._measured_or_declared_headroom(obs, obs_map, measured)
+
+    def _measured_or_declared_headroom(self, obs, obs_map, measured):
         if not getattr(self, "thesis_thresholds", None):
             return measured
         # This lookup is the same dictionary attached to each raw observation row.
@@ -2771,7 +2799,7 @@ class RBCSmartLocalPolicy(_EconomicSmartPolicy):
         for name in exact_names:
             value = self._get_value(obs, obs_map, name, default=float("nan"))
             if math.isfinite(value):
-                return value
+                return self._measured_or_declared_headroom(obs, obs_map, value)
 
         matches = self._cached_observation_matches(
             obs_map,
@@ -2787,7 +2815,8 @@ class RBCSmartLocalPolicy(_EconomicSmartPolicy):
             value = self._get_value(obs, obs_map, name, default=float("nan"))
             if math.isfinite(value):
                 local_values.append(value)
-        return min(local_values) if local_values else float("inf")
+        measured = min(local_values, default=float("inf"))
+        return self._measured_or_declared_headroom(obs, obs_map, measured)
 
     def _forecast_community_surplus_kw(
         self,

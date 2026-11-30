@@ -16,10 +16,11 @@ class OffPolicyLearner(nn.Module):
         self.settings = settings
         self.slots = slots
         self.twin = family == "ThesisMATD3"
-        self.actors = nn.ModuleList(mlp(input_size, 256, slots * 6) for _ in sites)
+        self.actors = nn.ModuleList(mlp(input_size, settings.hidden_size, slots * 6) for _ in sites)
         self.critics = nn.ModuleList(
             nn.ModuleList(
-                mlp(len(sites) * (input_size + slots * 4), 256, 1) for _ in range(1 + self.twin)
+                mlp(len(sites) * (input_size + slots * 4), settings.hidden_size, 1)
+                for _ in range(1 + self.twin)
             )
             for _ in sites
         )
@@ -46,11 +47,14 @@ class OffPolicyLearner(nn.Module):
             one_hot = F.gumbel_softmax(logits, tau=1.0, hard=True)
         else:
             one_hot = F.one_hot(logits.argmax(-1), 3).to(magnitude)
-        parameters = torch.rand_like(magnitude) if warmup else (1 + magnitude.tanh()) / 2
-        if noise:
+        parameters = magnitude.tanh()
+        if warmup:
+            parameters = torch.empty_like(parameters).uniform_(-1, 1)
+        elif noise:
             parameters = (
                 parameters + (noise * torch.randn_like(parameters)).clamp(-clip, clip)
-            ).clamp(0, 1)
+            ).clamp(-1, 1)
+        parameters = (1 + parameters) / 2
         mapped = bounds[..., 0] + (bounds[..., 1] - bounds[..., 0]) * parameters
         return one_hot, (one_hot * mapped).sum(-1)
 
@@ -101,7 +105,7 @@ class OffPolicyLearner(nn.Module):
                             masks[:, i],
                             bounds[:, i],
                             noise=settings.target_std if self.twin else 0.0,
-                            clip=settings.target_clip,
+                            clip=settings.target_clip if self.twin else 0.0,
                         )
                     )
                     for i, actor in enumerate(self.target_actors)
