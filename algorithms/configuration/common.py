@@ -97,6 +97,9 @@ class ActionAuditConfig(BaseModel):
     reservation_budget_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
 
 
+DEFAULT_PROGRESS_UPDATE_INTERVAL = 25
+
+
 class TrackingConfig(BaseModel):
     action_audit: Optional[ActionAuditConfig] = None
     metrics_enabled: bool = True
@@ -126,7 +129,7 @@ class TrackingConfig(BaseModel):
         description="Enable periodic progress.json updates while training",
     )
     progress_update_interval: int = Field(
-        default=5,
+        default=DEFAULT_PROGRESS_UPDATE_INTERVAL,
         ge=1,
         description="Write progress.json every N steps when progress updates are enabled",
     )

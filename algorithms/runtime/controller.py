@@ -19,6 +19,7 @@ from citylearn.base import Environment
 from citylearn.citylearn import CityLearnEnv
 from loguru import logger
 
+from algorithms.configuration.common import DEFAULT_PROGRESS_UPDATE_INTERVAL
 from algorithms.contracts import Transition, UpdateSchedule
 from algorithms.execution_unit import ExecutionUnit
 from algorithms.runtime.diagnostics import Diagnostics
@@ -256,10 +257,10 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         self.progress_updates_enabled = bool(tracking_cfg.get("progress_updates_enabled", True))
         try:
             self.progress_update_interval = int(
-                tracking_cfg.get("progress_update_interval", 5) or 5
+                tracking_cfg.get("progress_update_interval") or DEFAULT_PROGRESS_UPDATE_INTERVAL
             )
         except (TypeError, ValueError):
-            self.progress_update_interval = 5
+            self.progress_update_interval = DEFAULT_PROGRESS_UPDATE_INTERVAL
         if self.progress_update_interval < 1:
             self.progress_update_interval = 1
         self.system_metrics_enabled = bool(tracking_cfg.get("system_metrics_enabled", False))

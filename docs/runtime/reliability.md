@@ -167,7 +167,9 @@ The worker UI reads `logs/<job_id>.log` (`log_destination: job_file`). When usin
 because a Docker worker already appends its container stream to the job log. Debug
 action vectors require `log_level: DEBUG`. Import timing is opt-in with `OPEVA_STARTUP_TRACE=1`.
 
-`progress/progress.json` gives the latest machine-readable status. `logs/metrics.jsonl`
+`progress/progress.json` records rollout progress every 25 environment steps by default.
+Set `tracking.progress_update_interval` to override it. Completion and failure are
+recorded immediately, even between periodic updates. `logs/metrics.jsonl`
 holds numeric observations and episode summaries. `results/tracking.json` reports their
 record count, byte size and cumulative local write time alongside MLflow calls and time.
 The simulator KPI exports and Chapter 7 action audit have independent settings.
