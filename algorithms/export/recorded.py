@@ -7,15 +7,10 @@ from pathlib import Path
 from tempfile import TemporaryFile
 
 from algorithms.export.portable import confined_path, read_json
+from algorithms.export.support import OFFLINE_METHODS
 from algorithms.runtime.atomic import atomic_json
 from utils.training_provenance import file_digest
 
-OFFLINE_METHODS = {
-    "MILP",
-    "FixedServiceOracleReplayPolicy",
-    "TotalHomeOracleReplayPolicy",
-    "TotalOracleReplayPolicy",
-}
 CONTRACT = "algorithms.recorded_decisions.v1"
 
 

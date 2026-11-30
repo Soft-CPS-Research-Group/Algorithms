@@ -2,8 +2,8 @@
 
 from dataclasses import replace
 
-from algorithms.export.support import COORDINATORS, ENTITY_POLICIES
 from algorithms.contracts import AgentCapabilities, AgentSpec, LearningKind
+from algorithms.export.support import COORDINATORS, ENTITY_POLICIES
 
 AGENT_SPECS = {
     "TransformerMADDPG": AgentSpec(

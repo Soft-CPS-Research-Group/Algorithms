@@ -34,7 +34,8 @@ from tests.ti_marl_fixtures import entity_payload, entity_specs, write_typed_int
     ],
 )
 def test_entity_delivery_round_trip(tmp_path, recipe):
-    sites = ["Building_1" if recipe == "paspo" else "Building_2"]
+    ev_controller = recipe in ("paspo", "gnn-dt")
+    sites = ["Building_1" if ev_controller else "Building_2"]
     if recipe in ("mat", "community-rbc"):
         sites.append("Building_3")
     record = yaml.safe_load(
@@ -63,7 +64,7 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
         "hours_until_departure": ("h", 6.0),
         "charger_efficiency_ratio": ("fraction", 0.95),
     }
-    if recipe == "paspo":
+    if ev_controller:
         for key in ("battery_1", "deferrable_1"):
             del definition["actuators"][key]
             del definition["sensors"][key]
@@ -77,6 +78,7 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
         definition["sensors"]["charger_1"]["channels"]["ev_state"]["observations"].update(
             {key: {"unit": unit, "policy_input": True} for key, (unit, _) in charger_values.items()}
         )
+    if recipe == "paspo":
         hp.update(phase="evaluate", fixed_modes={"Building_1:charger_1": "CHARGE_EV"})
     if recipe == "gnn-dt":
         hp.update(phase="evaluate", return_target=1.0)
@@ -117,7 +119,7 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
     labels = ["electrical_storage"]
     specs = entity_specs(sites)
     specs["tables"]["storage"]["features"].extend(["capacity_kwh", "last_applied_power_kw"])
-    if recipe == "paspo":
+    if ev_controller:
         labels = ["electric_vehicle_storage_charger_1"]
         specs["tables"]["charger"]["features"].extend(charger_values)
     obs_names = ["hour", "electricity_pricing"]
@@ -144,7 +146,7 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
         payload["tables"]["storage"] = np.column_stack(
             (payload["tables"]["storage"], [10.0] * len(sites), [0.0] * len(sites))
         )
-        if recipe == "paspo":
+        if ev_controller:
             payload["tables"]["charger"] = np.column_stack(
                 (payload["tables"]["charger"], *([v] for _, v in charger_values.values()))
             )
@@ -152,12 +154,27 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
             from algorithms.ti_marl.learning.operating_reward import OPTIONAL_TERMS, TERM_WEIGHTS
 
             unit.info = {
-                "thesis_reward_terms": dict.fromkeys((*TERM_WEIGHTS, *OPTIONAL_TERMS), 0.0)
+                "thesis_reward_terms": dict.fromkeys((*TERM_WEIGHTS, *OPTIONAL_TERMS), 0.0),
+                "entity_action_execution": {
+                    "entries": [
+                        {
+                            "agent_id": sites[0],
+                            "owner_module_id": sites[0] + "/charger_1",
+                            "action_name": "electric_vehicle_storage",
+                            "applied_power_kw": 2.1,
+                        }
+                    ]
+                },
             }
             unit.observe_transition(actions=unit.requested)
+            graph, keys = unit.current[sites[0]]
+            for node, (_, rating) in keys.items():
+                assert graph.actions[node].item() == pytest.approx(2.1 / rating)
         rows = [[12.0, 0.2 + step + i / 10] for i in range(len(sites))]
         unit.set_entity_observation_context(observation_payload=payload, info={})
         outputs.append(decide(unit, rows, True)[-1])
+        if recipe == "gnn-dt":
+            assert unit.current[sites[0]][1], "the network must control an active EV"
         frames.append(
             {
                 "sequence": step,
@@ -217,6 +234,11 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
             )
     from copy import deepcopy
 
+    if recipe == "gnn-dt":
+        missing = deepcopy(frames[1])
+        del missing["entity_frame"]["previous_feedback"]["entity_action_execution"]
+        with pytest.raises(ValueError, match="metered charger execution"):
+            replay(delivery, [frames[0], missing])
     changed = deepcopy(frames[0])
     changed["entity_frame"]["payload"]["meta"]["topology_version"] = "unbound-layout"
     with pytest.raises(ValueError, match="Topology changed"):
@@ -301,6 +323,13 @@ def test_offline_target_and_companion_rows(tmp_path, name):
         decide(unit, [np.full(w, step + site / 10) for site in range(5)], True)
     result = export_tree(unit, tmp_path, {"config": {}})
     assert result["deployment"]["eligible"]
+
+    from algorithms.export.site_delivery import _native_artifact
+
+    source = {"execution": result["composition"], "agent": result}
+    node, actor = _native_artifact(source, unit._target_idx)
+    assert actor["path"] == "target.onnx" and node["input"] == "raw"
+    assert _native_artifact(source, 0) is None
 
 
 def test_offline_trace_preserves_site_membership_and_source_clock(tmp_path):

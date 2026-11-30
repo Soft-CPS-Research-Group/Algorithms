@@ -156,7 +156,12 @@ def finalize_outputs(
         manifest = build_manifest(config, environment_metadata, agent_metadata)
         complete_manifest(manifest, context, wrapper)
         seal_manifest(manifest, artifacts_root, resolved_config_path, job_id)
-        validate_bundle_contract(manifest, artifacts_root)
+        if (config.get("bundle") or {}).get("require_deployable"):
+            from algorithms.export.consumer import verify_bundle
+
+            result_payload["bundle_verification"] = verify_bundle(artifacts_root, manifest=manifest)
+        else:
+            validate_bundle_contract(manifest, artifacts_root)
         manifest_path = write_manifest(manifest, str(artifacts_root))
         logger.info("Artifact manifest written to {}", manifest_path)
         result_payload["provenance"] = manifest["provenance"]

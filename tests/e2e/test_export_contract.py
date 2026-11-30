@@ -22,6 +22,7 @@ from utils.bundle_validator import validate_bundle_contract
         "HAPPO",
         "NormalPolicy",
         "NormalNoBatteryPolicy",
+        "NormalTargetPolicy",
         "RandomPolicy",
         "RBCBasicPolicy",
         "RBCCommunityPolicy",
@@ -166,13 +167,10 @@ def test_manager_export_preserves_complete_pipeline_and_declares_support(manager
         manager,
         "NormalPolicy",
     ]
-    if manager == "CausalPriceSignal":
-        from algorithms.export.consumer import verify_bundle
+    from algorithms.export.consumer import verify_bundle
 
-        assert verify_bundle(root)["status"] == "passed"
-    else:
-        assert manifest["deployment"]["eligible"] is False
-        assert manifest["deployment"]["reasons"]
+    assert manifest["deployment"]["eligible"]
+    assert verify_bundle(root)["status"] == "passed"
 
 
 def test_building_agent_export_embeds_learned_normalisation_and_context(tmp_path):

@@ -19,7 +19,8 @@ jobs:
           python-version: "3.10"
       - name: Install configuration-only distribution
         run: |
-          pip install .
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -m pip install dist/energaize_algorithms-*.whl
           pip check
       - name: Validate installed package outside the checkout
         working-directory: /tmp
@@ -31,6 +32,12 @@ jobs:
             algorithms-job --validate --config "$recipe"
           done
           python -c 'import sys; from algorithms.configuration.project import validate_config; assert not ({"torch", "citylearn", "mlflow", "numpy"} & sys.modules.keys())'
+      - name: Save the tested wheel for the Inference image
+        uses: actions/upload-artifact@v4
+        with:
+          name: algorithms-runtime-${{ github.sha }}
+          path: dist/energaize_algorithms-*.whl
+          if-no-files-found: error
   test:
     runs-on: ubuntu-latest
     env:

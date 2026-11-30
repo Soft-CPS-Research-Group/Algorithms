@@ -96,9 +96,22 @@ def _native_artifact(source, index):
             return None
         node = nodes[node["children"][index]]
         position = 0
-    if node["kind"] != "agent" or node["format"] != "onnx" or node.get("input_signal") != "none":
+    if node["kind"] != "agent" or node.get("input_signal") != "none":
         return None
     entries = [a for a in source["agent"]["artifacts"] if a["node_id"] == node["id"]]
+    if node["algorithm"] in {"BCAgent", "IQLAgent"} and node["format"] == "algorithms_policy":
+        if len(entries) != 1:
+            return None
+        wrapper = entries[0]
+        config = wrapper.get("config") or {}
+        target = (Path(wrapper["path"]).parent / "target.onnx").as_posix()
+        if config.get("target_actor_index") == position and target in config.get(
+            "auxiliary_paths", ()
+        ):
+            return node, {**wrapper, "format": "onnx", "path": target, "agent_index": position}
+        return None
+    if node["format"] != "onnx":
+        return None
     if len(entries) <= position:
         return None
     artifact = entries[position]

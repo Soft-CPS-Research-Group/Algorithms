@@ -295,7 +295,9 @@ def run_episodes(
                 simulator_step.as_tuple()
             )
             if recording is not None:
-                recording.append(time_step, self._resolve_building_names(), self.action_names, actions)
+                recording.append(
+                    time_step, self._resolve_building_names(), self.action_names, actions
+                )
             self._last_step_duration_seconds = simulator_step.duration_seconds
             if should_profile_step:
                 runtime_profile_metrics["Runtime/env_step_seconds"] = (

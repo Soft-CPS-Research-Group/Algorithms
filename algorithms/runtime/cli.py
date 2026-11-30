@@ -48,8 +48,17 @@ def cli_main(default_base: Optional[str] = None) -> None:
     args = parser.parse_args()
     if args.list_agents:
         from algorithms.catalogue import AGENT_SPECS
+        from algorithms.export.support import inference_delivery
 
-        print(json.dumps([asdict(spec) for spec in AGENT_SPECS.values()], indent=2))
+        print(
+            json.dumps(
+                [
+                    {**asdict(spec), "inference": inference_delivery(spec)}
+                    for spec in AGENT_SPECS.values()
+                ],
+                indent=2,
+            )
+        )
         return
     if not args.config:
         parser.error("--config is required unless --list-agents is used")

@@ -638,8 +638,8 @@ class SiteDelivery(BaseModel):
 class BundleConfig(BaseModel):
     inference_site: Optional[SiteDelivery] = None
     verification_samples: int = Field(default=32, ge=2, le=1024)
-    verification_atol: float = Field(default=1e-5, gt=0)
-    verification_rtol: float = Field(default=1e-4, gt=0)
+    verification_atol: float = Field(default=1e-5, gt=0, allow_inf_nan=False)
+    verification_rtol: float = Field(default=1e-4, gt=0, allow_inf_nan=False)
     require_deployable: bool = False
     bundle_version: Optional[str] = Field(
         default=None, description="Bundle version published in manifest metadata"

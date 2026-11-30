@@ -224,6 +224,10 @@ def export_tree(unit, root, context):
         nodes[0]["verification"] = "verification.json"
     deployment = {
         "eligible": verified,
+        "verification_tolerances": {
+            "atol": settings.get("verification_atol", 1e-5),
+            "rtol": settings.get("verification_rtol", 1e-4),
+        },
         "status": "verified" if verified else "research",
         "consumer_contract": "algorithms.bundle.v2",
         "requires": sorted({r for n in leaves for r in n["requirements"]}),

@@ -113,7 +113,11 @@ def export_flat_policy(unit, directory):
                 "path": "policy.json",
                 "agent_index": 0,
                 "format": "algorithms_policy",
-                "config": {"scope": "joint", "auxiliary_paths": [target.name]},
+                "config": {
+                    "scope": "joint",
+                    "target_actor_index": unit._target_idx,
+                    "auxiliary_paths": [target.name],
+                },
             }
         ],
     }

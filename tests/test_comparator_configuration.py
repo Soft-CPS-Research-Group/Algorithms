@@ -20,6 +20,10 @@ def recipe(name):
 def test_recipe_round_trip_and_output_contract(path):
     config = validate_config(recipe(path.stem))
     assert validate_config(config.to_dict()).to_dict() == config.to_dict()
+    assert config.bundle.require_deployable == (
+        path.stem
+        not in {"weekly-oracle", "local-mpc-perfect-forecast", "gnn-dt-collect", "paspo-gather"}
+    )
     (stage,) = config.pipeline
     # The shared finalizer converts the internal rule_based description to a bundle artifact.
     formats = AGENT_SPECS[stage.algorithm].capabilities.export_formats
@@ -43,7 +47,9 @@ def test_invalid_stage_setting_is_rejected(name, field, value):
         validate_config(config)
 
 
-@pytest.mark.parametrize("name", ["local-mpc-perfect-forecast", "weekly-oracle", "gnn-dt-collect", "paspo-gather"])
+@pytest.mark.parametrize(
+    "name", ["local-mpc-perfect-forecast", "weekly-oracle", "gnn-dt-collect", "paspo-gather"]
+)
 def test_research_adapter_requires_its_runtime(name):
     config = recipe(name)
     config["bundle"]["require_deployable"] = True
@@ -86,3 +92,16 @@ def test_ideal_teacher_and_weekly_oracle_share_solve_and_continuation_defaults()
     teacher = validate_config(config).pipeline[0].hyperparameters.teacher_solver
     oracle = validate_config(recipe("weekly-oracle")).pipeline[0].hyperparameters
     assert teacher.model_dump() == oracle.model_dump()
+
+
+def test_registered_methods_have_an_inference_route():
+    from algorithms.export.support import inference_delivery
+
+    routes = {name: inference_delivery(spec) for name, spec in AGENT_SPECS.items()}
+    assert routes["ThesisLocalRBC"]["site_formats"] == ["algorithms_entity_policy"]
+    assert routes["GNNDT"]["site_formats"] == ["algorithms_entity_policy"]
+    assert routes["RBCBasicPolicy"]["site_formats"] == ["algorithms_bundle"]
+    assert routes["GNNDTCollect"]["controller"] == "GNNDT"
+    assert routes["LocalMPC"]["demand_and_solar"]["issued"] == "algorithms_entity_policy"
+    assert routes["TotalOracleReplayPolicy"]["role"] == "historical_reference"
+    assert routes["CCLevel2"]["role"] == "pipeline_signal"

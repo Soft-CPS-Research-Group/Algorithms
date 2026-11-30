@@ -89,6 +89,11 @@ def prepare_entity(root, destination, source, building, site, device, equipment,
             },
             "execution": {
                 "device": device,
+                "initial_step": data["initial_step"],
+                "topology_version": data["initial_topology_version"],
+                "entity_frame_fields": ["episode_start_time_step", "payload"]
+                + (["issued", "appliance_tables"] if data["algorithm"] == "LocalMPC" else []),
+                "after_first_frame": ["previous_feedback"] if data["algorithm"] == "GNNDT" else [],
                 "buildings": attach["metadata"]["building_names"],
                 "raw_observation_names": attach["observation_names"],
                 "action_names": actions,

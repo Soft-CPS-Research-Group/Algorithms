@@ -7,7 +7,14 @@ from pathlib import Path
 from algorithms.export.portable import confined_path, decode, read_json
 from utils.training_provenance import digest, file_digest
 
-FORMATS = {"algorithms_entity_policy", "onnx", "algorithms_policy", "research_torch", "ti_marl_torch", "policy_description"}
+FORMATS = {
+    "algorithms_entity_policy",
+    "onnx",
+    "algorithms_policy",
+    "research_torch",
+    "ti_marl_torch",
+    "policy_description",
+}
 
 
 def validate_layout(manifest):

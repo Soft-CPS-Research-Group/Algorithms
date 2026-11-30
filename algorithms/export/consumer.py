@@ -160,15 +160,19 @@ class BundleRuntime:
         return result
 
 
-def verify_bundle(root):
+def verify_bundle(root, *, manifest=None):
     from algorithms.export.portable import decode
     from algorithms.export.verification import _compare
 
-    runtime = BundleRuntime(root)
+    runtime = BundleRuntime(root, manifest)
     execution = runtime.manifest["execution"]
     root_node = next(node for node in execution["nodes"] if node["id"] == execution["root"])
     samples = read_json(confined_path(root, root_node["references"]))["samples"]
-    report = {"maximum_absolute_error": 0.0, "samples": len(samples)}
+    tolerances = runtime.manifest["deployment"].get("verification_tolerances", {})
+    atol, rtol = tolerances.get("atol", 1e-5), tolerances.get("rtol", 1e-4)
+    if not all(type(v) in (float, int) and np.isfinite(v) and v > 0 for v in (atol, rtol)):
+        raise ValueError("Verification tolerances must be finite and positive")
+    report = {"maximum_absolute_error": 0.0, "samples": len(samples), "atol": atol, "rtol": rtol}
     for sample in samples:
         actual = runtime.predict(
             decode(sample["observations"]),
@@ -179,7 +183,7 @@ def verify_bundle(root):
             entity_frame=decode(sample.get("entity_frame")),
         )
         _compare(
-            actual, decode(sample.get("submitted_actions", sample["output"])), report, 1e-5, 1e-4
+            actual, decode(sample.get("submitted_actions", sample["output"])), report, atol, rtol
         )
     if not samples:
         raise ValueError("Bundle has no final-evaluation references")

@@ -89,7 +89,7 @@ adapt to future membership changes.
 | RBC, BAU/Normal, random and signal-aware variants | `algorithms_policy` executable JSON state, exact registered implementation and Algorithms version. Old generic rule descriptions are not equivalent executable policies. |
 | FixedPriceSignal / CausalPriceSignal | Executable JSON state, including schedules/interval state; verified in whole pipelines. |
 | CCLevel1, CCLevel2, CCLevel2Capacity, CommunityCoordinator | Frozen coordinator, normalisation and interval state. A price signal requires a downstream worker in the same pipeline. |
-| BCAgent / flat IQLAgent | Target building's ONNX actor with embedded standardisation and the original OfflineRBC for companion buildings. |
+| BCAgent / flat IQLAgent | The trained target building receives an independent ONNX actor with embedded standardisation. The other buildings retain the original OfflineRBC in the composition. |
 | ThesisLocalRBC, ThesisCommunityRBC, ConstructorPriceRule | CPU entity policy with the declared inventory, forecast adapter and original decision logic. |
 | ThesisMAPPO, MAT, ThesisMADDPG, ThesisMATD3, PaddedMAPPO, MAPPOLagrangian, PASPO, GNNDT | CPU entity policy with its learned weights and original action decoder. MAT retains site order. PASPO retains its fixed modes. GNN-DT requires the previous interval's measured charger execution and reward ledger. |
 | LocalMPC with issued forecasts | CPU entity policy with the equipment model and solver. Each frame supplies the issued forecast and any announced programme data. |
@@ -160,16 +160,18 @@ writable channel nor a signed kW conversion.
 ### Chapter 7 entity input
 
 Run the job with `outputs.model_artifacts: bundle` (or `both`) and a deterministic evaluation.
-Use `bundle.require_deployable: true` to require parity before delivery. The source manifest lists
+The runnable comparator recipes set `bundle.require_deployable: true`. Before publishing the manifest the job reloads the sealed policy and replays its submitted actions. The receipt is `bundle_verification` in the job result. To retain a research artifact when parity is unavailable, explicitly set this flag to false. The source manifest lists
 the input buildings for each destination. A joint controller consumes all those sites at one
-decision time and returns the selected site's row. Use the matching Algorithms wheel in Inference.
+decision time and returns the selected site's row. Use the matching Algorithms wheel in Inference. CI makes the tested wheel available as the workflow artifact `algorithms-runtime-<commit SHA>`. The `inference` entry in `algorithms-job --list-agents` describes the delivery role and formats before a job is launched.
 
 ```sh
 algorithms-inference source-bundle house-bundle --building Building_1 --site-id RH01 --equipment-by-action equipment.json
 ```
 
-For `algorithms.entity_site.v1`, submit a chronological sequence to the authenticated
-`POST /admin/v1/typed-policy/evaluations`. Each frame supplies `site_id`, `sequence`,
+For every projected controller or historical reference, submit a batch to the authenticated
+`POST /admin/v1/policy/evaluations`. Send an individual interval to
+`POST /admin/v1/policy/sessions/{uuid}/steps` for durable bounded replay. Vector models take
+`features` keyed by their exported observation names. For `algorithms.entity_site.v1`, send the full decision inventory. Each frame supplies `site_id`, `sequence`,
 `observations[building][channel]` and `entity_frame`. The latter contains the current SoftCPS
 entity payload (tables, edges and metadata) and `episode_start_time_step`. Put issued curves in
 `payload.meta.ti_marl_forecasts`. LocalMPC takes `issued` and `appliance_tables` alongside the
