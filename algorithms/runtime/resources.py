@@ -197,7 +197,7 @@ class ResourceLifecycle:
             return
         if self.global_step % self.progress_update_interval != 0:
             return
-        if self.progress_phase_updates_enabled:
+        if self._progress_phase_in_window():
             # ``step_end`` already emitted the same heartbeat through the
             # phase-progress path at this interval.
             return

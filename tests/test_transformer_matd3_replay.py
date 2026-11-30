@@ -355,3 +355,15 @@ def test_should_reject_unhashable_signature_segment_family() -> None:
 
     with pytest.raises(ValueError, match="segment family must be"):
         buffer.bucket_size(malformed_signature)
+
+
+def test_replay_accepts_array_of_executed_actions_without_legacy_actions():
+    from algorithms.transformer_matd3.replay import SignatureBucketedReplayBuffer
+
+    buffer = SignatureBucketedReplayBuffer(capacity=2, num_agents=1, batch_size=1)
+    signature = _signature(2)
+    actions = np.array([[0.1, -0.4]], dtype=np.float32)
+    buffer.push(encoded_obs=[np.zeros(6)], next_encoded_obs=[np.ones(6)],
+                executed_actions=actions, reward=[0.0], terminated=False,
+                truncated=False, layout_signature=signature)
+    np.testing.assert_array_equal(buffer.sample(signature, 1).actions[0], actions)

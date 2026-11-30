@@ -91,6 +91,46 @@ class ProjectConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_cross_constraints(self) -> "ProjectConfig":
+        if self.tracking.action_audit is not None and (
+            self.simulator.interface != "entity"
+            or self.simulator.central_agent
+            or len(self.pipeline) != 1
+            or self.pipeline[0].count != 1
+        ):
+            raise ValueError("Action auditing requires one controller and per-site entity actions")
+        week = self.evaluation.comparison_week
+        if week is not None:
+            sim = self.simulator
+            end = week.start_time_step + 8 * 96
+            if (
+                self.job.profile != "evaluate"
+                or len(self.pipeline) != 1
+                or sim.interface != "entity"
+                or sim.central_agent
+                or sim.topology_mode != "static"
+                or sim.random_seed is None
+                or sim.community_market is None
+                or not sim.community_market.enabled
+            ):
+                raise ValueError("comparison_week requires one static, seeded community evaluation")
+            if (
+                sim.simulation_start_time_step != 0
+                or sim.simulation_end_time_step != end
+                or sim.episode_time_steps != end + 1
+            ):
+                raise ValueError(
+                    "comparison_week must cover the BAU prefix from 0, seven days and one continuation day"
+                )
+            stage = self.pipeline[0]
+            if stage.algorithm != "NormalTargetPolicy" and not week.bau_result_path:
+                raise ValueError("comparison_week requires the matching BAU result")
+            if (
+                stage.algorithm == "MILP"
+                and getattr(stage.hyperparameters, "continuation_hours", None) != 24
+            ):
+                raise ValueError(
+                    "comparison_week requires the weekly oracle with a 24-hour continuation"
+                )
         for index, stage in enumerate(self.pipeline):
             if (
                 isinstance(stage, (TransformerPPOStageConfig, TransformerMATD3StageConfig))

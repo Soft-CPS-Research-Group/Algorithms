@@ -575,9 +575,13 @@ class Pipeline(ExecutionUnit):
         if not root.exists():
             raise FileNotFoundError(f"Pipeline stage checkpoint root not found: {root}")
 
+        from algorithms.runtime.checkpoint_index import discover_legacy
+
         stage = self.stages[index]
+        artifact = getattr(stage, "checkpoint_artifact", None) or "latest_checkpoint.pth"
+        source = discover_legacy(root, artifact)
         try:
-            stage.load_checkpoint(str(root))
+            stage.load_checkpoint(str(source))
         except NotImplementedError as exc:
             raise RuntimeError(
                 f"Pipeline stage {index} ({type(stage).__name__}) does not support checkpoint loading."
@@ -1040,6 +1044,14 @@ class Ensemble(ExecutionUnit):
             root = root.parent
         if not any(root.glob("agent_*")):
             root = _latest_complete_checkpoint(root)
+        if self.frozen:
+            missing = [
+                index for index in range(len(self.agents)) if not (root / f"agent_{index}").is_dir()
+            ]
+            if missing:
+                raise FileNotFoundError(
+                    f"Frozen ensemble checkpoint {root} is missing members {missing}"
+                )
         for index, agent in enumerate(self.agents):
             agent_dir = root / f"agent_{index}"
             if not agent_dir.exists():

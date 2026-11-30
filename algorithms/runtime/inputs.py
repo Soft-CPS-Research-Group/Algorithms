@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from algorithms.configuration.assets import configuration_asset
 from algorithms.runtime.atomic import atomic_json, file_hash
 
 TIME_SERIES = {"energy_simulation", "weather", "pricing", "carbon_intensity", "charger_simulation"}
@@ -250,20 +251,33 @@ def validate_inputs(config, schema):
         "samples_path",
         "archive_path",
         "validation_archive_path",
+        "training_tariffs_path",
+        "bau_result_path",
     }
 
     def agent_assets(value, label):
         if isinstance(value, dict):
             for key, child in value.items():
                 if key in asset_keys and isinstance(child, str) and child:
-                    yield f"{label}.{key}", Path(child).expanduser().resolve()
+                    path = (
+                        configuration_asset(child)
+                        if key == "tokenizer_config_path"
+                        else Path(child)
+                    )
+                    yield f"{label}.{key}", path.expanduser().resolve()
                 elif isinstance(child, (dict, list)):
                     yield from agent_assets(child, f"{label}.{key}")
         elif isinstance(value, list):
             for index, child in enumerate(value):
                 yield from agent_assets(child, f"{label}[{index}]")
 
-    for label, asset in agent_assets(config.get("pipeline", []), "pipeline"):
+    assets = list(agent_assets(config.get("pipeline", []), "pipeline"))
+    assets.extend(agent_assets(config.get("evaluation", {}), "evaluation"))
+    assets.extend(
+        agent_assets((config.get("tracking") or {}).get("action_audit"), "tracking.action_audit")
+    )
+    asset_records = {}
+    for label, asset in assets:
         if not asset.exists():
             raise FileNotFoundError(f"Missing agent input {label}: {asset}")
         files = (
@@ -272,14 +286,15 @@ def validate_inputs(config, schema):
             else [asset]
         )
         for path in files:
-            records.append(
-                {
+            if path not in asset_records:
+                asset_records[path] = {
                     "path": str(path),
                     "sha256": file_hash(path),
                     "bytes": path.stat().st_size,
-                    "references": [label],
                 }
-            )
+            # Keep the existing per-reference provenance and checkpoint digest
+            # while hashing a shared forecast archive only once.
+            records.append({**asset_records[path], "references": [label]})
     report = {
         "version": "algorithms.inputs.v1",
         "resolved_schema": schema,

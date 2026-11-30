@@ -1,0 +1,64 @@
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: research_methods
+  run_name: Monteiro CC-L2 + smart
+simulator:
+  dataset_name: citylearn_three_phase_electrical_service_demo_15min_parquet
+  dataset_path: /data/datasets/citylearn_three_phase_electrical_service_demo_15min_parquet/schema.json
+  central_agent: false
+  interface: entity
+  topology_mode: static
+  entity_encoding:
+    enabled: true
+    normalization: minmax_space
+    profile: cc_level2
+    clip: true
+  reward_function: CCRewardLevel2
+  export:
+    mode: end
+    export_kpis_on_episode_end: true
+    kpis_final_episode_only: true
+    timeseries_final_episode_only: true
+    final_episode_only: true
+  simulation_start_time_step: 0
+  simulation_end_time_step: 35039
+  episode_time_steps: 35040
+  community_market:
+    enabled: true
+    local_price_ratio_to_grid_import: 0.8
+    intra_community_sell_ratio: 0.8
+    grid_export_price: 0.0
+  reward_function_kwargs:
+    cost_aggregation: community_settled
+    w_cost: 1.0
+    w_peak: 0.3
+    w_export: 0.1
+    w_ev: 0.5
+    urgency_horizon: 4.0
+training:
+  seed: 123
+  episodes: 7
+  steps_between_training_updates: 1
+  target_update_interval: 2
+evaluation:
+  episodes: 1
+pipeline:
+- algorithm: CCLevel2
+  hyperparameters:
+    num_steps: 336
+    lr: 0.0001
+    gamma: 0.995
+    vf_coef: 1.0
+    ent_coef: 0.05
+    target_kl: 0.1
+    hidden_dims:
+    - 256
+    - 256
+    bc_collect_steps: 8736
+    w_factor: 0.1
+    w_smoothness: 0.05
+- algorithm: SignalAwareRBC
+  count: 17
+  frozen: true
+  hyperparameters:
+    price_charge_rate: 0.0

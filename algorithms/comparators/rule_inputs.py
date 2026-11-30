@@ -65,11 +65,28 @@ class RuleInputs:
                 else np.full((2, 95), np.nan)
             )
         rows = []
-        for site, row in zip(self.names, raw, strict=True):
+        missing = {}
+        for fault in snapshot.fault_evidence:
+            if fault.fault_mode != "missing":
+                continue
+            if fault.target_type == "district":
+                for site in self.names:
+                    missing.setdefault(site, set()).add(f"district__{fault.target_feature}")
+            elif fault.target_type == "building":
+                missing.setdefault(fault.target_id, set()).add(fault.target_feature)
+            else:
+                site = fault.target_id.partition("/")[0]
+                key = f"{fault.target_type}::{fault.target_id}::{fault.target_feature}"
+                missing.setdefault(site, set()).add(key)
+        for site, row, index in zip(self.names, raw, self.rule._obs_index, strict=True):
             features = views[site]
             if self.shared:
                 features.extend((shared[0] - shared[1], shared[1]))
-            rows.append(np.concatenate((row, *features)))
+            augmented = np.concatenate((row, *features))
+            for key in missing.get(site, ()):
+                if key in index:
+                    augmented[index[key]] = np.nan
+            rows.append(augmented)
         return rows
 
     def predict(self, snapshot, raw):

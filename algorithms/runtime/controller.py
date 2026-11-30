@@ -7,6 +7,7 @@ import re
 import sys
 import time
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
@@ -19,6 +20,7 @@ from citylearn.base import Environment
 from citylearn.citylearn import CityLearnEnv
 from loguru import logger
 
+from algorithms.configuration.common import DEFAULT_PROGRESS_UPDATE_INTERVAL
 from algorithms.contracts import Transition, UpdateSchedule
 from algorithms.execution_unit import ExecutionUnit
 from algorithms.runtime.diagnostics import Diagnostics
@@ -41,6 +43,22 @@ from utils.preprocessing import (
 from utils.progress_tracker import ProgressTracker
 
 ENCODER_RULES_PATH = Path(__file__).resolve().parents[2] / "configs" / "encoders" / "default.json"
+
+ObservationCacheKey = tuple[tuple[tuple[int, ...], bytes], ...]
+
+
+@dataclass(frozen=True)
+class _PreviousLayoutObservations:
+    raw: List[np.ndarray]
+    encoded: List[np.ndarray]
+    profiled: Dict[str, List[np.ndarray]]
+
+
+def _observation_cache_key(observations: List[Any]) -> ObservationCacheKey:
+    # A transport may reuse a mutable buffer between decisions. Cache the exact
+    # numerical inputs accepted by the encoders, including each member's shape.
+    rows = (np.asarray(observation, dtype=np.float64) for observation in observations)
+    return tuple((row.shape, row.tobytes()) for row in rows)
 
 
 ENCODER_TYPE_MAP: Dict[str, type[Encoder]] = {
@@ -188,7 +206,9 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         self._entity_step_info: Mapping[str, Any] = {}
         self._entity_adapter: Optional[EntityContractAdapter] = None
         self._entity_profile_adapters: Dict[str, EntityContractAdapter] = {}
-        self._profiled_observation_cache_key: Optional[tuple[int, ...]] = None
+        self._encoded_observation_cache_key: Optional[ObservationCacheKey] = None
+        self._encoded_observation_cache_value: Optional[List[np.ndarray]] = None
+        self._profiled_observation_cache_key: Optional[ObservationCacheKey] = None
         self._profiled_observation_cache_value: Dict[str, List[np.ndarray]] = {}
         self._episode_execution_history: List[Dict[str, Any]] = []
         self.model = model
@@ -221,8 +241,6 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         self.update_step = False
         self.update_target_step = False
         self.global_step = 0
-        self._encoded_observation_cache_key: Optional[tuple[int, ...]] = None
-        self._encoded_observation_cache_value: Optional[List[np.ndarray]] = None
         self._entity_model_observations_direct = False
         self._action_bounds_cache: Optional[List[tuple[np.ndarray, np.ndarray]]] = None
         training_cfg = config.get("training", {})
@@ -256,10 +274,10 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         self.progress_updates_enabled = bool(tracking_cfg.get("progress_updates_enabled", True))
         try:
             self.progress_update_interval = int(
-                tracking_cfg.get("progress_update_interval", 5) or 5
+                tracking_cfg.get("progress_update_interval") or DEFAULT_PROGRESS_UPDATE_INTERVAL
             )
         except (TypeError, ValueError):
-            self.progress_update_interval = 5
+            self.progress_update_interval = DEFAULT_PROGRESS_UPDATE_INTERVAL
         if self.progress_update_interval < 1:
             self.progress_update_interval = 1
         self.system_metrics_enabled = bool(tracking_cfg.get("system_metrics_enabled", False))
@@ -577,6 +595,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                     self.action_names = self.action_names[: len(self.action_space)]
                 self.encoders = self.set_encoders()
                 self._action_bounds_cache = None
+                self._configure_model_observation_profiles()
 
             if topology_changed and self._entity_dynamic_mode and previous_version is not None:
                 from algorithms.registry import ALGORITHM_REGISTRY
@@ -647,6 +666,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         """Restore wrapper and adapter metadata after a failed rebuild."""
         for name, value in snapshot["wrapper"].items():
             setattr(self, name, deepcopy(value))
+        self._configure_model_observation_profiles()
         adapter_state = snapshot.get("adapter")
         if self._entity_adapter is None or adapter_state is None:
             return
@@ -680,8 +700,9 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             and not self._model_requires_raw_observation_context()
         )
 
-    def _attach_model_environment_metadata(self) -> None:
-        if self.model is None:
+    def _attach_model_environment_metadata(self, model=None) -> None:
+        model = self.model if model is None else model
+        if model is None:
             return
 
         building_names = self._resolve_building_names()
@@ -744,12 +765,20 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             ],
         }
 
-        attach = getattr(self.model, "attach_environment", None)
+        if metadata["topology_mode"] == "dynamic":
+            # Only changes already applied by the simulator are observable.
+            metadata["applied_topology_changes"] = tuple(
+                (event["id"], event["target_member_id"])
+                for event in (getattr(self.env, "topology_event_log", ()) or ())
+                if event.get("applied")
+            )
+
+        attach = getattr(model, "attach_environment", None)
         if callable(attach):
             from algorithms.runtime.randomness import call_hook
 
             call_hook(
-                self.model,
+                model,
                 "attach_environment",
                 stream="initialization",
                 observation_names=self.observation_names,
@@ -758,10 +787,10 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                 observation_space=self.observation_space,
                 metadata=metadata,
             )
-            if hasattr(self.model, "_export_references"):
+            if hasattr(model, "_export_references"):
                 from algorithms.export.references import begin_capture
 
-                begin_capture(self.model, self.config)
+                begin_capture(model, self.config)
 
     def _resolve_building_names(self) -> Optional[List[str]]:
         env = getattr(self, "env", None)
@@ -938,6 +967,8 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
     def _configure_model_observation_profiles(self) -> None:
         """Build auxiliary entity encoders requested by hierarchical stages."""
         self._entity_profile_adapters = {}
+        self._encoded_observation_cache_key = None
+        self._encoded_observation_cache_value = None
         self._profiled_observation_cache_key = None
         self._profiled_observation_cache_value = {}
         if not self._entity_interface_mode or self.model is None:
@@ -963,7 +994,9 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         observations: List[Any],
     ) -> Dict[str, List[np.ndarray]]:
         """Encode one raw observation batch for every stage-specific profile."""
-        cache_key = tuple(id(observation) for observation in observations)
+        if not self._entity_profile_adapters:
+            return {}
+        cache_key = _observation_cache_key(observations)
         if (
             cache_key == self._profiled_observation_cache_key
             and self._profiled_observation_cache_value
@@ -1060,6 +1093,21 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         start = getattr(tracker, "episode_start_time_step", None)
         return info if start is None else {**(info or {}), "episode_start_time_step": int(start)}
 
+    def _model_observations(self, observations):
+        if getattr(self, "_entity_model_observations_direct", False):
+            return [np.asarray(obs, dtype=np.float64) for obs in observations]
+        return self._encode_observations_for_model(observations)
+
+    def _capture_previous_layout_observations(self, observations) -> _PreviousLayoutObservations:
+        """Keep the action's inputs before the successor replaces the live encoders."""
+        rows = [np.array(row, dtype=np.float64, copy=True) for row in observations]
+        profiled = {}
+        if not self._entity_model_observations_direct and callable(
+            getattr(self.model, "set_profiled_transition_context", None)
+        ):
+            profiled = self._encode_profiled_observations(rows)
+        return _PreviousLayoutObservations(rows, self._model_observations(rows), profiled)
+
     def predict(self, observations, deterministic=None, *, episode_step=None):
         """
         Updates the predict action logic. It now uses a mix of algorithm and the next time step.
@@ -1070,10 +1118,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         direct_entity_model_observations = bool(
             getattr(self, "_entity_model_observations_direct", False)
         )
-        if direct_entity_model_observations:
-            encoded_observations = [np.asarray(obs, dtype=np.float64) for obs in observations]
-        else:
-            encoded_observations = self._encode_observations_for_model(observations)
+        encoded_observations = self._model_observations(observations)
 
         self._current_model_episode_step = None if episode_step is None else int(episode_step)
         from algorithms.export.references import set_capture_step
@@ -1194,6 +1239,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         truncated: bool,
         *,
         learn: bool = True,
+        previous_layout: Optional[_PreviousLayoutObservations] = None,
     ):
         """
         Prepare transition context, then learn or invoke a read-only observer.
@@ -1210,16 +1256,15 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         direct_entity_model_observations = bool(
             getattr(self, "_entity_model_observations_direct", False)
         )
-        if direct_entity_model_observations:
-            encoded_observations = [np.asarray(obs, dtype=np.float64) for obs in observations]
-            encoded_next_observations = [
-                np.asarray(obs, dtype=np.float64) for obs in next_observations
-            ]
-            self._last_model_observation_encoding_seconds = 0.0
+        if previous_layout is None:
+            encoded_observations = self._model_observations(observations)
         else:
-            encoded_observations = self._encode_observations_for_model(observations)
-            encoded_next_observations = self._encode_observations_for_model(next_observations)
-            self._last_model_observation_encoding_seconds = time.perf_counter() - phase_start_time
+            observations = previous_layout.raw
+            encoded_observations = previous_layout.encoded
+        encoded_next_observations = self._model_observations(next_observations)
+        self._last_model_observation_encoding_seconds = (
+            0.0 if direct_entity_model_observations else time.perf_counter() - phase_start_time
+        )
 
         transition_context_hook = getattr(self.model, "set_transition_context", None)
         entity_transition_context_hook = getattr(
@@ -1263,17 +1308,18 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                 info=self._timed_entity_info(self._entity_step_info),
             )
         if callable(profiled_transition_context_hook):
-            profiled_transition_context_hook(
-                profiled_encoded_observations=(
+            previous_profiles = {}
+            next_profiles = {}
+            if not direct_entity_model_observations:
+                previous_profiles = (
                     self._encode_profiled_observations(observations)
-                    if not direct_entity_model_observations
-                    else {}
-                ),
-                profiled_encoded_next_observations=(
-                    self._encode_profiled_observations(next_observations)
-                    if not direct_entity_model_observations
-                    else {}
-                ),
+                    if previous_layout is None
+                    else previous_layout.profiled
+                )
+                next_profiles = self._encode_profiled_observations(next_observations)
+            profiled_transition_context_hook(
+                profiled_encoded_observations=previous_profiles,
+                profiled_encoded_next_observations=next_profiles,
             )
 
         if not learn:
@@ -1360,7 +1406,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         if getattr(self.model, "use_raw_observations", False):
             return [np.asarray(obs, dtype=np.float64) for obs in observations]
 
-        cache_key = tuple(id(obs) for obs in observations)
+        cache_key = _observation_cache_key(observations)
         if (
             getattr(self, "_encoded_observation_cache_key", None) == cache_key
             and getattr(self, "_encoded_observation_cache_value", None) is not None

@@ -238,6 +238,9 @@ class HybridComparator(ComparatorInterface):
         }
         return submitted
 
+    def audit_action_proposal(self):
+        return self.frame["proposals"] if self.frame is not None else None
+
     def _exceedance(self):
         errors = [
             prelimit_exceedance_kwh(
@@ -261,7 +264,7 @@ class HybridComparator(ComparatorInterface):
             terms["proposal_exceedance_kwh"] = measured
         info["thesis_reward_terms"] = terms
         return operating_reward(
-            info, reference_sites=self.settings.reference_sites, penalties=self.penalties
+            info, reference_sites=self.initial_population, penalties=self.penalties
         ).value
 
     def observe_transition(self, **kwargs):
@@ -337,7 +340,7 @@ class HybridComparator(ComparatorInterface):
                     if next_sites and not terminated
                     else {}
                 )
-            if sites:
+            if sites or self.padded:
                 self.learner.rollout.append((self.frame, reward, future, terminated, boundary))
             if boundary or (
                 update_step and len(self.learner.rollout) >= self.settings.rollout_steps
@@ -359,6 +362,8 @@ class HybridComparator(ComparatorInterface):
             "layout": self.layout.signature,
             "model": self.network.state_dict(),
         }
+        if self.family == "MAT":
+            state["actor_architecture"] = "site_encoder_causal_decoder"
         if self.off_policy:
             state.update(
                 actor_optimizers=[
@@ -376,6 +381,11 @@ class HybridComparator(ComparatorInterface):
     def _restore(self, state):
         if state["family"] != self.family or state["layout"] != self.layout.signature:
             raise ValueError("Checkpoint family or inventory differs from the job")
+        if (
+            self.family == "MAT"
+            and state.get("actor_architecture") != "site_encoder_causal_decoder"
+        ):
+            raise ValueError("MAT requires a checkpoint trained with the encoder–decoder actor")
         self.network.load_state_dict(state["model"])
         if self.off_policy:
             for kind in ("actor_optimizers", "critic_optimizers"):

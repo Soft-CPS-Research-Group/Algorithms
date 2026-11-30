@@ -60,7 +60,7 @@ class SignatureBucketedReplayBuffer:
         )
         legacy_actions = actions
         if legacy_actions is None:
-            legacy_actions = executed_actions or proposed_actions
+            legacy_actions = executed_actions if executed_actions is not None else proposed_actions
         if legacy_actions is None:
             raise ValueError(
                 "replay push requires actions or an explicit proposed/executed action"

@@ -6,6 +6,10 @@ metadata:
 job:
   profile: train
 tracking:
+  action_audit:
+    typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
+    simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
   mlflow_enabled: false
 simulator:
   dataset_name: core_30
@@ -43,12 +47,13 @@ pipeline:
     typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
     simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
     issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
-    reference_sites: 30
+    reference_sites: null  # Use the initial active population of this community.
     actor_lr: 0.0003
     critic_lr: 0.0003
+    hidden_size: 256
     pad_storage: 1
-    pad_ev: 4
-    pad_deferrable: 4
+    pad_ev: 18
+    pad_deferrable: 3
 outputs:
   model_artifacts: both
 bundle:

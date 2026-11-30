@@ -1704,7 +1704,10 @@ class CCLevel2Agent(BaseAgent):
                 if self._restore_best_policy_for_deterministic:
                     self._restore_best_policy()
 
-            if self._protocol_episode_mode in {
+            decision_mode = self._protocol_episode_mode
+            if deterministic and (self.frozen or not self._bc_pretrain_done):
+                decision_mode = "deterministic_evaluation"
+            if decision_mode in {
                 "neutral_warmup",
                 "neutral_baseline",
             }:
@@ -1726,7 +1729,7 @@ class CCLevel2Agent(BaseAgent):
                         )
                     if self._bc_train_inputs is not None:
                         self._run_bc_pretraining_chunk()
-            elif self._protocol_episode_mode in {
+            elif decision_mode in {
                 "validation",
                 "deterministic_evaluation",
             }:

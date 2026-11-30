@@ -449,7 +449,7 @@ class CCLevel1Agent(BaseAgent):
         """Return the global price multiplier (Pipeline context for low-level)."""
         self._last_predict_deterministic = bool(deterministic)
         if self._step_in_interval == 0:
-            if not self._bc_pretrain_done:
+            if not self._last_predict_deterministic and not self._bc_pretrain_done:
                 # BC collection phase: store context, act with teacher.
                 ctx = self._build_context(observations)
                 teacher_ctx = self._build_teacher_context(ctx)

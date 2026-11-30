@@ -335,8 +335,16 @@ def _validate_rule_5_action_field_coverage(
     given CA simply has no segment for that type.
     """
     required = {ca.action_field for ca in cfg.ca_types.values()}
-    declared = {n for names in action_names_per_building for n in names}
-    missing = sorted(r for r in required if r not in declared)
+    # CityLearn may append a physical device ID to an action field.
+    fields = sorted(required, key=len, reverse=True)
+    declared = set()
+    for names in action_names_per_building:
+        for name in names:
+            for field in fields:
+                if name == field or name.startswith(field + "_") and len(name) > len(field) + 1:
+                    declared.add(field)
+                    break
+    missing = sorted(required - declared)
     if missing:
         raise ValueError(
             "Tokenizer rule 5 (action-field coverage) failed — the following "

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import TYPE_CHECKING, Any, Dict, Mapping
 
@@ -35,6 +36,16 @@ def run_episodes(
     self.learning_step = getattr(self, "learning_step", 0)
 
     total_rewards_across_episodes = []  # To track overall reward trends
+    tracking = self.config.get("tracking", {})
+    progress_log_interval = tracking.get("log_progress_interval_seconds", 60.0)
+    audit_settings = tracking.get("action_audit")
+    audit_view = None
+    if audit_settings:
+        from algorithms.comparators.interface import ComparatorView
+        from algorithms.configuration.common import ActionAuditConfig
+        from algorithms.runtime.action_audit import RequestedActionAudit
+
+        audit_view = ComparatorView(ActionAuditConfig.model_validate(audit_settings))
 
     for episode in range(getattr(self, "_resume_episode", 0), episodes):
         self._at_episode_boundary = False
@@ -42,11 +53,17 @@ def run_episodes(
         episode_deterministic = bool(deterministic) or (
             deterministic_finish and episode >= episodes - 1
         )
+        phase_name = "evaluation" if episode_deterministic else "training"
+        logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
+        next_log_at = 0.0
         export_this_episode = self._configure_episode_exports(
             episode, episodes, deterministic=episode_deterministic
         )
 
-        self._entity_model_observations_direct = self._can_use_direct_entity_model_observations()
+        week_settings = (self.config.get("evaluation") or {}).get("comparison_week")
+        self._entity_model_observations_direct = (
+            not week_settings and self._can_use_direct_entity_model_observations()
+        )
         self._write_phase_progress(
             phase="episode_reset_start",
             episode=episode,
@@ -56,7 +73,8 @@ def run_episodes(
             global_step_total=None,
         )
         self._prepare_episode_reset()
-        raw_observations, reset_info = self.simulator.reset()
+        reset_options = {"seed": self.config["simulator"]["random_seed"]} if week_settings else {}
+        raw_observations, reset_info = self.simulator.reset(**reset_options)
         if self._entity_interface_mode:
             self._entity_current_payload = raw_observations
             self._entity_current_info = dict(reset_info or {})
@@ -105,7 +123,9 @@ def run_episodes(
                 else None,
                 "seed": self.config.get("simulator", {}).get("random_seed"),
                 "window": [
-                    getattr(self.episode_tracker, "episode_start_time_step", None),
+                    week_settings["start_time_step"]
+                    if week_settings
+                    else getattr(self.episode_tracker, "episode_start_time_step", None),
                     getattr(self.episode_tracker, "episode_end_time_step", None),
                 ],
                 "topology": self.describe_environment(),
@@ -127,9 +147,27 @@ def run_episodes(
             step_total=episode_step_total,
             global_step_total=global_step_total,
         )
+        comparison = None
+        if week_settings:
+            from algorithms.runtime.comparison_week import WEEK, ComparisonWeek
+
+            comparison = ComparisonWeek(week_settings)
+            raw_observations, reset_info = comparison.begin(self, raw_observations, reset_info)
+            self._entity_current_payload = raw_observations
+            self._entity_current_info = reset_info
+            observations = self._apply_entity_layout(
+                raw_observations,
+                force_attach=False,
+                model_observations=self._entity_model_observations_direct,
+            )
+        audit = (
+            RequestedActionAudit(self, audit_view, episode, episode_deterministic)
+            if audit_view is not None
+            else None
+        )
         terminated = False
         truncated = False
-        time_step = 0
+        time_step = comparison.start if comparison else 0
         rewards_list = []  # Stores rewards per step
 
         while not (terminated or truncated):
@@ -235,19 +273,30 @@ def run_episodes(
                 step_total=episode_step_total,
                 global_step_total=global_step_total,
             )
+            if audit:
+                period = "episode"
+                if comparison:
+                    period = (
+                        "scored_week" if time_step < comparison.start + WEEK else "service_followup"
+                    )
+                audit_record = audit.before(self, actions, time_step, period=period)
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             simulator_step = self.simulator.step(env_actions)
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
             )
             self._last_step_duration_seconds = simulator_step.duration_seconds
-            if self._entity_interface_mode:
-                self._entity_next_payload = next_observations_raw
-                self._entity_step_info = dict(step_info or {})
             if should_profile_step:
                 runtime_profile_metrics["Runtime/env_step_seconds"] = (
                     time.perf_counter() - phase_start_time
                 )
+            if audit:
+                audit.after(audit_record, step_info)
+            if comparison:
+                comparison.record(self.env, time_step)
+            if self._entity_interface_mode:
+                self._entity_next_payload = next_observations_raw
+                self._entity_step_info = dict(step_info or {})
             self._write_phase_progress(
                 phase="env_step_end",
                 episode=episode,
@@ -270,12 +319,16 @@ def run_episodes(
             )
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             entity_layout_snapshot = None
+            previous_layout_observations = None
             model_topology_snapshot = None
             restore_model_topology = None
             if self._entity_interface_mode:
                 if self._entity_adapter is not None and self._entity_adapter.needs_rebuild(
                     next_observations_raw
                 ):
+                    previous_layout_observations = self._capture_previous_layout_observations(
+                        observations
+                    )
                     entity_layout_snapshot = self._snapshot_entity_layout_state()
                 next_observations = self._apply_entity_layout(
                     next_observations_raw,
@@ -321,6 +374,20 @@ def run_episodes(
                 )
                 feedback = getattr(self.model, "interval_reward_feedback", None)
                 if callable(feedback):
+                    if audit:
+                        from algorithms.ti_marl.runtime.reward_feedback import merge_reward_evidence
+
+                        # Training charges the same pre-correction request measured
+                        # for evaluation, including any site under BAU fallback.
+                        excess = [
+                            site["requested_exceedance_kwh"]
+                            for site in audit_record["sites"].values()
+                        ]
+                        if all(value is not None for value in excess):
+                            self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
+                                self._entity_step_info.get("thesis_reward_terms", {}),
+                                {"proposal_exceedance_kwh": math.fsum(excess)},
+                            )
                     self._entity_step_info.update(
                         feedback(self.env, time_step, self._entity_step_info)
                     )
@@ -341,6 +408,8 @@ def run_episodes(
 
             topology_transition_recorded = False
             if self._topology_changed_during_step:
+                if previous_layout_observations is None:
+                    raise RuntimeError("Topology changed without preserved decision observations.")
                 handles_cross_topology = bool(
                     getattr(self.model, "handles_cross_topology_transitions", False)
                 )
@@ -357,13 +426,8 @@ def run_episodes(
                     if not episode_deterministic and not handles_cross_topology:
                         transition_hook = getattr(self.model, "record_topology_transition", None)
                         if callable(transition_hook):
-                            transition_observations = (
-                                [np.asarray(obs, dtype=np.float64) for obs in observations]
-                                if self._entity_model_observations_direct
-                                else self._encode_observations_for_model(observations)
-                            )
                             transition_hook(
-                                observations=transition_observations,
+                                observations=previous_layout_observations.encoded,
                                 actions=actions,
                                 rewards=rewards,
                                 terminated=terminated,
@@ -405,6 +469,7 @@ def run_episodes(
                     terminated=terminated,
                     truncated=truncated,
                     learn=False,
+                    previous_layout=previous_layout_observations,
                 )
                 model_update_duration = time.perf_counter() - phase_start_time
                 self._last_model_update_seconds = model_update_duration
@@ -479,6 +544,7 @@ def run_episodes(
                                     next_observations,
                                     terminated=terminated,
                                     truncated=truncated,
+                                    previous_layout=previous_layout_observations,
                                 )
                         else:
                             self.update(
@@ -650,7 +716,7 @@ def run_episodes(
                     time.perf_counter() - step_profile_start_time
                 )
             should_log_step = self._should_log_step(self.global_step) or should_profile_step
-            if should_log_step:
+            if should_log_step and (metrics_active(mlflow) or self.local_metrics_logger):
                 diagnostics_start_time = time.perf_counter()
                 metrics = {f"Agent_{i}_Reward": reward for i, reward in enumerate(rewards)}
                 if cpu_usage is not None:
@@ -676,21 +742,18 @@ def run_episodes(
                 elif self.local_metrics_logger:
                     self.local_metrics_logger.log(metrics, self.global_step)
 
+            now = time.monotonic()
+            if now >= next_log_at:
                 logger.info(
-                    "Time step: {}/{}, Episode: {}/{}, Actions: {}, Rewards: {}, CPU: {}%, RAM: {}%, "
-                    "GPU Allocated: {} MB, GPU Reserved: {} MB Step Duration: {}",
-                    time_step + 1,
-                    self.episode_time_steps,
+                    "{} episode {}/{} | step {}/{} | last step {:.2f}s",
+                    phase_name,
                     episode + 1,
                     episodes,
-                    actions,
-                    rewards,
-                    cpu_usage,
-                    ram_usage,
-                    gpu_mem_allocated,
-                    gpu_mem_reserved,
+                    time_step + 1,
+                    episode_step_total,
                     step_duration,
                 )
+                next_log_at = now + progress_log_interval
 
             self._write_phase_progress(
                 phase="step_end",
@@ -720,6 +783,10 @@ def run_episodes(
 
             time_step += 1
 
+        if audit:
+            audit.finish()
+        if comparison:
+            comparison.finish(self)
         on_episode_end = getattr(self.model, "on_episode_end", None)
         if callable(on_episode_end):
             episode_boundary_step = max(time_step - 1, 0)
@@ -910,10 +977,10 @@ def run_episodes(
             self.local_metrics_logger.log(episode_metrics, episode)
 
         logger.info(
-            "Completed episode {}/{}, reward summary: {}, duration: {:.2f}s",
+            "Completed {} episode {}/{} in {:.2f}s",
+            phase_name,
             episode + 1,
             episodes,
-            rewards_summary,
             episode_duration,
         )
 

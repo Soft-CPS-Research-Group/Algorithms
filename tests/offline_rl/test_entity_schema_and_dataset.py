@@ -331,3 +331,227 @@ def test_load_entity_dataset_reward_scale():
     _, _, r_base, _, _ = train_no_scale[0]
     _, _, r_scaled, _, _ = train_scaled[0]
     assert r_scaled.item() == pytest.approx(r_base.item() * 10.0, rel=1e-5)
+
+
+def test_explicit_seed_split_excludes_unseen_data(tmp_path):
+    for seed, steps in [(22, 3), (31, 5), (200, 7)]:
+        _write_parquet(_make_synthetic_df(seed=seed, n_steps=steps, groups=[(4, 1)]),
+                       tmp_path / f"seed_{seed}.parquet")
+    train, val, *_ = load_entity_dataset(tmp_path, obs_dim=4, action_dim=1,
+                                         train_data_seeds=[22], val_seeds=[31])
+    assert (len(train), len(val)) == (3, 5)
+    with pytest.raises(ValueError, match="disjoint"):
+        load_entity_dataset(tmp_path, obs_dim=4, action_dim=1,
+                            train_data_seeds=[22, 31], val_seeds=[31])
+
+
+@pytest.mark.parametrize("method", ["IQLEntityAgent", "CQLEntityAgent"])
+def test_job_prepares_and_selects_best_initialisation(tmp_path, method, monkeypatch):
+    from unittest.mock import Mock
+    from algorithms.offline_rl import entity_dataset
+
+    read_data = Mock(wraps=entity_dataset.load_entity_dataset)
+    monkeypatch.setattr(entity_dataset, "load_entity_dataset", read_data)
+    import json
+    from algorithms.offline_rl.cql_entity_agent import CQLEntityAgent
+    from algorithms.offline_rl.iql_entity_agent import IQLEntityAgent
+
+    for seed in [22, 31]:
+        _write_parquet(
+            _make_synthetic_df(seed=seed, n_steps=8, groups=[(4, 1)]),
+            tmp_path / f"seed_{seed}.parquet",
+        )
+    preparation = {
+        "dataset_path": str(tmp_path),
+        "groups": [{"obs_dim": 4, "action_dim": 1}],
+        "train_data_seeds": [22],
+        "val_seeds": [31],
+        "optimizer_seeds": [4, 7],
+        "parameters": {
+            "gradient_steps": 1,
+            "eval_every_n_steps": 1,
+            "hidden_layers": [4],
+            "batch_size": 2,
+        },
+    }
+    cls = {"IQLEntityAgent": IQLEntityAgent, "CQLEntityAgent": CQLEntityAgent}[method]
+    agent = cls(config={"algorithm": {"hyperparameters": {"offline_training": preparation}}})
+    output_dir = tmp_path / "model"
+    agent.prepare_training(output_dir)
+    group_dir = output_dir / "obs4_act1"
+    summary = json.loads((group_dir / "multi_seed_summary.json").read_text())
+    read_data.assert_called_once()
+    assert summary["seeds"] == [4, 7]
+    scores = summary["per_seed"]
+    assert all(np.isfinite(entry["best_val_policy_mse"]) for entry in scores)
+    best = min(scores, key=lambda entry: (entry["best_val_policy_mse"], entry["seed"]))
+    weights = torch.load(group_dir / f"seed_{best['seed']}" / "policy.pt", weights_only=True)
+    for key, actual in agent._policy_map[(4, 1)].state_dict().items():
+        torch.testing.assert_close(actual, weights[key])
+
+
+def test_cohort_can_first_appear_in_later_parquet_row_group(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for seed in [22, 31]:
+        frame = _make_synthetic_df(seed=seed, n_steps=2)
+        table = pa.Table.from_pandas(frame.sort_values("obs_dim"), preserve_index=False)
+        pq.write_table(table, tmp_path / f"seed_{seed}.parquet", row_group_size=2)
+    train, val, group, _ = load_entity_dataset(
+        tmp_path, obs_dim=6, action_dim=2, train_data_seeds=[22], val_seeds=[31]
+    )
+    assert (len(train), len(val)) == (2, 2)
+    assert (len(group.obs_names), len(group.action_names)) == (6, 2)
+
+
+def test_collector_rejects_completed_daily_data_for_an_annual_request(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"seconds_per_time_step": 900}))
+    (tmp_path / ".collect.done").write_text("{}")
+    (tmp_path / "manifest.json").write_text(json.dumps({"episode_time_steps": 96}))
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.collect_rbcsmart_dataset", "--schema", str(schema),
+         "--output-dir", str(tmp_path), "--episode-steps", "35040", "--episodes", "1"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0
+    assert "different protocol" in result.stderr
+    assert (tmp_path / ".collect.done").exists()
+
+
+def test_offline_preflight_requires_the_held_out_seed(tmp_path):
+    from algorithms.agents.environment_validation import validate_offline_cohort
+
+    (tmp_path / "seed_22.parquet").touch()
+    stage = {"hyperparameters": {"offline_training": {
+        "dataset_path": str(tmp_path), "train_data_seeds": [22], "val_seeds": [31],
+    }}}
+    with pytest.raises(ValueError, match="validation seed"):
+        validate_offline_cohort(stage, None)
+
+
+def test_shards_keep_members_and_bootstrap_at_time_limits(tmp_path):
+    for seed in (22, 23):
+        for shard in ('winter', 'summer'):
+            df = _make_synthetic_df(seed=seed, n_steps=3, groups=[(4, 1), (4, 1)])
+            df['building_id'] = df.agent_idx.map({0: 'A', 1: 'B'})
+            df['terminated'] = (df.timestep == 1).astype(int)
+            df['reward'] = df.agent_idx + 1
+            _write_parquet(df, tmp_path / f'seed_{seed}_{shard}.parquet')
+    train, val, *_ = load_entity_dataset(
+        tmp_path, obs_dim=4, action_dim=1, building_id='B', train_data_seeds=[22], val_seeds=[23],
+    )
+    for split in (train, val):
+        assert len(split) == 6
+        np.testing.assert_array_equal(split._rewards, [2] * 6)
+        np.testing.assert_array_equal(split._dones, [0, 1, 0, 0, 1, 0])
+
+
+def test_archived_softcps_time_window_keeps_next_value_and_early_terminals(tmp_path):
+    for seed in (22, 23):
+        df = _make_synthetic_df(seed=seed, n_steps=3, groups=[(4, 1)])
+        df['terminated'] = (df.timestep >= 1).astype(int)
+        df['truncated'] = 0
+        _write_parquet(df, tmp_path / f'seed_{seed}.parquet')
+    train, val, *_ = load_entity_dataset(
+        tmp_path, obs_dim=4, action_dim=1, train_data_seeds=[22], val_seeds=[23],
+        time_limits={22: 3, 23: 3},
+    )
+    for split in (train, val):
+        np.testing.assert_array_equal(split._dones, [0, 1, 0])
+
+
+@pytest.mark.parametrize('method', ['IQLEntityAgent', 'BCEntityAgent'])
+def test_private_policies_follow_building_identity_on_reload(tmp_path, method):
+    from algorithms.registry import agent_spec, import_symbol
+
+    cls = import_symbol(agent_spec(method).implementation)
+    for seed in (22, 31):
+        df = _make_synthetic_df(seed=seed, n_steps=5, groups=[(4, 1), (4, 1)])
+        df['building_id'] = df.agent_idx.map({0: 'Home/A', 1: 'Home/B'})
+        _write_parquet(df, tmp_path / f'seed_{seed}.parquet')
+    parameters = {'hidden_layers': [4], 'batch_size': 2, 'device': 'cpu'}
+    parameters.update({'epochs': 1} if method == 'BCEntityAgent' else {'gradient_steps': 1})
+    job = cls({'algorithm': {'hyperparameters': {'offline_training': {
+        'dataset_path': str(tmp_path), 'policy_scope': 'member', 'train_data_seeds': [22],
+        'val_seeds': [31], 'optimizer_seeds': [11, 12], 'parameters': parameters,
+    }}}})
+    models = tmp_path / 'models'
+    job.prepare_training(models)
+    agent = cls.from_model_dir(models)
+    names = [f'obs_feat_{i}' for i in range(4)]
+    def bind(members):
+        agent.attach_environment(observation_names=[names] * 2, action_names=[['act_0']] * 2,
+                                 action_space=[], observation_space=[], metadata={'building_names': members})
+        return agent.predict([np.ones(4)] * 2, deterministic=True)
+    before = bind(['Home/A', 'Home/B'])
+    assert bind(['Home/B', 'Home/A']) == before[::-1]
+    with pytest.raises(ValueError, match='no policy'):
+        bind(['New', 'Home/B'])
+    assert agent.predict([np.ones(4)] * 2, deterministic=True) == before[::-1]
+    bundle = tmp_path / 'bundle'
+    agent.export_artifacts(str(bundle))
+    exported = cls.from_model_dir(bundle)
+    assert set(exported._policy_map) == {(4, 1, 'Home/A'), (4, 1, 'Home/B')}
+
+
+def test_annual_recipe_rejects_short_collection_before_reading_parquets(tmp_path):
+    import json
+    from algorithms.agents.environment_validation import validate_offline_cohort
+
+    (tmp_path / "manifest.json").write_text(json.dumps({"episode_time_steps": 5760}))
+    stage = {"hyperparameters": {"offline_training": {
+        "dataset_path": str(tmp_path), "collection_contract": {"episode_time_steps": 35040},
+    }}}
+    with pytest.raises(ValueError, match="5760.*35040"):
+        validate_offline_cohort(stage, None)
+
+
+def test_cohort_batches_preserve_shard_order_and_hold_out_last_matching_seed(tmp_path):
+    train_frame = _make_synthetic_df(seed=22, n_steps=4100, groups=[(4, 1)])
+    obs_columns = sorted(col for col in train_frame if col.startswith(OBS_PREFIX))
+    train_frame.loc[4096, obs_columns[0]] = np.nan
+    _write_parquet(train_frame, tmp_path / "seed_22_a.parquet")
+    tail = train_frame.iloc[5:9]
+    _write_parquet(tail, tmp_path / "seed_22_b.parquet")
+    val_frame = _make_synthetic_df(seed=23, n_steps=3, groups=[(4, 1)])
+    _write_parquet(val_frame, tmp_path / "seed_23.parquet")
+    _write_parquet(_make_synthetic_df(seed=24, groups=[(6, 2)]), tmp_path / "seed_24.parquet")
+
+    train, val, _, scaler = load_entity_dataset(tmp_path, obs_dim=4, action_dim=1)
+    reference = pd.concat([train_frame, tail])[obs_columns].fillna(0).to_numpy(dtype=np.float32)
+    expected_mean = reference.mean(axis=0, dtype=np.float64).astype(np.float32)
+    expected_std = reference.std(axis=0, dtype=np.float64).astype(np.float32)
+    np.testing.assert_array_equal(scaler.mean, expected_mean)
+    np.testing.assert_array_equal(scaler.std, expected_std)
+    np.testing.assert_array_equal(train._obs.numpy(), (reference - expected_mean) / expected_std)
+    np.testing.assert_array_equal(val._rewards.numpy(), val_frame.reward.to_numpy(dtype=np.float32))
+
+
+def test_validation_moves_only_the_current_batch_and_preserves_eval_mode(monkeypatch):
+    from algorithms.offline_rl.iql_entity_trainer import _eval_policy_mse_entity
+
+    class Actor(torch.nn.Module):
+        def predict_deterministic(self, obs):
+            return obs[:, :1]
+
+    obs = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    actions = torch.ones(6, 1)
+    zeros = torch.zeros(6)
+    dataset = EntityOfflineDataset(obs, actions, zeros, obs, zeros)
+    original_to = torch.Tensor.to
+
+    def bounded_transfer(tensor, *args, **kwargs):
+        assert tensor.shape[0] <= 2
+        return original_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", bounded_transfer)
+    model = Actor().eval()
+    result = _eval_policy_mse_entity(model, dataset, device=torch.device("cpu"), batch_size=2)
+    assert result == pytest.approx((obs[:, 0] - 1).square().mean().item())
+    assert not model.training

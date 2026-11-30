@@ -59,13 +59,10 @@ class IndividualDomain:
         return bundle
 
 
-class ComparatorInterface(BaseAgent):
-    requires_entity_observation_context = True
-    requires_final_pipeline_stage = True
-    _use_raw_observations = True
+class ComparatorView:
+    """Decision-time observations and reservations shared by actors and the passive audit."""
 
-    def __init__(self, config, settings):
-        super().__init__()
+    def __init__(self, settings):
         self.settings = settings
         self._attachment = None
         self.compiler = TypedInterfaceCompiler(
@@ -117,6 +114,7 @@ class ComparatorInterface(BaseAgent):
     def on_episode_start(self, *, episode, training):
         self.compiler.reset_runtime_state()
         self.snapshot = None
+        self.initial_population = None
         self.next_snapshot = self.following = None
         if self.forecasts is not None:
             self.forecasts = ForecastInputs(
@@ -137,7 +135,10 @@ class ComparatorInterface(BaseAgent):
             self.snapshot = self._prepare_outlook(snapshot, observation_payload, info)
         if self.initial_population is None:
             population = len(self.snapshot.agent_ids)
-            if getattr(self.settings, "reference_sites", population) != population:
+            expected = getattr(self.settings, "reference_sites", None)
+            if hasattr(self.settings, "reference_sites") and population == 0:
+                raise ValueError("The initial reward reference population must be positive")
+            if expected is not None and expected != population:
                 raise ValueError(
                     f"reference_sites must match the initial active population ({population})"
                 )
@@ -152,6 +153,16 @@ class ComparatorInterface(BaseAgent):
             reserve_programmes_in_certified_window=self.settings.reserve_programmes_in_certified_window,
             budget_seconds=self.settings.reservation_budget_seconds,
         )
+
+
+class ComparatorInterface(ComparatorView, BaseAgent):
+    requires_entity_observation_context = True
+    requires_final_pipeline_stage = True
+    _use_raw_observations = True
+
+    def __init__(self, config, settings):
+        BaseAgent.__init__(self)
+        ComparatorView.__init__(self, settings)
 
 
 def preparation_artifact(source, output_dir):

@@ -1,4 +1,4 @@
-"""Authorised post-action physical evidence for the SoftCPS 2.1 adapter.
+"""Authorised post-action physical evidence for the SoftCPS adapter.
 
 No values collected here enter observations. Unknowns are omitted so a strict
 reward cannot turn a skipped, corrupted or uninstrumented outcome into zero.
@@ -11,6 +11,8 @@ from collections import defaultdict
 from collections.abc import Mapping
 
 import numpy as np
+
+_MISSING = object()
 
 
 def merge_reward_evidence(reported, measured):
@@ -60,15 +62,100 @@ def _demand_response(env, step):
     return 0.0
 
 
+def _interval_buildings(env, step):
+    """Device lists on env.buildings already describe the following interval."""
+    if getattr(env, "topology_mode", None) == "static":
+        return env.buildings
+    topology = getattr(env, "_topology_service", None)
+    if topology is None:
+        return None
+    members = topology.active_member_ids_at(step)
+    if any(site not in topology.member_pool for site in members):
+        return None
+    return [topology.member_pool[site] for site in members]
+
+
+def _stationary_throughput(env, step):
+    buildings = _interval_buildings(env, step)
+    if buildings is None:
+        return None
+    throughput = 0.0
+    for building in buildings:
+        if env.topology_mode == "dynamic":
+            battery = env._topology_service.active_storage_at(step, building.name)
+        else:
+            if not hasattr(building, "electrical_storage"):
+                return None
+            battery = building.electrical_storage
+        if battery is None:
+            continue
+        capacity = getattr(battery, "capacity", None)
+        if capacity is None or not math.isfinite(capacity) or capacity < 0:
+            return None
+        if capacity == 0:
+            continue
+        for field in ("gross_energy_charge", "gross_energy_discharge"):
+            series = getattr(battery, field, None)
+            if series is None or step >= len(series):
+                return None
+            value = series[step]
+            if value is None or not math.isfinite(value) or value < 0:
+                return None
+            throughput += float(value)
+    return throughput
+
+
+def _interval_value(owner, field, step, default=None):
+    history = getattr(owner, field, None)
+    return history[step] if history is not None and 0 <= step < len(history) else default
+
+
+def _identifier(audit, schedule, field, step):
+    value = _interval_value(schedule, field, step)
+    return audit._normal_ev_id(value) if value is not None else None
+
+
+def _scheduled_departure(audit, schedule, step, countdown, session_id, ev_id):
+    """Use the native session boundary and a legacy countdown reset when identifiable."""
+    states = schedule.electric_vehicle_charger_state
+    epsilon = getattr(audit, "EV_DEPARTURE_EPS", 1e-6)
+    if step + 1 == len(states):
+        return math.isfinite(countdown) and 0 <= countdown <= 1 + epsilon
+    next_state = states[step + 1]
+    if next_state is None or not math.isfinite(next_state):
+        return None
+    if next_state != 1:
+        return True
+    next_sid = _identifier(audit, schedule, "electric_vehicle_session_id", step + 1)
+    next_ev = _identifier(audit, schedule, "electric_vehicle_id", step + 1)
+    sessions_known = session_id is not None and next_sid is not None
+    vehicles_known = ev_id is not None and next_ev is not None
+    if not (sessions_known or vehicles_known):
+        return None
+    if (sessions_known and session_id != next_sid) or (vehicles_known and ev_id != next_ev):
+        return True
+    if session_id is None and next_sid is None and 0 <= countdown <= 1 + epsilon:
+        remaining = _interval_value(schedule, "electric_vehicle_departure_time", step + 1)
+        if remaining is None or not math.isfinite(remaining):
+            return None
+        return remaining > countdown + epsilon
+    return False
+
+
 def _fixed_service(env, step):
     audit = getattr(env, "_kpi_service", None)
     if audit is None or not hasattr(audit, "_service_energy"):
         return None
+    buildings = _interval_buildings(env, step)
+    if buildings is None:
+        return None
     deficits = []
-    for building in audit._get_kpi_buildings():
+    for building in buildings:
         # The native audit selects completed active rows and converts durations.
         # Columns are cooling, heating, DHW and base load; no EV or battery load.
         expected, served = audit._service_energy(building, step, step)
+        if expected.shape != (1, 4) or served.shape != expected.shape:
+            return None
         if not np.isfinite(expected).all() or not np.isfinite(served).all():
             return None
         if (expected < 0).any() or (served < 0).any():
@@ -84,6 +171,7 @@ class SoftCPSRewardFeedback:
         self.measure_terminal_stock = measure_terminal_stock
         self.measure_ev_excess = measure_ev_excess
         self._programmes = {}
+        self._resolved_programmes = set()
         self._ev_recognised = {}
         self._previous_step = None
         self._previous_terms = {}
@@ -99,6 +187,7 @@ class SoftCPSRewardFeedback:
             return self._previous_terms.copy()
         if step == 0:
             self._programmes.clear()
+            self._resolved_programmes.clear()
             self._ev_recognised.clear()
         elif self._previous_step != step - 1:
             raise ValueError("Operating reward missed a physical transition")
@@ -107,7 +196,8 @@ class SoftCPSRewardFeedback:
             "energy_cost_eur": _settled_cost(env, step),
             "dr_cost_eur": _demand_response(env, step),
             "fixed_deficit_kwh": _fixed_service(env, step),
-            "programme_deficit_kwh": self._programme_deficit(env),
+            "programme_deficit_kwh": self._programme_deficit(env, step),
+            "stationary_throughput_kwh": _stationary_throughput(env, step),
         }
         if self.measure_terminal_stock:
             evidence["stationary_terminal_deficit_kwh"] = self._terminal_stock_deficit(env, step)
@@ -122,7 +212,7 @@ class SoftCPSRewardFeedback:
         if getattr(env, "topology_mode", None) != "static":
             return None
         if not env.terminated and not env.truncated:
-            return 0.
+            return 0.0
         missing = []
         for building in env.buildings:
             battery = building.electrical_storage
@@ -132,7 +222,7 @@ class SoftCPSRewardFeedback:
             final = float(battery.soc[step]) * float(battery.capacity)
             if not (math.isfinite(initial) and math.isfinite(final)):
                 return None
-            missing.append(max(0., initial-final))
+            missing.append(max(0.0, initial - final))
         return math.fsum(missing)
 
     def _ev_deficits(self, env, step):
@@ -145,27 +235,77 @@ class SoftCPSRewardFeedback:
         resolves the remaining shortfall and the separate tolerance band.
         """
         audit = getattr(env, "_kpi_service", None)
-        if getattr(env, "topology_mode", None) != "static" or audit is None:
+        buildings = _interval_buildings(env, step)
+        if buildings is None or audit is None:
             return {}
         due, tolerance_band, excess = 0.0, 0.0, 0.0
         recognised = self._ev_recognised.copy()
-        for building in env.buildings:
-            for charger in building.electric_vehicle_chargers:
-                schedule = charger.charger_simulation
-                states = schedule.electric_vehicle_charger_state
-                if states[step] != 1:
+        dynamic = env.topology_mode == "dynamic"
+        if dynamic:
+            topology = env._topology_service
+            vehicle_ids = set(topology.active_ev_ids_at(step))
+            actual_sessions = set()
+            for site in buildings:
+                for port in topology.active_chargers_at(step, site.name).values():
+                    car = _interval_value(port, "past_connected_evs", step)
+                    if car is not None:
+                        session = _identifier(
+                            audit, port.charger_simulation, "electric_vehicle_session_id", step
+                        )
+                        if session is not None:
+                            actual_sessions.add((car.name, session))
+            next_vehicle_ids = set(topology.active_ev_ids_at(step + 1))
+            next_ports = {
+                (site, name): port
+                for site in topology.active_member_ids_at(step + 1)
+                for name, port in topology.active_chargers_at(step + 1, site).items()
+            }
+            next_connections = {
+                id(port.connected_electric_vehicle): port
+                for port in next_ports.values()
+                if port.connected_electric_vehicle is not None
+            }
+        for building in buildings:
+            chargers = (
+                topology.active_chargers_at(step, building.name).values()
+                if dynamic
+                else building.electric_vehicle_chargers
+            )
+            for charger in chargers:
+                schedule = getattr(charger, "charger_simulation", None)
+                state = _interval_value(schedule, "electric_vehicle_charger_state", step)
+                ev = _interval_value(charger, "past_connected_evs", step, _MISSING)
+                current_ev = _identifier(audit, schedule, "electric_vehicle_id", step)
+                if state is None or not math.isfinite(state):
+                    if ev is None and current_ev is None:
+                        continue  # The executed port was empty, without an outstanding request.
+                    return {}
+                if state != 1:
                     continue
-                ev = charger.past_connected_evs[step]
-                sid = audit._normal_ev_id(schedule.electric_vehicle_session_id[step])
-                target = audit._normalize_soc_target(
-                    schedule.electric_vehicle_required_soc_departure[step]
+                sid = _identifier(audit, schedule, "electric_vehicle_session_id", step)
+                if dynamic and ev is None and current_ev is not None:
+                    # A cloned connector repeats its source schedule even when
+                    # the runtime connects the same session only on the source.
+                    if current_ev not in vehicle_ids or (current_ev, sid) in actual_sessions:
+                        continue
+                raw_target = _interval_value(
+                    schedule, "electric_vehicle_required_soc_departure", step
                 )
-                if ev is None or sid is None or target is None:
+                target = audit._normalize_soc_target(raw_target) if raw_target is not None else None
+                if (
+                    ev is _MISSING
+                    or ev is None
+                    or target is None
+                    or (sid is None and current_ev is None)
+                ):
                     return {}
-                if ev.battery.soc[step] is None or ev.battery.capacity is None:
+                battery = getattr(ev, "battery", None)
+                reading = _interval_value(battery, "soc", step)
+                capacity = getattr(battery, "capacity", None)
+                if reading is None or capacity is None:
                     return {}
-                soc = float(ev.battery.soc[step])
-                capacity = float(ev.battery.capacity)
+                soc = float(reading)
+                capacity = float(capacity)
                 if (
                     not math.isfinite(soc)
                     or not 0.0 <= soc <= 1.0
@@ -176,45 +316,70 @@ class SoftCPSRewardFeedback:
                 if self.measure_ev_excess:
                     # The AC charger reading includes losses. The battery terminal
                     # ledger measures energy actually accepted in this interval.
-                    charge = ev.battery.gross_energy_charge
-                    if charge is None:
+                    charge = _interval_value(battery, "gross_energy_charge", step)
+                    efficiency = getattr(battery, "round_trip_efficiency", None)
+                    if charge is None or efficiency is None or not 0 < efficiency <= 1:
                         return {}
-                    accepted_kwh = float(charge[step]) * float(ev.battery.round_trip_efficiency)
+                    accepted_kwh = float(charge) * float(efficiency)
                     if not math.isfinite(accepted_kwh) or accepted_kwh < 0:
                         return {}
-                    excess += min(accepted_kwh, max(0., (soc - target) * capacity))
+                    excess += min(accepted_kwh, max(0.0, (soc - target) * capacity))
                 requested_kwh = max(target - soc, 0.0) * capacity
                 accepted = max(target - audit._ev_departure_service_tolerance(), 0.0)
                 protected_kwh = max(accepted - soc, 0.0) * capacity
                 # Current and next connection identities are both physically
                 # known after env.step; a truncated episode is not a departure.
-                remaining_steps = schedule.electric_vehicle_departure_time[step]
+                remaining_steps = _interval_value(schedule, "electric_vehicle_departure_time", step)
                 countdown = float(remaining_steps) if remaining_steps is not None else math.nan
-                if step + 1 == len(states):
-                    # Same terminal schedule rule as the simulator departure audit.
-                    departing = math.isfinite(countdown) and 0 <= countdown <= 1
-                elif states[step + 1] != 1:
-                    next_state = states[step + 1]
-                    if next_state is None or not math.isfinite(next_state):
-                        return {}
-                    departing = True
+                departing = _scheduled_departure(audit, schedule, step, countdown, sid, current_ev)
+                if departing is None:
+                    return {}
+                if dynamic:
+                    # A topology handover preserves a car's ongoing service.
+                    # A disappearing charger alone does not certify withdrawal
+                    # of the request or a departure with the current charge.
+                    key = (id(ev), sid)
+                    if (
+                        next_ports.get((building.name, charger.charger_id)) is not charger
+                        or ev.name not in next_vehicle_ids
+                    ):
+                        successor = next_connections.get(id(ev))
+                        if successor is not None:
+                            next_session = _identifier(
+                                audit,
+                                successor.charger_simulation,
+                                "electric_vehicle_session_id",
+                                step + 1,
+                            )
+                            if sid is not None and next_session is not None:
+                                departing = sid != next_session
+                            elif successor is not charger:
+                                # Two adjacent legacy sessions and a cross-port
+                                # transfer can look identical without an ID.
+                                return {}
+                        elif not departing and requested_kwh > 0:
+                            return {}
+                        else:
+                            # Recorded departure, or a fully served departing asset.
+                            departing = True
                 else:
-                    next_sid = audit._normal_ev_id(schedule.electric_vehicle_session_id[step + 1])
-                    current_ev = audit._normal_ev_id(schedule.electric_vehicle_id[step])
-                    next_ev = audit._normal_ev_id(schedule.electric_vehicle_id[step + 1])
-                    if next_sid is None or current_ev is None or next_ev is None:
-                        return {}
-                    departing = next_sid != sid or next_ev != current_ev
-                key = (building.name, charger.charger_id, sid)
+                    key = (building.name, charger.charger_id, sid)
                 previous = recognised.get(key, 0.0)
                 if departing:
                     irrevocable = protected_kwh
                     tolerance_band += requested_kwh - protected_kwh
                     recognised.pop(key, None)
                 else:
-                    if charger.max_charging_power is None:
+                    # A dynamic session can migrate to a faster connector.
+                    # The EV's own physical rating remains an upper bound.
+                    maximum = (
+                        getattr(ev.battery, "nominal_power", None)
+                        if dynamic
+                        else charger.max_charging_power
+                    )
+                    if maximum is None:
                         return {}
-                    rating = float(charger.max_charging_power)
+                    rating = float(maximum)
                     if (
                         not math.isfinite(rating)
                         or rating < 0
@@ -234,16 +399,28 @@ class SoftCPSRewardFeedback:
             terms["ev_excess_kwh"] = excess
         return terms
 
-    def _programme_deficit(self, env):
-        # Dynamic exits/reinstallations need the cross-instance service ledger
-        # to tell confirmed cancellation from a loss. Do not infer coverage.
-        if getattr(env, "topology_mode", None) != "static":
+    def _programme_deficit(self, env, step=None):
+        dynamic = getattr(env, "topology_mode", None) == "dynamic"
+        if step is None and dynamic:
+            step = env.time_step - 1
+        buildings = _interval_buildings(env, step)
+        if buildings is None:
             return None
         missing = 0.0
-        for building in env.buildings:
-            for appliance in building.deferrable_appliances:
+        for building in buildings:
+            appliances = (
+                env._topology_service.active_deferrable_appliances_at(step, building.name).values()
+                if dynamic
+                else building.deferrable_appliances
+            )
+            for appliance in appliances:
                 ledger = getattr(appliance, "_service_ledger", None)
                 if ledger is None or ledger.last_step is None:
+                    return None
+                if (
+                    dynamic
+                    and ledger.last_step != env.episode_tracker.episode_start_time_step + step
+                ):
                     return None
                 # Index only once per episode. In operation look at last-start,
                 # deadline and just-finished intervals, never scan an annual
@@ -262,8 +439,20 @@ class SoftCPSRewardFeedback:
                 finished = ledger.finished - known_finished
                 known_finished.update(finished)
                 due = by_step.get(ledger.last_step, set()).union(finished) - charged
+                if ledger.exit_step is not None:
+                    # Only inspect all requests on this instance's exit. The
+                    # native ledger excludes unoffered and previously settled
+                    # cycles and gives an explicit final deficit on cancellation.
+                    due = set(by_id) - charged
                 for row in ledger.records([by_id[cid] for cid in due]):
-                    if row["included"] and row["state"] == "missed":
-                        missing += float(row["final_unserved_energy_kwh"])
-                        charged.add(row["cycle_id"])
+                    if row["included"] and row["state"] in {"missed", "cancelled"}:
+                        cid = row["cycle_id"]
+                        key = (building.name, appliance.name, cid) if dynamic else (appliance, cid)
+                        if key not in self._resolved_programmes:
+                            value = row.get("final_unserved_energy_kwh")
+                            if value is None or not math.isfinite(value) or value < 0:
+                                return None
+                            missing += float(value)
+                            self._resolved_programmes.add(key)
+                        charged.add(cid)
         return missing

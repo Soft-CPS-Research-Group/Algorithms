@@ -368,3 +368,26 @@ def test_full_checkpoint_restores_bc_a_clock_and_optimizer(tmp_path: Path) -> No
     assert target.bc_a_offline_pretrain_completed_steps == 3
     assert target._per_building[0].bc_a_optimizer is not None
     assert target._per_building[0].bc_a_optimizer is target._per_building[0].actor_optimizer
+
+
+def test_frozen_actor_can_revisit_exact_recorded_start_layout(tmp_path):
+    source, _ = _make_agent(buildings=1)
+    source.checkpoint_mode = "inference"
+    expanded_names, expanded_actions, expanded_space = _expanded_topology()
+    _attach_layout(source, [expanded_names], [expanded_actions], [expanded_space])
+    checkpoint = source.save_checkpoint(str(tmp_path), step=10)
+
+    target, _ = _make_agent(buildings=1)
+    target.frozen = True
+    with pytest.raises(ValueError, match="layout signature"):
+        target.load_checkpoint(checkpoint)
+    target.load_checkpoint(checkpoint, recorded_layout=True)
+    for name in ("tokenizer", "backbone", "actor"):
+        _assert_module_equal(getattr(source._per_building[0], name), getattr(target._per_building[0], name))
+
+    original = torch.load(checkpoint, weights_only=False)
+    del original["signature_action_contracts"][target._layout_signature]
+    damaged = tmp_path / "missing_contract.pt"
+    torch.save(original, damaged)
+    with pytest.raises(ValueError, match="missing action contracts"):
+        target.load_checkpoint(str(damaged), recorded_layout=True)

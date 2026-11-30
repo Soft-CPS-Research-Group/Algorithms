@@ -6,6 +6,10 @@ metadata:
 job:
   profile: train
 tracking:
+  action_audit:
+    typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
+    simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
   mlflow_enabled: false
 simulator:
   dataset_name: core_30
@@ -65,6 +69,7 @@ pipeline:
         low_headroom: 0.2
     reference_sites: 30
     phase: fit
+    return_horizon_steps: 96
     archive_path: ./datasets/thesis-controller-inputs/gnn-dt-training.jsonl
     validation_archive_path: ./datasets/thesis-controller-inputs/gnn-dt-validation.jsonl
     archive_transitions: 2016

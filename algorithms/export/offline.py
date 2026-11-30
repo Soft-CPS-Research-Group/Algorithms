@@ -34,12 +34,13 @@ def export_entity_policies(unit, output_dir):
     directory = root / "onnx_models"
     directory.mkdir(parents=True, exist_ok=True)
     artifacts = []
-    for index, dimension in enumerate(unit._obs_dims_per_agent):
+    for index, group in enumerate(unit._member_groups):
+        dimension = group[0]
         order = unit._observation_orders[index]
         action_order = unit._action_orders[index]
         model = (
             StandardisedPolicy(
-                unit._policy_map[dimension], unit._standardiser_map[dimension], order, action_order
+                unit._policy_map[group], unit._standardiser_map[group], order, action_order
             )
             if action_order
             else EmptyActionPolicy()

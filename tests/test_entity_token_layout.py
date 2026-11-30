@@ -410,3 +410,46 @@ def test_coverage_accounting_matches_spec(builder_and_obs):
         assert counts.get(k) == v, (
             f"{k}: expected {v} features, got {counts.get(k)}"
         )
+
+
+def test_scoped_chargers_bind_by_physical_id_in_action_order(cfg):
+    from algorithms.transformer_shared.entity_token_layout import EntityTokenLayoutBuilder
+
+    builder = EntityTokenLayoutBuilder(cfg)
+    observations = ["non_shiftable_load", "solar_generation", "charger::A/first::soc",
+                    "charger::A/second::soc"]
+    actions = ["electric_vehicle_storage_second", "electric_vehicle_storage_first"]
+    layout = builder.build("A", observations, actions)
+    assert [s.instance_id for s in layout.segments if s.family == "ca"] == ["A/second", "A/first"]
+    with pytest.raises(ValueError, match="Cannot uniquely bind"):
+        builder.build("A", observations, ["electric_vehicle_storage_unknown", actions[1]])
+
+
+def test_jorge_static_preflight_requires_controllable_appliance():
+    from types import SimpleNamespace
+    import yaml
+    from algorithms.registry import agent_spec, import_symbol
+
+    recipe = Path(__file__).resolve().parents[1] / "configs/templates/research/jorge_transformer_matd3_static.yaml"
+    stage = yaml.safe_load(recipe.read_text())["pipeline"][0]
+    validate_transformer_layout = import_symbol(agent_spec(stage["algorithm"]).environment_validator)
+    wrapper = SimpleNamespace(
+        _resolve_building_names=lambda: ["A"],
+        observation_names=[["non_shiftable_load", "solar_generation",
+                            "deferrable_appliance::A/dishwasher::pending"]],
+        action_names=[["deferrable_appliance_dishwasher"]],
+    )
+    validate_transformer_layout(stage, wrapper)
+    with pytest.raises(ValueError, match="CA count mismatch"):
+        validate_transformer_layout({**stage, "tokenizer_config_path": "configs/tokenizers/entity_default.json"}, wrapper)
+
+
+def test_scoped_charger_wins_before_unnamed_slot(cfg):
+    from algorithms.transformer_shared.entity_token_layout import EntityTokenLayoutBuilder
+
+    layout = EntityTokenLayoutBuilder(cfg).build(
+        "A", ["non_shiftable_load", "solar_generation", "charger::A/first::soc",
+              "charger::A/second::soc"],
+        ["electric_vehicle_storage", "electric_vehicle_storage_first"],
+    )
+    assert [s.instance_id for s in layout.segments if s.family == "ca"] == ["A/second", "A/first"]

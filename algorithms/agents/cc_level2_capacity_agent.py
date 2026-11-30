@@ -346,7 +346,7 @@ class RolloutBufferV2:
             if t == self.num_steps - 1:
                 next_nt, next_value = 1.0 - float(last_done), last_value
             else:
-                next_nt, next_value = 1.0 - self.dones[t + 1], self.values[t + 1]
+                next_nt, next_value = 1.0 - self.dones[t], self.values[t + 1]
             delta = self.rewards[t] + gamma * next_value * next_nt - self.values[t]
             gae = delta + gamma * gae_lambda * next_nt * gae
             self.advantages[t] = gae

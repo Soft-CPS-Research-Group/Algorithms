@@ -541,6 +541,10 @@ def test_electrical_service_tokenizer_classifies_deferrable_as_ca():
         ]
     ]
     validate_against_payload(cfg, sample, action_names)  # must not raise
+    validate_against_payload(cfg, sample, [[
+        "electrical_storage", "electric_vehicle_storage_charger_1",
+        "deferrable_appliance_dishwasher_1",
+    ]])
 
 
 def test_deferrable_layout_builds_ca_segment_when_declared_as_ca():

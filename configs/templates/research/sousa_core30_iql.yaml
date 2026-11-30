@@ -1,0 +1,89 @@
+# Frozen P18 pilot. Change the data mounts together when selecting a different ramp weight.
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: P18 Core-30
+  run_name: Sousa Core-30 IQL pilot
+simulator:
+  dataset_name: indin_core30_iql_20261113_raw1_lambda_000
+  dataset_path: /data/datasets/indin_core30_iql_20261113_raw1_lambda_000/schema.json
+  central_agent: false
+  interface: entity
+  topology_mode: static
+  entity_encoding:
+    enabled: false
+    normalization: minmax_space
+    clip: false
+  reward_function: CostServiceCommunityFeasiblePrecisionRewardV46
+  simulation_start_time_step: 2976
+  simulation_end_time_step: 4320
+  episode_time_steps: 1345
+  export:
+    profile: final
+    mode: end
+    include_business_as_usual: false
+    export_business_as_usual_timeseries: false
+    export_kpis_on_episode_end: true
+    kpis_final_episode_only: true
+    timeseries_final_episode_only: true
+  terminal_observation_padding: true
+  random_seed: 6763
+  reward_function_kwargs:
+    local_cost_weight: 0.0
+    export_credit_ratio: 0.0
+    community_settlement_cost_weight: 0.9
+    community_local_price_ratio: 0.8
+    community_grid_export_price: 0.0
+    community_import_penalty: 0.0
+    community_peak_import_penalty: 0.0006
+    community_export_penalty: 0.0
+    community_penalty_divide_by_agents: true
+    ev_departure_window_hours: 3.0
+    ev_departure_service_tolerance: 0.05
+    ev_over_service_tolerance: 0.02
+    ev_over_service_penalty: 420.0
+    ev_connected_deficit_penalty: 130.0
+    ev_schedule_deficit_penalty: 620.0
+    ev_departure_deficit_penalty: 760.0
+    ev_departure_missed_penalty: 2500.0
+    ev_v2g_service_penalty: 600.0
+    battery_throughput_penalty: 0.01
+    deferrable_deadline_missed_penalty: 100.0
+    deferrable_urgency_penalty: 10.0
+    battery_soc_min: 0.0
+    battery_soc_max: 1.0
+    use_observed_storage_soc_limits: true
+    scale_state_penalties_by_time_step: true
+    state_penalty_reference_seconds: 3600.0
+    ev_connected_deficit_exponent: 2.0
+    ev_schedule_deficit_exponent: 2.0
+    ev_use_effective_charging_power_for_schedule: true
+    ev_departure_window_penalty_mode: schedule_deficit
+    ev_schedule_deficit_cap_soc: 0.08
+    ev_departure_window_shortfall_cap_soc: 0.08
+    community_ramping_penalty: 0.0
+training:
+  episodes: 0
+  seed: 123
+  steps_between_training_updates: 1
+  target_update_interval: 2
+evaluation:
+  episodes: 1
+pipeline:
+- algorithm: IQLEntityAgent
+  count: 1
+  frozen: true
+  hyperparameters:
+    device: cuda
+    offline_training:
+      dataset_path: /data/datasets/indin_core30_iql_20261113_raw1_lambda_000/offline/lambda_000
+      time_limit_transitions_by_seed: {22: 672, 23: 96}
+      val_seeds:
+      - 23
+      parameters:
+        gradient_steps: 30000
+        eval_every_n_steps: 30000
+        checkpoint_every_n_steps: 10000
+      train_data_seeds:
+      - 22
+outputs:
+  model_artifacts: bundle

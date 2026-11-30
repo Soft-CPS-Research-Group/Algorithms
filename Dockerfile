@@ -33,7 +33,7 @@ RUN set -eux; \
 # Now copy the rest of your project files
 COPY . .
 
-RUN set -eu; for recipe in configs/templates/comparators/*.yaml; do \
+RUN set -eu; for recipe in configs/templates/comparators/*.yaml configs/templates/research/*.yaml; do \
     python run_experiment.py --validate --config "$recipe" >/dev/null; \
     done
 

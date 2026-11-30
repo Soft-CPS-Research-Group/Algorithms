@@ -1568,12 +1568,48 @@ class OfflineTrainingGroup(BaseModel):
     action_dim: int = Field(gt=0)
 
 
+class OfflineCollectionContract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    episode_time_steps: int = Field(gt=0)
+    seconds_per_time_step: int = Field(gt=0)
+    episodes_per_seed: int = Field(gt=0)
+    behaviour_policy: str = Field(min_length=1)
+    reward_function: str = Field(min_length=1)
+
+
 class OfflineTrainingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_path: str = Field(min_length=1)
     parameters: Dict[str, Any] = Field(default_factory=dict)
+    collection_contract: Optional[OfflineCollectionContract] = None
+    time_limit_transitions_by_seed: Dict[int, Annotated[int, Field(gt=0)]] = Field(
+        default_factory=dict
+    )
+    policy_scope: Literal["cohort", "member"] = "cohort"
     groups: Optional[List[OfflineTrainingGroup]] = None
-    val_seeds: Optional[List[int]] = None
+    train_data_seeds: Optional[List[int]] = Field(default=None, min_length=1)
+    val_seeds: Optional[List[int]] = Field(default=None, min_length=1)
+    optimizer_seeds: Optional[List[int]] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def check_cohort_protocol(self):
+        for seeds in (self.train_data_seeds, self.val_seeds, self.optimizer_seeds):
+            if seeds is not None and (
+                len(set(seeds)) != len(seeds) or any(seed < 0 or seed >= 2**32 for seed in seeds)
+            ):
+                raise ValueError("Seeds must be distinct unsigned 32-bit integers")
+        if self.train_data_seeds is not None:
+            if not self.val_seeds or set(self.train_data_seeds).intersection(self.val_seeds):
+                raise ValueError(
+                    "Explicit training and validation data seeds must be disjoint and nonempty"
+                )
+        if self.policy_scope == "member" and self.groups:
+            raise ValueError("Per-member training discovers named members from its transition data")
+        if self.groups and len({(g.obs_dim, g.action_dim) for g in self.groups}) != len(
+            self.groups
+        ):
+            raise ValueError("Duplicate offline training cohort")
+        return self
 
 
 class OfflineAgentHyperparameters(BaseModel):
@@ -1592,7 +1628,7 @@ class OfflineAgentHyperparameters(BaseModel):
 class OfflineAgentStageConfig(BaseModel):
     """Offline optimization followed by the shared simulation/evaluation lifecycle."""
 
-    algorithm: Literal["BCAgent", "IQLAgent", "IQLEntityAgent", "CQLEntityAgent"]
+    algorithm: Literal["BCAgent", "IQLAgent", "BCEntityAgent", "IQLEntityAgent", "CQLEntityAgent"]
     count: Literal[1] = 1
     frozen: Literal[True] = True
     hyperparameters: OfflineAgentHyperparameters
@@ -1603,6 +1639,19 @@ class OfflineAgentStageConfig(BaseModel):
         if training is not None:
             from algorithms.configuration.offline import validate_offline_parameters
 
+            if self.algorithm in {"BCAgent", "IQLAgent"} and any(
+                value is not None
+                for value in (
+                    training.groups,
+                    training.collection_contract,
+                    training.time_limit_transitions_by_seed or None,
+                    True if training.policy_scope == "member" else None,
+                    training.train_data_seeds,
+                    training.val_seeds,
+                    training.optimizer_seeds,
+                )
+            ):
+                raise ValueError("Cohort and seed selection require an entity offline policy")
             training.parameters = validate_offline_parameters(self.algorithm, training.parameters)
         return self
 

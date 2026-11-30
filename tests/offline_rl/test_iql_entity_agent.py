@@ -123,8 +123,8 @@ def test_load_from_single_seed_dir(tmp_path: Path) -> None:
     """IQLEntityAgent loads when given a single seed directory."""
     seed_dir = _make_seed_dir(tmp_path, obs_dim=8, action_dim=1)
     agent = IQLEntityAgent.from_model_dir(seed_dir)
-    assert 8 in agent._policy_map
-    assert 8 in agent._standardiser_map
+    assert (8, 1) in agent._policy_map
+    assert (8, 1) in agent._standardiser_map
 
 
 def test_load_from_multi_group_root(tmp_path: Path) -> None:
@@ -134,8 +134,8 @@ def test_load_from_multi_group_root(tmp_path: Path) -> None:
         _make_multi_seed_root(model_root, obs_dim, action_dim, n_seeds=2)
     agent = IQLEntityAgent.from_model_dir(model_root)
     assert len(agent._policy_map) == len(_GROUPS)
-    for obs_dim, _ in _GROUPS:
-        assert obs_dim in agent._policy_map
+    for group in _GROUPS:
+        assert group in agent._policy_map
 
 
 def test_load_raises_if_model_dir_missing(tmp_path: Path) -> None:
@@ -195,7 +195,7 @@ def test_predict_unknown_obs_dim_raises(tmp_path: Path) -> None:
     agent = IQLEntityAgent.from_model_dir(seed_dir)
 
     obs_wrong = np.random.randn(99).astype(np.float64)
-    with pytest.raises(ValueError, match="not in loaded policies"):
+    with pytest.raises(ValueError, match="no unique policy"):
         agent.predict([obs_wrong])
 
 
@@ -242,7 +242,7 @@ def test_attach_environment_validates_groups(tmp_path: Path) -> None:
         action_space=[None, None],
         observation_space=[None, None],
     )
-    assert agent._obs_dims_per_agent == [8, 8]
+    assert agent._member_groups == [(8, 1), (8, 1)]
 
 
 def test_attach_environment_raises_on_unknown_group(tmp_path: Path) -> None:
@@ -344,3 +344,20 @@ def test_pick_best_seed_dir_selects_lowest_mse(tmp_path: Path) -> None:
 
     best = _pick_best_seed_dir(group_root, multi_path)
     assert best == group_root / "seed_1"
+
+
+def test_equal_observation_width_can_bind_distinct_action_spaces(tmp_path):
+    for action_dim in (1, 2):
+        _make_multi_seed_root(tmp_path, obs_dim=8, action_dim=action_dim)
+    agent = IQLEntityAgent.from_model_dir(tmp_path)
+    obs = [np.zeros(8, dtype=np.float32)] * 2
+    with pytest.raises(ValueError, match="no unique policy"):
+        agent.predict(obs)
+    agent.attach_environment(
+        observation_names=[[f"f{i}" for i in range(8)]] * 2,
+        action_names=[["battery", "ev"], ["battery"]],
+        action_space=[], observation_space=[],
+    )
+    assert [len(row) for row in agent.predict(obs)] == [2, 1]
+    exported = agent.export_artifacts(str(tmp_path / "export"))
+    assert [item["action_dimension"] for item in exported["artifacts"]] == [2, 1]

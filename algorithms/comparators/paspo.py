@@ -22,6 +22,7 @@ from algorithms.comparators.interface import (
 )
 from algorithms.configuration.comparators import PASPOSettings
 from algorithms.offline_rl.checkpoint_utils import atomic_save
+from algorithms.runtime.atomic import atomic_json
 from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
 from algorithms.ti_marl.learning.operating_reward import operating_reward
 from algorithms.ti_marl.runtime.reservation import SiteReservation
@@ -32,6 +33,7 @@ from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_k
 from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
+PREPARATION_SCHEMA = "paspo-debias-v2"
 MAX_DOMAINS = 256
 SAMPLES_PER_DOMAIN = 256
 MAX_DOMAIN_PROPOSALS = 100_000
@@ -61,17 +63,41 @@ def normalised_sample(model, ordered, sample, index=0):
     value = sample[col]
     if value < lo - 1e-6 or value > hi + 1e-6:
         raise ReservationInfeasible("Uniform proposal is outside the sampled continuation")
-    unit = None if hi - lo <= 1e-7 else (value - lo) / (hi - lo)
+    unit = None if hi - lo <= 1e-7 else float(np.clip((value - lo) / (hi - lo), 0.0, 1.0))
     with fixed_power(model, col, value):
         tail = normalised_sample(model, ordered, sample, index + 1)
     return [(key, unit), *tail]
+
+
+def full_dimensional_projection(model, columns):
+    """Check the affine dimension in power space, keeping continuation variables free."""
+    size = len(columns)
+    if size < 2:
+        return bool(size)  # Caller has already removed coordinates of zero width.
+    # Extremal dispatches give independent directions of the affine hull.
+    # A constant projection on an orthogonal direction certifies deficient rank.
+    basis_vectors = []
+    for rank in range(size):
+        if not basis_vectors:
+            normal = np.eye(size)[0]
+        else:
+            q, _ = np.linalg.qr(np.column_stack(basis_vectors), mode="complete")
+            normal = q[:, rank]
+        cost = dict(zip(columns, normal, strict=True))
+        minimum = model.solve(cost)[columns]
+        maximum = model.solve({col: -value for col, value in cost.items()})[columns]
+        span = maximum - minimum
+        if np.dot(normal, span) <= 1e-7:
+            return False
+        basis_vectors.append(span)
+    return True
 
 
 def debias_samples(model, ordered, rng, budget):
     bounds = projected_bounds(model, [col for _, col in ordered])
     lo = {col: bounds[col][0] for _, col in ordered}
     variable = [col for _, col in ordered if bounds[col][1] - lo[col] > 1e-7]
-    if not variable:
+    if not full_dimensional_projection(model, variable):
         return None, 0
     scale = sum(bounds[col][1] - lo[col] for col in variable)
     result = []
@@ -115,32 +141,61 @@ class AllocationPolicy(nn.Module):
         parameters = self.heads[index](torch.cat((context, prefix, interval)))
         return torch.distributions.Beta(*(F.softplus(parameters) + 1e-4))
 
-    def initialise_from_domains(self, keys, payload):
-        if len(payload["domains"]) != MAX_DOMAINS or payload["attempts"] > MAX_TOTAL_PROPOSALS:
-            raise ValueError(
-                "PASPO initialization requires the complete chronological preparation replay"
-            )
-        observations = {key: [] for key in keys}
-        for domain in payload["domains"]:
-            if len(domain["samples"]) != SAMPLES_PER_DOMAIN:
-                raise ValueError("PASPO sample count differs from the protocol")
-            for sample in domain["samples"]:
-                for key, value in sample:
-                    if value is not None:
-                        observations[key].append(value)
+    def initialise_from_fit(self, keys, shapes):
         with torch.no_grad():
             for key, head in zip(keys, self.heads, strict=True):
-                if payload["fixed_modes"][key] != "CHARGE_EV":
-                    continue
-                x = np.asarray(observations[key], dtype=float)
-                if len(x) < 2 or not np.isfinite(x).all() or np.ptp(x) <= 1e-6:
-                    raise ValueError(f"PASPO initialization has no usable samples for {key}")
-                fit = np.asarray(stats.beta.fit(x.clip(1e-6, 1 - 1e-6), floc=0, fscale=1)[:2])
-                fit -= 1e-4
-                if not np.isfinite(fit).all() or np.min(fit) <= 0:
-                    raise ValueError(f"PASPO failed to fit Beta shapes for {key}")
-                # Stable inverse of softplus.
-                head[-1].bias.copy_(torch.from_numpy(fit + np.log(-np.expm1(-fit))))
+                if key in shapes:
+                    # Invert the distribution head's softplus and shape floor.
+                    shifted = np.asarray(shapes[key], dtype=np.float64) - 1e-4
+                    head[-1].bias.copy_(torch.from_numpy(shifted + np.log(-np.expm1(-shifted))))
+
+
+def fit_preparation(payload, modes, seed):
+    if (
+        payload.get("schema") != PREPARATION_SCHEMA
+        or payload.get("seed") != seed
+        or payload.get("fixed_modes") != modes
+    ):
+        raise ValueError("PASPO requires the matching v2 preparation, fixed modes and seed")
+    domains = payload["domains"]
+    if len(domains) != MAX_DOMAINS:
+        raise ValueError(
+            f"PASPO preparation unavailable: obtained {len(domains)} of {MAX_DOMAINS} domains"
+        )
+    total = sum(domain["attempts"] for domain in domains)
+    if total != payload["attempts"] or total > MAX_TOTAL_PROPOSALS:
+        raise ValueError("PASPO preparation proposal count differs from its budget")
+    observations = {key: [] for key, mode in modes.items() if mode == "CHARGE_EV"}
+    previous = -np.inf
+    for domain in domains:
+        now = domain["interval_seconds"]
+        if (
+            not previous < now
+            or len(domain["samples"]) != SAMPLES_PER_DOMAIN
+            or not SAMPLES_PER_DOMAIN <= domain["attempts"] <= MAX_DOMAIN_PROPOSALS
+        ):
+            raise ValueError(
+                "PASPO needs complete samples from chronological domains within budget"
+            )
+        previous = now
+        for sample in domain["samples"]:
+            for key, unit in sample:
+                if key not in observations:
+                    raise ValueError(f"Unexpected PASPO sample slot {key}")
+                if unit is not None:
+                    if not 0 <= unit <= 1:
+                        raise ValueError(f"Invalid PASPO normalised sample for {key}")
+                    observations[key].append(unit)
+    shapes = {}
+    for key, values in observations.items():
+        x = np.asarray(values, dtype=float)
+        if len(x) < 2 or np.ptp(x) <= 1e-6:
+            raise ValueError(f"PASPO initialization has no usable samples for {key}")
+        fit = np.asarray(stats.beta.fit(x.clip(1e-6, 1 - 1e-6), floc=0, fscale=1)[:2])
+        if not np.isfinite(fit).all() or np.min(fit) <= 1e-4:
+            raise ValueError(f"PASPO failed to fit Beta shapes for {key}")
+        shapes[key] = fit.tolist()
+    return shapes
 
 
 @dataclass
@@ -162,7 +217,19 @@ class PASPO(ComparatorInterface):
             raise ValueError("PASPO requires explicitly fixed charging modes")
         self.network = AllocationPolicy(len(self.slots))
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=settings.learning_rate)
-        self.samples = {"fixed_modes": self.modes, "attempts": 0, "domains": []}
+        self.preparation_seed = (
+            config["training"]["seed"]
+            if settings.preparation_seed is None
+            else settings.preparation_seed
+        )
+        self.samples = {
+            "schema": PREPARATION_SCHEMA,
+            "seed": self.preparation_seed,
+            "fixed_modes": self.modes,
+            "attempts": 0,
+            "replay_steps": 0,
+            "domains": [],
+        }
         self.gather = settings.phase == "gather"
         self.teacher = (
             NormalTargetPolicy(
@@ -177,7 +244,7 @@ class PASPO(ComparatorInterface):
             if self.gather
             else None
         )
-        self.rng = np.random.default_rng(settings.preparation_seed)
+        self.rng = np.random.default_rng(self.preparation_seed)
         self.rollout = []
         self.penalties = settings.reward_penalties
         self.interval_reward_feedback = SoftCPSRewardFeedback(
@@ -195,9 +262,13 @@ class PASPO(ComparatorInterface):
                     "PASPO train requires the de-biasing archive generated by the BAU replay"
                 )
             data = json.loads(Path(self.settings.samples_path).read_text())
-            if data.get("fixed_modes") != self.modes:
-                raise ValueError("PASPO preparation and training must use identical fixed modes")
-            self.network.initialise_from_domains(self.slots, data)
+            shapes = fit_preparation(data, self.modes, self.preparation_seed)
+            recorded = data.get("beta_shapes", {})
+            if recorded.keys() != shapes.keys() or any(
+                not np.allclose(recorded[key], value) for key, value in shapes.items()
+            ):
+                raise ValueError("PASPO recorded Beta fit differs from its preparation samples")
+            self.network.initialise_from_fit(self.slots, recorded)
 
     def attach_environment(self, **kwargs):
         super().attach_environment(**kwargs)
@@ -256,8 +327,10 @@ class PASPO(ComparatorInterface):
     @torch.no_grad()
     def predict(self, observations, deterministic=None, *, context=None):
         (site,) = self.snapshot.agent_ids
-        if self.gather and len(self.samples["domains"]) >= MAX_DOMAINS:
-            return self.teacher.predict(observations, deterministic=True)
+        if self.gather:
+            self.samples["replay_steps"] += 1
+            if len(self.samples["domains"]) >= MAX_DOMAINS:
+                return self.teacher.predict(observations, deterministic=True)
         domain = self._domain(site)
         if self.gather:
             ordered = [
@@ -271,7 +344,11 @@ class PASPO(ComparatorInterface):
             self.samples["attempts"] += attempts
             if batch is not None:
                 self.samples["domains"].append(
-                    {"interval_seconds": self.snapshot.clock_seconds, "samples": batch}
+                    {
+                        "interval_seconds": self.snapshot.clock_seconds,
+                        "attempts": attempts,
+                        "samples": batch,
+                    }
                 )
             return self.teacher.predict(observations, deterministic=True)
 
@@ -318,7 +395,10 @@ class PASPO(ComparatorInterface):
 
     def on_episode_end(self, *, episode, training):
         if self.gather:
-            self.sample_output.write_text(json.dumps(self.samples), encoding="utf-8")
+            self.samples["beta_shapes"] = fit_preparation(
+                self.samples, self.modes, self.preparation_seed
+            )
+            atomic_json(self.sample_output, self.samples)
 
     def update(
         self,

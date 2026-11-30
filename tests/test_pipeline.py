@@ -578,6 +578,16 @@ class TestEnsembleUpdate:
 
 
 class TestEnsembleLifecycle:
+    def test_frozen_ensemble_rejects_partial_worker_checkpoint(self, tmp_path: Path) -> None:
+        first = RecordingUnit("first")
+        ensemble = Ensemble([first, RecordingUnit("second")])
+        ensemble.frozen = True
+        (tmp_path / "agent_0").mkdir()
+
+        with pytest.raises(FileNotFoundError, match=r"missing members .*1"):
+            ensemble.load_checkpoint(str(tmp_path))
+        assert first.load_calls == []
+
     def test_topology_transition_rejects_short_actions_before_dispatch(self) -> None:
         a = RecordingUnit("a")
         b = RecordingUnit("b")

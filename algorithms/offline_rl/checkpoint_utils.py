@@ -28,6 +28,14 @@ from typing import Any
 import torch
 
 
+def require_training_objective(saved: dict, expected: dict) -> None:
+    if saved.get("training_objective") != expected:
+        raise ValueError(
+            "Existing fit uses a different or unrecorded training objective. "
+            "Use a fresh output directory or force a new fit."
+        )
+
+
 def _tmp_for(path: Path) -> Path:
     """Return the scratch path used by atomic writes for ``path``."""
     return path.with_suffix(path.suffix + ".tmp")

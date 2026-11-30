@@ -341,3 +341,11 @@ def test_cc_does_not_mix_final_bc_teacher_action_into_ppo_rollout() -> None:
 
     assert agent._bc_pretrain_done is True
     assert agent.rollout_buffer._ptr == 0
+
+
+def test_deterministic_decision_never_collects_bc_examples():
+    agent = _attached_cc()
+    agent._bc_pretrain_done = False
+    agent.predict([np.zeros(len(_CC_LEVEL1_FEATURES), dtype=np.float32)], deterministic=True)
+    assert not agent._bc_contexts
+    assert not agent._bc_pretrain_done

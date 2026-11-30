@@ -495,3 +495,30 @@ def test_cql_all_groups_force_defaults_to_false(monkeypatch, tmp_path):
     assert captured_force == [False], (
         f"force default must be False; got {captured_force}"
     )
+
+
+def test_conservative_penalty_differentiates_sampled_actions():
+    from algorithms.offline_rl.cql_entity_trainer import cql_conservative_loss
+
+    class Critic(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(0.7))
+
+        def forward(self, obs, action):
+            return self.weight * action[:, 0]
+
+    critic = Critic()
+    obs = torch.zeros(2, 1)
+    actions = torch.tensor([[-0.8], [0.2]])
+    sampled = torch.rand(2, 10, generator=torch.Generator().manual_seed(7)) * 2 - 1
+    expected = (torch.logsumexp(0.7 * sampled, 1) - 0.7 * actions[:, 0]).mean()
+    expected_grad = ((0.7 * sampled).softmax(1) * sampled).sum(1).mean() - actions.mean()
+
+    penalty = cql_conservative_loss(
+        critic, obs, actions, n_random=10, device=obs.device,
+        rng_gen=torch.Generator().manual_seed(7),
+    )
+    penalty.backward()
+    torch.testing.assert_close(penalty.detach(), expected)
+    torch.testing.assert_close(critic.weight.grad, expected_grad)

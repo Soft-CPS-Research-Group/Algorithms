@@ -1,0 +1,259 @@
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: research_methods
+  run_name: Monteiro standalone matd3
+simulator:
+  dataset_name: citylearn_three_phase_electrical_service_demo_15min_parquet
+  dataset_path: /data/datasets/citylearn_three_phase_electrical_service_demo_15min_parquet/schema.json
+  central_agent: false
+  interface: entity
+  topology_mode: static
+  entity_encoding:
+    enabled: true
+    normalization: minmax_space
+    profile: maddpg_v4_operational
+    clip: true
+  reward_function: CCRewardLevel1
+  export:
+    mode: end
+    export_kpis_on_episode_end: true
+    kpis_final_episode_only: true
+    timeseries_final_episode_only: true
+    final_episode_only: true
+  simulation_start_time_step: 0
+  simulation_end_time_step: 35039
+  episode_time_steps: 35040
+  community_market:
+    enabled: true
+    local_price_ratio_to_grid_import: 0.8
+    intra_community_sell_ratio: 0.8
+    grid_export_price: 0.0
+  reward_function_kwargs:
+    cost_aggregation: community_settled
+    community_local_price_ratio: 0.8
+    community_grid_export_price: 0.0
+    w_cost: 1.0
+    w_peak: 0.15
+    w_ramp: 0.15
+    w_export: 0.02
+    w_violation: 2.0
+    target_import: 5.728705388028175
+    reference_cost: 1.526936944946647
+    reference_peak: 11.614026761269214
+    reference_ramping: 1.7581765375565737
+    reference_export: 4.545535570383072
+    reference_violation: 1.0
+training:
+  seed: 123
+  episodes: 0
+  steps_between_training_updates: 1
+  target_update_interval: 2
+evaluation:
+  episodes: 1
+checkpointing:
+  resume_training: true
+  checkpoint_local_path: /data/models/monteiro/matd3/latest_checkpoint.pth
+pipeline:
+- algorithm: MATD3
+  frozen: true
+  hyperparameters:
+    gamma: 0.99875
+  networks:
+    actor:
+      class_name: Actor
+      layers:
+      - 1024
+      - 512
+      - 256
+      lr: 0.0001
+    critic:
+      class_name: LateFusionCritic
+      layers:
+      - 1024
+      - 512
+      - 256
+      lr: 0.0005
+      state_layers:
+      - 1024
+      - 512
+      action_layers:
+      - 256
+      joint_layers:
+      - 512
+      - 256
+  replay_buffer:
+    class_name: RewardWeightedMultiAgentReplayBuffer
+    capacity: 300000
+    batch_size: 256
+    priority_fraction: 0.35
+    priority_alpha: 0.6
+    priority_epsilon: 0.001
+    priority_mode: negative_reward
+    priority_max: 50.0
+    behavior_action_priority_weight: 0.0
+    behavior_action_priority_mode: positive
+    behavior_action_priority_scope: all
+    observation_event_priority_weight: 8.0
+    observation_event_priority_mode: ev_pv_price_peak
+  exploration:
+    strategy: GaussianNoise
+    params:
+      actor_action_l2_penalty: 0.0
+      actor_action_saturation_penalty: 0.01
+      actor_action_saturation_threshold: 0.85
+      actor_auxiliary_hidden_layers: []
+      actor_auxiliary_loss_weight: 0.0
+      actor_community_context_enabled: true
+      actor_community_context_features:
+      - community_net_power
+      - community_import_power
+      - community_export_power
+      - community_pv_power
+      - community_headroom
+      - community_export_headroom
+      - storage_soc_mean
+      actor_deferrable_behavior_cloning_multiplier: 0.0
+      actor_ev_behavior_cloning_multiplier: 0.0
+      actor_ev_behavior_cloning_positive_target_power: 1.0
+      actor_ev_behavior_cloning_positive_target_weight: 1.0
+      actor_ev_behavior_cloning_zero_target_threshold: 0.05
+      actor_ev_behavior_cloning_zero_target_weight: 7.0
+      actor_ev_v2g_action_l2_penalty: 0.0
+      actor_ev_v2g_action_mass_penalty: 0.0
+      actor_frame_stack_steps: 4
+      actor_policy_loss_normalization: true
+      actor_policy_loss_normalization_epsilon: 0.001
+      actor_policy_loss_normalization_max_scale: 80.0
+      actor_policy_loss_warmup_start_step: 1024
+      actor_policy_loss_warmup_steps: 8192
+      actor_policy_loss_warmup_weight: 0.05
+      actor_policy_loss_weight: 0.18
+      actor_residual_delta_l2_penalty: 0.00025
+      actor_storage_action_l2_penalty: 0.001
+      actor_storage_behavior_cloning_multiplier: 1.0
+      actor_storage_smoothness_deadband: 0.02
+      actor_storage_smoothness_l2_penalty: 0.0015
+      actor_update_interval: 2
+      bias: 0.0
+      critic_action_input_mode: final_base_delta_normalized
+      critic_huber_beta: 1.0
+      critic_loss: huber
+      critic_target_clip_abs: 25.0
+      critic_team_reward_mix: 1.0
+      critic_update_mode: joint_mean
+      decay: 0.999875
+      deferrable_on_probability: 0.2
+      deferrable_trigger_threshold: 0.5
+      end_initial_exploration_time_step: 1024
+      ev_negative_exploration_noise_multiplier: 0.1
+      gamma: 0.99875
+      initial_exploration_strategy: policy
+      initial_exploration_training_start_step: 256
+      local_action_safety_allow_discretionary_deferrable_start: false
+      local_action_safety_enabled: false
+      local_action_safety_ev_minimum_mode: deadline_feasible
+      local_action_safety_fail_on_infeasible: false
+      local_action_safety_headroom_reserve_kw: 0.0
+      local_action_safety_protect_deferrable_must_start: false
+      local_action_safety_protect_ev_minimum: false
+      local_action_safety_protect_ev_service_target: false
+      local_action_safety_runtime_only_export: true
+      local_price_conditioning_enabled: true
+      local_price_forecast_mode: real_unmodified
+      min_sigma: 0.01
+      n_step_gamma: 0.99875
+      n_step_priority_aggregation: max
+      n_step_returns: 32
+      noise_clip: 0.15
+      noop_actor_initialization: true
+      noop_actor_initialization_epsilon: 0.05
+      noop_noise_scale: 0.0
+      random_exploration_steps: 1024
+      residual_action_final_scale: 0.65
+      residual_action_growth_steps: 12288
+      residual_action_scale: 0.02
+      residual_action_start_step: 0
+      residual_building_gain_multipliers: {}
+      residual_deferrable_action_scale_multiplier: 0.0
+      residual_ev_action_scale_multiplier: 0.0
+      residual_policy_enabled: true
+      residual_policy_runtime_only_export: true
+      residual_storage_action_scale_multiplier: 0.95
+      reward_normalization: true
+      reward_normalization_clip: 30.0
+      reward_normalization_epsilon: 1.0e-08
+      sigma: 0.08
+      signal_aware_actor_obs: false
+      signal_aware_base: false
+      storage_exploration_noise_multiplier: 1.0
+      target_policy_noise: 0.05
+      target_policy_noise_clip: 0.1
+      target_policy_smoothing: true
+      tau: 0.001
+      train_during_initial_exploration: true
+      use_amp: false
+      warm_start_policy: SignalAwareRBCCommunity
+      warm_start_policy_deterministic: true
+      warm_start_policy_hyperparameters:
+        seed: null
+        pv_charge_threshold: 0.0
+        flexibility_hours: 3.0
+        emergency_hours: 1.0
+        pv_preferred_charge_rate: 0.6
+        flex_trickle_charge: 0.0
+        min_charge_rate: 0.0
+        emergency_charge_rate: 1.0
+        energy_epsilon: 0.001
+        default_capacity_kwh: 60.0
+        non_flexible_chargers: []
+        control_storage: true
+        control_evs: true
+        control_deferrables: true
+        allow_v2g: true
+        deferrable_start_action: 1.0
+        deferrable_urgency_threshold: 0.75
+        deferrable_slack_threshold: 0.25
+        deferrable_priority_threshold: 0.5
+        deferrable_safety_margin_steps: 1.0
+        storage_min_soc: 0.2
+        storage_max_soc: 0.9
+        storage_target_soc: 0.5
+        storage_charge_rate: 0.35
+        storage_discharge_rate: 0.35
+        price_charge_rate: 0.6
+        price_discharge_rate: 0.45
+        pv_charge_rate: 0.75
+        peak_discharge_rate: 0.65
+        storage_price_charge_soc_ceiling: 0.9
+        storage_price_discharge_soc_floor: 0.2
+        storage_peak_discharge_soc_floor: 0.2
+        normal_storage_discharge_import_threshold_kw: 0.25
+        storage_discharge_import_threshold_kw: 0.25
+        ev_normal_charge_rate: 1.0
+        ev_normal_target_soc: 1.0
+        ev_price_charge_rate: 0.7
+        ev_pv_charge_rate: 0.85
+        ev_v2g_discharge_rate: 0.18
+        ev_community_charge_rate: 0.85
+        community_v2g_discharge_rate: 0.3
+        community_storage_charge_rate: 0.75
+        community_storage_discharge_rate: 0.65
+        community_surplus_charge_soc_ceiling: 0.9
+        community_surplus_threshold_kw: 0.25
+        community_import_threshold_kw: 7.0
+        community_local_price_ratio: 0.8
+        community_grid_export_price: 0.0
+        pv_surplus_threshold_kw: 0.25
+        import_peak_threshold_kw: 7.0
+        low_headroom_threshold_kw: 2.0
+        ev_v2g_reserve_soc: 0.0
+        ev_service_margin_rate: 0.05
+        ev_service_floor_rate: 0.25
+        ev_service_lookahead_hours: 4.0
+        ev_service_target_soc: 0.0
+        ev_deadline_buffer_hours: 0.25
+        ev_v2g_min_departure_hours: 2.0
+        ev_v2g_service_margin_soc: 0.02
+      warm_start_policy_noise_scale: 0.0
+      warm_start_policy_phaseout_mode: blend
+      warm_start_policy_phaseout_steps: 8192

@@ -10,8 +10,10 @@ class OnPolicyLearner:
         self.settings = settings
         self.rollout = []
         value_modules = [network.value]
+        if hasattr(network, "state"):
+            value_modules.append(network.state)
         if hasattr(network, "central"):
-            value_modules.extend((network.state, network.central))
+            value_modules.append(network.central)
         value_params = [p for module in value_modules for p in module.parameters()]
         value_ids = {id(p) for p in value_params}
         self.optimizer = torch.optim.Adam(
@@ -30,7 +32,21 @@ class OnPolicyLearner:
         settings = self.settings
         samples = []
         trace = {}
+        community_trace = 0.0
         for frame, reward, future, terminal, boundary in reversed(self.rollout):
+            if self.network.family == "PaddedMAPPO":
+                # The pooled critic has one community value, repeated across
+                # sites. A site leaving never terminates the community return.
+                baseline = frame["value"]
+                current = baseline[0] if len(baseline) else 0.0
+                next_value = next(iter(future.values()), 0.0)
+                delta = reward + gamma * (not terminal) * next_value - current
+                tail = 0.0 if boundary else community_trace
+                community_trace = delta + gamma * settings.gae_lambda * tail
+                if len(baseline):
+                    advantage = community_trace.expand_as(baseline)
+                    samples.append((frame, advantage, baseline + advantage))
+                continue
             next_trace = {}
             for i, site in enumerate(frame["sites"]):
                 old = frame["value"][i]

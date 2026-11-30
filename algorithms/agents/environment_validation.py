@@ -7,6 +7,70 @@ def validate_transformer_maddpg(stage, wrapper):
         raise ValueError("TransformerMADDPG requires uniform, nonzero action dimensions")
 
 
+def validate_coordinator_members(stage, wrapper):
+    # The common ensemble gives each replica exactly one member.
+    actual = 1 if stage.get("count", 1) > 1 else len(wrapper.action_dimension)
+    configured = stage["hyperparameters"]["num_buildings"]
+    if configured != actual:
+        raise ValueError(
+            f"{stage['algorithm']} configures num_buildings={configured}, "
+            f"but receives {actual} members. Set num_buildings for this dataset."
+        )
+
+
+def validate_transformer_layout(stage, wrapper):
+    from algorithms.transformer_shared.entity_token_layout import EntityTokenLayoutBuilder
+    from utils.entity_tokenizer_schema import load_entity_tokenizer_config
+
+    config = load_entity_tokenizer_config(stage["tokenizer_config_path"])
+    builder = EntityTokenLayoutBuilder(config)
+    member_names = wrapper._resolve_building_names() or []
+    for index, (observations, actions) in enumerate(
+        zip(wrapper.observation_names, wrapper.action_names, strict=True)
+    ):
+        member = member_names[index] if index < len(member_names) else f"building_{index}"
+        builder.build(member, observations, actions)
+
+
+def validate_offline_cohort(stage, wrapper):
+    from pathlib import Path
+
+    from algorithms.offline_rl.entity_dataset import (
+        member_training_groups,
+        select_entity_seed_files,
+        validate_collection_contract,
+    )
+
+    training = stage["hyperparameters"].get("offline_training")
+    if training:
+        source = Path(training["dataset_path"]).expanduser()
+        simulator = getattr(wrapper, "config", {}).get("simulator", {})
+        validate_collection_contract(
+            source, training.get("collection_contract"), simulator.get("dataset_path")
+        )
+        files = select_entity_seed_files(
+            source,
+            training.get("train_data_seeds"),
+            training.get("val_seeds"),
+        )
+        if training.get("policy_scope") == "member":
+            from algorithms.runtime.simulator import _resolve_agent_observation_dimensions
+
+            groups = member_training_groups(files)
+            available = {
+                (group["building_id"], group["obs_dim"], group["action_dim"]) for group in groups
+            }
+            live = zip(
+                wrapper._resolve_building_names() or (),
+                _resolve_agent_observation_dimensions(wrapper, stage["algorithm"]),
+                wrapper.action_dimension,
+                strict=True,
+            )
+            missing = {key for key in live if key[2] > 0} - available
+            if missing:
+                raise ValueError(f"No per-member training data for {sorted(missing)}")
+
+
 def validate_timarl(stage, wrapper):
     from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
 

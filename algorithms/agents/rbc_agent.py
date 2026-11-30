@@ -96,6 +96,8 @@ class RulePolicyBase(BaseAgent):
 
         dataset_path = Path(config.get("simulator", {}).get("dataset_path", ""))
         self._dataset_path = dataset_path
+        self._missing_observation_value = -9999.0
+        self._applied_inventory = ()
         self._dataset_info = (
             self._load_dataset_info(dataset_path) if dataset_path.is_file() else None
         )
@@ -122,7 +124,13 @@ class RulePolicyBase(BaseAgent):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         self._obs_index = [
-            {name: idx for idx, name in enumerate(names)} for names in observation_names
+            {
+                name: idx
+                for idx, name in enumerate(names)
+                if not getattr(self, "_charger_observations_only", False)
+                or ("::connected_ev::" not in name and "::incoming_ev::" not in name)
+            }
+            for names in observation_names
         ]
         self._action_labels = [list(names) for names in action_names]
 
@@ -137,6 +145,10 @@ class RulePolicyBase(BaseAgent):
             self._action_bounds.append({"low": low, "high": high})
 
         if metadata:
+            applied = tuple(metadata.get("applied_topology_changes") or ())
+            if applied != self._applied_inventory and self._dataset_path.is_file():
+                self._dataset_info = self._load_dataset_info(self._dataset_path, applied)
+                self._applied_inventory = applied
             seconds = metadata.get("seconds_per_time_step")
             if seconds:
                 try:
@@ -1123,6 +1135,14 @@ class RulePolicyBase(BaseAgent):
             else:
                 candidates.append(f"{entity_prefix}{feature}")
 
+        if getattr(self, "_charger_observations_only", False):
+            # Nested EV contexts come from the raw vehicle table. Generic
+            # aliases may refer to the first of several connectors.
+            for name in candidates:
+                if "::connected_ev::" not in name and name in obs_map:
+                    return self._get_value(obs, obs_map, name, default=default)
+            return default
+
         if charger_id:
             if feature in {"connected_state", "incoming_state"}:
                 candidates.append(f"electric_vehicle_charger_{charger_id}_{feature}")
@@ -1159,6 +1179,8 @@ class RulePolicyBase(BaseAgent):
                 if not math.isnan(value) and value >= 0.0:
                     return value * self.step_hours
 
+        if getattr(self, "_charger_observations_only", False):
+            return default
         if charger_id:
             value = self._get_ev_value(
                 obs,
@@ -1336,7 +1358,7 @@ class RulePolicyBase(BaseAgent):
             pass
         return float(value)
 
-    def _load_dataset_info(self, dataset_path: Path) -> Optional[Dict[str, Any]]:
+    def _load_dataset_info(self, dataset_path: Path, applied=()) -> Optional[Dict[str, Any]]:
         if not dataset_path.exists():
             return None
 
@@ -1350,6 +1372,13 @@ class RulePolicyBase(BaseAgent):
                 schema, {"electrical_service_overrides_path": override_path}
             )
 
+        self._missing_observation_value = float(
+            (schema.get("robustness") or {}).get("missing_replacement_value", -9999.0)
+        )
+        if applied:
+            from algorithms.comparators.mpc_inventory import current_declarations
+
+            schema = {**schema, "buildings": current_declarations(schema, applied)}
         building_order = list(schema.get("buildings", {}).keys())
         charger_info: Dict[str, List[ChargerInfo]] = {name: [] for name in building_order}
         storage_info: Dict[str, StorageInfo] = {}
@@ -1416,7 +1445,10 @@ class RulePolicyBase(BaseAgent):
                 charger_to_building[charger_id] = building_name
 
         root_dir = dataset_path.parent
-        for ev_name, ev_def in schema.get("electric_vehicles_def", {}).items():
+        ev_models = schema.get("electric_vehicles_def", {})
+        if getattr(self, "_charger_observations_only", False):
+            ev_models = {}
+        for ev_name, ev_def in ev_models.items():
             battery_attrs = (ev_def.get("battery", {}) or {}).get("attributes", {})
             capacity = float(battery_attrs.get("capacity", self.default_capacity))
             csv_file = ev_def.get("energy_simulation")
