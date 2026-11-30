@@ -33,6 +33,8 @@ Usage example
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from functools import cache, partial
 from pathlib import Path
@@ -53,6 +55,7 @@ from algorithms.offline_rl.entity_schema import (
 )
 
 try:
+    import pyarrow.dataset as arrow_dataset
     import pyarrow.parquet as pq
     import pandas as pd
 except ImportError as e:  # pragma: no cover
@@ -125,7 +128,7 @@ class EntityOfflineDataset(Dataset):
     next_obs:
         Float32 tensor ``(N, obs_dim)``.
     dones:
-        Float32 tensor ``(N,)``.  1.0 if terminal OR truncated.
+        Float32 tensor ``(N,)``.  1.0 on termination. A time-limit truncation still bootstraps.
     """
 
     def __init__(
@@ -179,6 +182,7 @@ def _discover_group_cols_from_schema(
     *,
     obs_dim: int,
     action_dim: int,
+    building_id: Optional[str] = None,
 ) -> Tuple[List[str], List[str]]:
     """Identify the named cohort even when its members are in later row groups."""
     for path in parquet_files:
@@ -187,8 +191,11 @@ def _discover_group_cols_from_schema(
         features = sorted(c for c in columns if c.startswith(OBS_PREFIX))
         actions = sorted(c for c in columns if c.startswith(ACTION_PREFIX))
         for index in range(parquet.num_row_groups):
-            dims = parquet.read_row_group(index, columns=["obs_dim", "action_dim"]).to_pandas()
+            keys = ["obs_dim", "action_dim"] + (["building_id"] if building_id is not None else [])
+            dims = parquet.read_row_group(index, columns=keys).to_pandas()
             matching = (dims["obs_dim"] == obs_dim) & (dims["action_dim"] == action_dim)
+            if building_id is not None:
+                matching &= dims["building_id"].eq(building_id)
             if not matching.any():
                 continue
             frame = parquet.read_row_group(index, columns=features + actions).to_pandas()
@@ -208,12 +215,40 @@ CohortSplit = Tuple[EntityOfflineDataset, EntityOfflineDataset, AgentGroupSpec, 
 def cohort_dataset_loader(
     data_dir: Path, obs_dim: int, action_dim: int,
     train_data_seeds: Optional[Sequence[int]], val_seeds: Optional[Sequence[int]],
+    building_id: Optional[str] = None, time_limits: dict[int, int] | None = None,
 ) -> Callable[[], CohortSplit]:
     """Read and standardise once per cohort, on the first optimiser seed that needs it."""
     return cache(partial(
         load_entity_dataset, data_dir, obs_dim=obs_dim, action_dim=action_dim,
-        train_data_seeds=train_data_seeds, val_seeds=val_seeds, standardise=True,
+        train_data_seeds=train_data_seeds, val_seeds=val_seeds, standardise=True, building_id=building_id, time_limits=time_limits,
     ))
+
+
+def _file_seed(path: Path) -> int:
+    # Core-30 splits a seed by collection policy and time window.
+    seed = path.stem.split("_", 2)[1]
+    if not seed.isdecimal():
+        raise ValueError(f"Expected seed_<number>[_<shard>].parquet, got {path.name}")
+    return int(seed)
+
+
+def validate_collection_contract(data_dir: Path, expected: dict | None, schema_path=None) -> None:
+    if not expected:
+        return
+    path = data_dir / "manifest.json"
+    if not path.is_file():
+        raise ValueError(f"Missing collection manifest for the requested protocol: {path}")
+    actual = json.loads(path.read_text())
+    # Earlier manifests identify the schema by digest but omit its time resolution.
+    if "seconds_per_time_step" not in actual and schema_path and Path(schema_path).is_file():
+        source = Path(schema_path).read_bytes()
+        if hashlib.sha256(source).hexdigest()[:16] == actual.get("schema_hash"):
+            actual["seconds_per_time_step"] = json.loads(source).get("seconds_per_time_step", 3600)
+    for key, value in expected.items():
+        if actual.get(key) != value:
+            raise ValueError(
+                f"Collection {path} declares {key}={actual.get(key)!r}, expected {value!r}"
+            )
 
 
 def select_entity_seed_files(
@@ -226,18 +261,37 @@ def select_entity_seed_files(
     if not parquet_files:
         raise FileNotFoundError(f"No seed_*.parquet files found in {data_dir}")
 
-    files_by_seed = {int(path.stem.removeprefix("seed_")): path for path in parquet_files}
-    if val_seeds and set(val_seeds).difference(files_by_seed):
+    available = {_file_seed(path) for path in parquet_files}
+    if val_seeds and set(val_seeds).difference(available):
         raise ValueError("Missing parquet for a requested validation seed")
     if train_data_seeds is not None:
         if not train_data_seeds or not val_seeds or set(train_data_seeds).intersection(val_seeds):
             raise ValueError("Explicit training and validation seeds must be disjoint and nonempty")
         selected = set(train_data_seeds).union(val_seeds)
-        if selected.difference(files_by_seed):
-            raise ValueError(f"Missing seed parquets: {sorted(selected.difference(files_by_seed))}")
-        parquet_files = [files_by_seed[seed] for seed in sorted(selected)]
+        if selected.difference(available):
+            raise ValueError(f"Missing seed parquets: {sorted(selected.difference(available))}")
+        parquet_files = [path for path in parquet_files if _file_seed(path) in selected]
 
     return parquet_files
+
+
+def member_training_groups(files: Sequence[Path]) -> list[dict]:
+    """Discover stable member IDs from collection records, independently of row order."""
+    groups = {}
+    for path in files:
+        table = pq.ParquetFile(path)
+        if "building_id" not in table.schema_arrow.names:
+            raise ValueError(f"Per-member training requires a building_id column in {path}")
+        keys = table.read(columns=["building_id", "obs_dim", "action_dim"]).to_pandas().drop_duplicates()
+        for member, obs, act in keys.itertuples(index=False, name=None):
+            if not isinstance(member, str) or not member:
+                raise ValueError(f"Missing building_id in {path}")
+            if act > 0 and groups.setdefault(member, (int(obs), int(act))) != (obs, act):
+                raise ValueError(f"Inconsistent dimensions for member {member} in {path}")
+    if not groups:
+        raise ValueError("No controllable members in the offline dataset")
+    return [dict(building_id=member, obs_dim=obs, action_dim=act)
+            for member, (obs, act) in sorted(groups.items())]
 
 
 def load_entity_dataset(
@@ -247,6 +301,8 @@ def load_entity_dataset(
     action_dim: int,
     val_seeds: Optional[Sequence[int]] = None,
     train_data_seeds: Optional[Sequence[int]] = None,
+    building_id: Optional[str] = None,
+    time_limits: dict[int, int] | None = None,
     reward_scale: float = 1.0,
     standardise: bool = True,
     device: str = "cpu",
@@ -272,112 +328,107 @@ def load_entity_dataset(
     """
     parquet_files = select_entity_seed_files(Path(data_dir), train_data_seeds, val_seeds)
 
-    # A dimensional match is insufficient when different seeds have different devices.
-    cohort_columns = None
-    dfs = []
-    all_seeds = [int(path.stem.removeprefix("seed_")) for path in parquet_files]
-    filters = [("obs_dim", "=", obs_dim), ("action_dim", "=", action_dim)]
-    for seed, path in zip(all_seeds, parquet_files):
-        size = pq.read_table(path, columns=["obs_dim"], filters=filters).num_rows
+    selection = (arrow_dataset.field("obs_dim") == obs_dim) & (arrow_dataset.field("action_dim") == action_dim)
+    if building_id is not None:
+        selection &= arrow_dataset.field("building_id") == building_id
+
+    # Count by file before allocating either partition. Multiple shards can belong
+    # to one seed, and some seeds contain no rows for this particular layout.
+    sources = []
+    for path in parquet_files:
+        dataset = arrow_dataset.dataset(path, format="parquet")
+        rows = dataset.count_rows(filter=selection)
+        if rows:
+            sources.append((path, _file_seed(path), dataset, rows))
+    found_seeds = {seed for _, seed, _, _ in sources}
+    missing = (set(train_data_seeds or ()) | set(val_seeds or ())) - found_seeds
+    if missing:
+        raise ValueError(f"No rows for group ({obs_dim}, {action_dim}), member {building_id}, seeds {sorted(missing)}")
+    if not sources:
+        raise ValueError(f"No rows for group ({obs_dim}, {action_dim}) in {data_dir}")
+
+    held_out = {max(found_seeds)} if val_seeds is None else set(val_seeds)
+    sizes = {"train": 0, "validation": 0}
+    for _, seed, _, rows in sources:
+        sizes["validation" if seed in held_out else "train"] += rows
+    for partition, size in sizes.items():
         if not size:
-            if train_data_seeds is not None or seed in (val_seeds or []):
-                raise ValueError(f"No rows for group ({obs_dim}, {action_dim}) in {path}")
-            continue
-        columns = _discover_group_cols_from_schema([path], obs_dim=obs_dim, action_dim=action_dim)
+            raise ValueError(f"{partition.capitalize()} split is empty. Validation seeds={sorted(held_out)}")
+
+    # Column-major arrays preserve the earlier pandas/NumPy feature reductions.
+    # Only one Arrow batch and the two final float32 partitions need to be resident.
+    arrays = {
+        partition: (
+            np.empty((n, obs_dim), dtype=np.float32, order="F"),
+            np.empty((n, action_dim), dtype=np.float32, order="F"),
+            np.empty(n, dtype=np.float32),
+            np.empty((n, obs_dim), dtype=np.float32, order="F"),
+            np.empty(n, dtype=np.float32),
+        )
+        for partition, n in sizes.items()
+    }
+    positions = dict.fromkeys(sizes, 0)
+    cohort_columns = None
+    for path, seed, dataset, rows in sources:
+        columns = _discover_group_cols_from_schema([path], obs_dim=obs_dim, action_dim=action_dim, building_id=building_id)
         if cohort_columns is not None and columns != cohort_columns:
             raise ValueError(f"Named cohort layout differs in {path}")
         cohort_columns = columns
         obs_cols, act_cols = columns
-        next_obs_cols = [NEXT_OBS_PREFIX + c[len(OBS_PREFIX):] for c in obs_cols]
+        next_cols = [NEXT_OBS_PREFIX + c[len(OBS_PREFIX):] for c in obs_cols]
+        horizon = (time_limits or {}).get(seed)
         meta = ["seed", "reward", "terminated", "truncated"]
-        frame = pq.read_table(path, columns=meta + obs_cols + act_cols + next_obs_cols,
-                              filters=filters).to_pandas()
-        if not frame["seed"].eq(seed).all():
-            raise ValueError(f"Transition seed differs from parquet filename: {path}")
-        dfs.append(frame)
+        if horizon is not None:
+            meta.append("timestep")
+        partition = "validation" if seed in held_out else "train"
+        obs, actions, rewards, next_obs, dones = arrays[partition]
+        start = positions[partition]
+        expected_end = start + rows
+        for batch in dataset.to_batches(
+            columns=meta + obs_cols + act_cols + next_cols,
+            filter=selection, batch_size=4096, batch_readahead=1, fragment_readahead=1,
+        ):
+            if not batch.num_rows:
+                continue
+            frame = batch.to_pandas()
+            if not frame["seed"].eq(seed).all():
+                raise ValueError(f"Transition seed differs from parquet filename: {path}")
+            if horizon is not None:
+                # A recorded window cutoff bootstraps from its last observation.
+                cutoff = frame["timestep"].eq(horizon - 1)
+                if not frame["timestep"].between(0, horizon - 1).all():
+                    raise ValueError(f"{path} does not match the declared {horizon}-transition window")
+                if frame.loc[cutoff, next_cols].isna().all(axis=1).any():
+                    raise ValueError(f"Missing next observation at the time limit in {path}")
+                frame.loc[cutoff, "terminated"] = 0
+            end = start + len(frame)
+            if end > expected_end:
+                raise ValueError(f"Transition row count changed while reading {path}")
+            # Absent entity features and actions are recorded as NaN.
+            obs[start:end] = frame[obs_cols].fillna(0.0).to_numpy(dtype=np.float32)
+            next_obs[start:end] = frame[next_cols].fillna(0.0).to_numpy(dtype=np.float32)
+            actions[start:end] = frame[act_cols].fillna(0.0).to_numpy(dtype=np.float32)
+            rewards[start:end] = frame["reward"].to_numpy(dtype=np.float32) * float(reward_scale)
+            dones[start:end] = frame["terminated"].to_numpy(dtype=np.float32)
+            start = end
+        if start != expected_end:
+            raise ValueError(f"Transition row count changed while reading {path}")
+        positions[partition] = start
 
-    if not dfs:
-        raise ValueError(f"No rows for group ({obs_dim}, {action_dim}) in {data_dir}")
-    combined = pd.concat(dfs, ignore_index=True)
     obs_names = [obs_name_from_col(c) for c in obs_cols]
-    action_names = [action_name_from_col(c) for c in act_cols]
     spec = AgentGroupSpec(
-        obs_dim=obs_dim,
-        action_dim=action_dim,
-        obs_names=obs_names,
-        action_names=action_names,
+        obs_dim=obs_dim, action_dim=action_dim, obs_names=obs_names,
+        action_names=[action_name_from_col(c) for c in act_cols],
     )
-
-    # Train / val split by seed
-    if val_seeds is None:
-        val_seeds_list = [int(combined["seed"].max())]
-    else:
-        val_seeds_list = list(val_seeds)
-
-    train_mask = ~combined["seed"].isin(val_seeds_list)
-    val_mask = combined["seed"].isin(val_seeds_list)
-
-    if not train_mask.any():
-        raise ValueError(f"Training split is empty. val_seeds={val_seeds_list}, all_seeds={all_seeds}")
-    if not val_mask.any():
-        raise ValueError(f"Validation split is empty. val_seeds={val_seeds_list}, all_seeds={all_seeds}")
-
-    train_df = combined[train_mask].reset_index(drop=True)
-    val_df = combined[val_mask].reset_index(drop=True)
-
-    # Extract arrays — fill NaN with 0.
-    # Entity observations are sparse: features absent in a given timestep
-    # (e.g. EV charger when no EV is present) are stored as NaN in the wide
-    # parquet.  Zero-filling is semantically correct: "feature absent → 0".
-    # The same applies to EV-charger action columns (NaN → no-charge = 0).
-    def _to_array(df, cols):
-        return df[cols].fillna(0.0).to_numpy(dtype=np.float32)
-
-    train_obs = _to_array(train_df, obs_cols)
-    train_acts = _to_array(train_df, act_cols)
-    train_rewards = train_df["reward"].to_numpy(dtype=np.float32) * float(reward_scale)
-    train_next_obs = _to_array(train_df, next_obs_cols)
-    train_dones = np.maximum(
-        train_df["terminated"].to_numpy(dtype=np.float32),
-        train_df["truncated"].to_numpy(dtype=np.float32),
-    )
-
-    val_obs = _to_array(val_df, obs_cols)
-    val_acts = _to_array(val_df, act_cols)
-    val_rewards = val_df["reward"].to_numpy(dtype=np.float32) * float(reward_scale)
-    val_next_obs = _to_array(val_df, next_obs_cols)
-    val_dones = np.maximum(
-        val_df["terminated"].to_numpy(dtype=np.float32),
-        val_df["truncated"].to_numpy(dtype=np.float32),
-    )
-
-    # Observation standardisation (fit on train only)
-    standardiser = ObservationStandardiser.fit(
-        np.zeros((1, obs_dim), dtype=np.float32),
-        feature_names=obs_names,
-    )
-    if standardise:
-        standardiser = ObservationStandardiser.fit(train_obs, feature_names=obs_names)
-        train_obs = standardiser.transform(train_obs)
-        val_obs = standardiser.transform(val_obs)
-        train_next_obs = standardiser.transform(train_next_obs)
-        val_next_obs = standardiser.transform(val_next_obs)
-
-    def _mk(arr) -> torch.Tensor:
-        return torch.from_numpy(arr).to(device)
-
-    train_ds = EntityOfflineDataset(
-        obs=_mk(train_obs),
-        actions=_mk(train_acts),
-        rewards=_mk(train_rewards),
-        next_obs=_mk(train_next_obs),
-        dones=_mk(train_dones),
-    )
-    val_ds = EntityOfflineDataset(
-        obs=_mk(val_obs),
-        actions=_mk(val_acts),
-        rewards=_mk(val_rewards),
-        next_obs=_mk(val_next_obs),
-        dones=_mk(val_dones),
-    )
-    return train_ds, val_ds, spec, standardiser
+    fit_obs = arrays["train"][0] if standardise else np.zeros((1, obs_dim), dtype=np.float32)
+    standardiser = ObservationStandardiser.fit(fit_obs, feature_names=obs_names)
+    splits = []
+    for obs, actions, rewards, next_obs, dones in arrays.values():
+        if standardise:
+            for features in (obs, next_obs):
+                features -= standardiser.mean
+                features /= standardiser.std
+        splits.append(EntityOfflineDataset(*(
+            torch.from_numpy(a).to(device) for a in (obs, actions, rewards, next_obs, dones)
+        )))
+    return splits[0], splits[1], spec, standardiser

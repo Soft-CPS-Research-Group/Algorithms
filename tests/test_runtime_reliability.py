@@ -19,6 +19,7 @@ from algorithms.runtime.paths import _prepare_paths
 from algorithms.runtime.randomness import RandomStreams, derived_seed
 from algorithms.runtime.tracking import mlflow, tracking_session
 from utils.checkpoint_manager import CheckpointManager
+from utils.entity_adapter import EntityContractAdapter
 
 
 def base_config():
@@ -86,6 +87,87 @@ def test_clipping_is_explicit_and_reject_policy_is_supported():
         SimulationController._clip_actions(wrapper, [[2.0]])
     wrapper.config["simulator"]["action_policy"] = "clip"
     assert SimulationController._clip_actions(wrapper, [[2.0]]) == [[1.0]]
+
+
+def test_observation_caches_track_mutable_inputs_and_encoder_rebinding():
+    wrapper = SimulationController.__new__(SimulationController)
+    wrapper.model = SimpleNamespace(use_raw_observations=False)
+    wrapper._entity_interface_mode = False
+    wrapper._entity_adapter = None
+    wrapper._configure_model_observation_profiles()
+    wrapper.get_all_encoded_observations = lambda rows: [np.array(rows[0]) * 2]
+    wrapper.observation_names = [["load"]]
+    wrapper.observation_space = [None]
+    wrapper._entity_profile_adapters = {
+        "manager": SimpleNamespace(normalize_observation=lambda **kw: kw["observation"] * 3)
+    }
+    rows = [np.array([1.0])]
+    initial = wrapper._encode_observations_for_model(rows)
+    profiled = wrapper._encode_profiled_observations(rows)
+    assert wrapper._encode_observations_for_model([rows[0].copy()]) is initial
+    assert wrapper._encode_profiled_observations([rows[0].copy()]) is profiled
+    rows[0][0] = 4.0
+    assert wrapper._encode_observations_for_model(rows)[0].item() == 8.0
+    assert wrapper._encode_profiled_observations(rows)["manager"][0].item() == 12.0
+    wrapper.get_all_encoded_observations = lambda rows: [np.array(rows[0]) * 5]
+    wrapper._restore_entity_layout_state({"wrapper": {}})
+    assert wrapper._encode_observations_for_model(rows)[0].item() == 20.0
+    assert wrapper._encode_profiled_observations(rows) == {}
+
+
+@pytest.mark.parametrize("learn", [True, False])
+@pytest.mark.parametrize("successor_width", [2, 3])
+def test_transition_keeps_each_layouts_encodings(learn, successor_width):
+    wrapper = SimulationController.__new__(SimulationController)
+    raw_context, profiles, received = {}, {}, {}
+    wrapper.model = SimpleNamespace(
+        set_transition_context=lambda **values: raw_context.update(values),
+        set_profiled_transition_context=lambda **values: profiles.update(values),
+        observe_transition=lambda **values: received.update(values),
+        learn_transition=lambda transition, schedule: received.update(
+            observations=transition.observations, next_observations=transition.next_observations
+        ),
+    )
+    wrapper._entity_interface_mode = True
+    wrapper._entity_model_observations_direct = False
+    wrapper._entity_step_info = {}
+    wrapper._entity_adapter = EntityContractAdapter(
+        SimpleNamespace(), normalization_enabled=True, clip=True
+    )
+    wrapper._refresh_update_schedule = lambda: None
+    wrapper._resolve_building_names = lambda: ["home"]
+    wrapper.global_step = 0
+    wrapper.update_step = wrapper.update_target_step = wrapper.initial_exploration_done = False
+
+    def bind_layout(width, high):
+        wrapper._configure_model_observation_profiles()
+        wrapper.observation_names = [[f"load_{n}" for n in range(width)]]
+        wrapper.observation_space = [
+            SimpleNamespace(low=np.zeros(width), high=np.full(width, high))
+        ]
+        wrapper._entity_profile_adapters["manager"] = SimpleNamespace(
+            normalize_observation=lambda **kw: kw["observation"] / kw["observation_space"].high * 2
+        )
+
+    bind_layout(2, 4.0)
+    source = [np.array([1.0, 2.0])]
+    boundary = wrapper._capture_previous_layout_observations(source)
+    source[0][:] = -1.0
+    bind_layout(successor_width, 8.0)
+    successor = [np.full(successor_width, 6.0)]
+    wrapper.update(
+        source, [[0.0]], [0.0], successor, False, False, learn=learn, previous_layout=boundary
+    )
+
+    np.testing.assert_array_equal(raw_context["raw_observations"][0], [1.0, 2.0])
+    np.testing.assert_array_equal(received["observations"][0], [0.25, 0.5])
+    np.testing.assert_array_equal(received["next_observations"][0], np.full(successor_width, 0.75))
+    np.testing.assert_array_equal(
+        profiles["profiled_encoded_observations"]["manager"][0], [0.5, 1.0]
+    )
+    np.testing.assert_array_equal(
+        profiles["profiled_encoded_next_observations"]["manager"][0], np.full(successor_width, 1.5)
+    )
 
 
 def test_atomic_json_preserves_previous_record_on_nonfinite_failure(tmp_path):
@@ -317,6 +399,25 @@ def test_evaluation_freezes_dropout_and_normalizer_and_hash_tracks_actual_weight
     with torch.no_grad():
         model[0].weight.add_(1)
     assert before != policy_digest(unit)
+
+
+@pytest.mark.parametrize("torch_unit", [False, True])
+def test_evaluation_does_not_scan_serialized_export_samples(torch_unit):
+    from algorithms.runtime.evaluation import evaluation_mode, policy_digest
+
+    class Evidence(list):
+        def __iter__(self):
+            pytest.fail("A deterministic decision scanned serialized export evidence")
+
+    unit = torch.nn.Module() if torch_unit else SimpleNamespace()
+    unit.networks = [torch.nn.Sequential(torch.nn.Linear(2, 1), torch.nn.Dropout(0.5))]
+    before = policy_digest(unit)
+    unit._export_references = Evidence([{"observations": [0.2, 0.1]}])
+    unit._export_initial_state = {"outputs": Evidence([1.0])}
+    with evaluation_mode(unit):
+        assert not unit.networks[0][1].training
+    assert unit.networks[0][1].training
+    assert policy_digest(unit) == before
 
 
 def test_auxiliary_files_are_required_and_identified(tmp_path):

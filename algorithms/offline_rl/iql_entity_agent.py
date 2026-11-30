@@ -66,9 +66,13 @@ import numpy.typing as npt
 import torch
 
 from algorithms.agents.base_agent import BaseAgent
+from algorithms.offline_rl.entity_schema import policy_directory
 from algorithms.offline_rl.job_preparation import OfflineTrainingPreparation
 from algorithms.offline_rl.bc_dataset import ObservationStandardiser
 from algorithms.offline_rl.iql_networks import GaussianPolicy
+
+
+PolicyKey = tuple[int, int] | tuple[int, int, str]
 
 
 class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
@@ -83,6 +87,7 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
     # ------------------------------------------------------------------
 
     artifact_type = "iql_entity_agent"
+    supports_dynamic_topology = True
 
     def __init__(self, config: dict) -> None:
         super().__init__()
@@ -95,16 +100,20 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         device: str = str(hyp.get("device", "cpu"))
 
         self._device = torch.device(device)
-        self._policy_map: dict[tuple[int, int], GaussianPolicy] = {}
-        self._standardiser_map: dict[tuple[int, int], ObservationStandardiser] = {}
-        self._architectures: dict[tuple[int, int], dict] = {}
+        self._policy_map: dict[PolicyKey, GaussianPolicy] = {}
+        self._standardiser_map: dict[PolicyKey, ObservationStandardiser] = {}
+        self._architectures: dict[PolicyKey, dict] = {}
         self._observation_orders: List[List[int]] = []
         self._action_orders: List[List[int]] = []
 
         self._load_model_dir(model_dir, device)
+        scopes = {len(key) for key in self._policy_map}
+        if len(scopes) != 1:
+            raise ValueError("Model directory mixes shared and member-specific policies")
+        self._member_specific = scopes == {3}
 
         # Populated by attach_environment if called
-        self._member_groups: list[tuple[int, int]] | None = None
+        self._member_groups: list[PolicyKey] | None = None
 
     # ------------------------------------------------------------------
     # Model loading
@@ -143,6 +152,16 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
                 "<model_dir>/<group_key>/multi_seed_summary.json"
             )
 
+    @staticmethod
+    def _build_policy(arch):
+        return GaussianPolicy(
+            obs_dim=int(arch["obs_dim"]),
+            action_dim=int(arch["action_dim"]),
+            hidden=list(arch["hidden_layers"]),
+            dropout=float(arch.get("dropout", 0.0)),
+            log_std_init=float(arch.get("log_std_init", 0.0)),
+        )
+
     def _load_seed_dir(self, seed_dir: Path, device: str) -> None:
         arch_path = seed_dir / "architecture.json"
         policy_path = seed_dir / "policy.pt"
@@ -155,13 +174,7 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         obs_dim = int(arch["obs_dim"])
         action_dim = int(arch["action_dim"])
 
-        policy = GaussianPolicy(
-            obs_dim=obs_dim,
-            action_dim=action_dim,
-            hidden=list(arch["hidden_layers"]),
-            dropout=float(arch.get("dropout", 0.0)),
-            log_std_init=float(arch.get("log_std_init", 0.0)),
-        )
+        policy = self._build_policy(arch)
         try:
             state = torch.load(policy_path, map_location="cpu", weights_only=True)
         except TypeError:  # older PyTorch
@@ -171,12 +184,13 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
 
         standardiser = ObservationStandardiser.load(std_path)
 
-        group = (obs_dim, action_dim)
+        member = arch.get("building_id")
+        group: PolicyKey = (obs_dim, action_dim) if member is None else (obs_dim, action_dim, member)
         if group in self._policy_map:
             raise ValueError(f"Duplicate offline policy group {group}")
         if standardiser.mean.shape != (obs_dim,) or standardiser.std.shape != (obs_dim,):
             raise ValueError(f"Invalid standardiser dimensions for {group}")
-        if arch.get("obs_names", standardiser.feature_names) != standardiser.feature_names:
+        if arch.get("obs_names", arch.get("obs_feature_names", standardiser.feature_names)) != standardiser.feature_names:
             raise ValueError(f"Policy and standardiser observation order differ for {group}")
         self._architectures[group] = arch
         self._policy_map[group] = policy
@@ -196,7 +210,13 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Bind exact or typed-local feature layouts and preserve passive members."""
-        groups = [(len(obs), len(actions)) for obs, actions in zip(observation_names, action_names, strict=True)]
+        dims = [(len(obs), len(actions)) for obs, actions in zip(observation_names, action_names, strict=True)]
+        groups: list[PolicyKey] = list(dims)
+        if self._member_specific:
+            members = (metadata or {}).get("building_names") or []
+            if len(members) != len(dims) or len(set(members)) != len(members):
+                raise ValueError("Member-specific policies require a unique building name per member")
+            groups = [(obs, act, member) for (obs, act), member in zip(dims, members)]
         observation_orders, action_orders = [], []
         for i, group in enumerate(groups):
             if group[1] == 0:
@@ -216,7 +236,7 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
             if len(set(current_names)) != len(trained_names) or set(trained_names) != set(current_names):
                 raise ValueError(f"Agent {i} observation names differ from its offline dataset")
             observation_orders.append([current_names.index(name) for name in trained_names])
-            trained_actions = self._architectures[group].get("action_names") or action_names[i]
+            trained_actions = self._architectures[group].get("action_names") or self._architectures[group].get("action_feature_names") or action_names[i]
             if len(set(current_actions)) != len(trained_actions) or set(trained_actions) != set(current_actions):
                 raise ValueError(f"Agent {i} action names differ from its offline dataset")
             action_orders.append([trained_actions.index(name) for name in current_actions])
@@ -224,6 +244,13 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         self._member_groups = groups
         self._observation_orders = observation_orders
         self._action_orders = action_orders
+
+    def snapshot_topology_state(self):
+        # Rebinding replaces all three lists atomically and never mutates their contents.
+        return self._member_groups, self._observation_orders, self._action_orders
+
+    def restore_topology_state(self, snapshot):
+        self._member_groups, self._observation_orders, self._action_orders = snapshot
 
     def predict(  # type: ignore[override]
         self,
@@ -240,6 +267,8 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         for i, obs_i in enumerate(observations):
             obs_arr = np.asarray(obs_i, dtype=np.float32).reshape(-1)
             if self._member_groups is None:
+                if self._member_specific:
+                    raise ValueError("Attach named members before using member-specific policies")
                 candidates = [key for key in self._policy_map if key[0] == obs_arr.size]
                 if len(candidates) != 1:
                     raise ValueError(f"Agent {i}: obs_dim={obs_arr.size} has no unique policy; attach the named layout")
@@ -288,8 +317,8 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
 
         groups_meta: Dict[str, Any] = {}
         for group, policy in self._policy_map.items():
-            obs_dim, action_dim = group
-            group_key = f"obs{obs_dim}_act{action_dim}"
+            obs_dim, action_dim = group[:2]
+            group_key = policy_directory(*group)
             group_dir = out_root / group_key
             group_dir.mkdir(exist_ok=True)
 
@@ -308,10 +337,10 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
             }
 
         artifacts = []
-        for index, (obs_dim, action_dim) in enumerate(self._member_groups if self._member_groups is not None else sorted(self._policy_map)):
-            if action_dim == 0:
+        for index, policy_key in enumerate(self._member_groups if self._member_groups is not None else sorted(self._policy_map)):
+            if policy_key[1] == 0:
                 continue
-            group = f"obs{obs_dim}_act{action_dim}"
+            group = policy_directory(*policy_key)
             artifacts.append({
                 "agent_index": index, "path": f"{group}/policy.pt",
                 "format": "research_torch", "deployable": False,

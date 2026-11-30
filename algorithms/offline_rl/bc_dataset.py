@@ -63,16 +63,27 @@ class ObservationStandardiser:
     def fit(
         cls, obs: np.ndarray, feature_names: Sequence[str], *, eps: float = 1e-6
     ) -> "ObservationStandardiser":
-        obs = np.asarray(obs, dtype=np.float64)
+        obs = np.asarray(obs)
         if obs.ndim != 2:
             raise ValueError(f"obs must be 2-D, got shape {obs.shape}")
         if obs.shape[1] != len(feature_names):
             raise ValueError(
                 f"obs has {obs.shape[1]} features, names give {len(feature_names)}"
             )
+        # Fit each feature over all training rows with the same float64 reductions.
+        # Avoid creating two full float64 matrices for conversion and variance.
+        n_rows, n_features = obs.shape
+        columns_per_block = max(1, (4 * 1024**2) // (8 * max(n_rows, 1)))
+        mean = np.empty(n_features, dtype=np.float32)
+        std = np.empty_like(mean)
+        for start in range(0, n_features, columns_per_block):
+            columns = slice(start, start + columns_per_block)
+            block = np.asarray(obs[:, columns], dtype=np.float64)
+            mean[columns] = block.mean(axis=0)
+            std[columns] = block.std(axis=0)
         return cls(
-            mean=obs.mean(axis=0).astype(np.float32),
-            std=obs.std(axis=0).astype(np.float32),
+            mean=mean,
+            std=std,
             feature_names=list(feature_names),
             eps=float(eps),
         )

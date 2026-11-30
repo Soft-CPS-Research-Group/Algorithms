@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import math
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -44,8 +43,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from algorithms.offline_rl.checkpoint_utils import atomic_save, write_status
-from algorithms.offline_rl.entity_dataset import CohortSplit, EntityOfflineDataset, cohort_dataset_loader
+from algorithms.offline_rl.checkpoint_utils import atomic_save, require_training_objective, write_status
+from algorithms.offline_rl.entity_schema import policy_directory
+from algorithms.offline_rl.entity_dataset import CohortSplit, cohort_dataset_loader
+from algorithms.offline_rl.iql_entity_trainer import _eval_policy_mse_entity
 from algorithms.offline_rl.entity_schema import AGENT_GROUPS, AgentGroupSpec
 from algorithms.offline_rl.iql_networks import GaussianPolicy, QNetwork, ValueNetwork
 from algorithms.offline_rl.iql_trainer import (
@@ -64,36 +65,6 @@ from algorithms.offline_rl.iql_trainer import (
 
 
 from algorithms.configuration.offline import CQLTrainingConfig
-
-
-# ---------------------------------------------------------------------------
-# Eval helper (shared with IQL entity trainer)
-# ---------------------------------------------------------------------------
-
-
-@torch.no_grad()
-def _eval_policy_mse_entity(
-    policy: GaussianPolicy,
-    val_ds: EntityOfflineDataset,
-    *,
-    device: torch.device,
-    batch_size: int = 4096,
-) -> float:
-    policy.eval()
-    n = len(val_ds)
-    if n == 0:
-        return float("nan")
-    obs_all = val_ds._obs.to(device)
-    act_all = val_ds._actions.to(device)
-    sse = 0.0
-    total = 0
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        pred = policy.predict_deterministic(obs_all[start:end])
-        sse += float(((pred - act_all[start:end]) ** 2).sum().item())
-        total += end - start
-    policy.train()
-    return sse / max(total, 1) / max(int(act_all.shape[1]), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -133,11 +104,9 @@ def cql_conservative_loss(
     # Expand obs: (B, N, obs_dim) → (B*N, obs_dim)
     obs_expand = obs.unsqueeze(1).expand(-1, n_random, -1).reshape(-1, obs_dim)
 
-    with torch.no_grad():
-        q_rand = q_net(obs_expand, rand_actions).reshape(batch_size, n_random)
-
-    # log Z ≈ logsumexp - log(N)
-    log_z = torch.logsumexp(q_rand, dim=1) - math.log(n_random)
+    # Both critic evaluations receive gradients in Sousa, Eq. 3.6.
+    q_rand = q_net(obs_expand, rand_actions).reshape(batch_size, n_random)
+    log_z = torch.logsumexp(q_rand, dim=1)
 
     # Q for dataset actions
     q_data = q_net(obs, actions_data)  # (B,)
@@ -159,6 +128,8 @@ def train_cql_single_seed(
     seed: int,
     val_seeds: Optional[Sequence[int]] = None,
     train_data_seeds: Optional[Sequence[int]] = None,
+    building_id: Optional[str] = None,
+    time_limits: dict[int, int] | None = None,
     config: CQLTrainingConfig,
     force: bool = False,
     _load_split: Optional[Callable[[], CohortSplit]] = None,
@@ -196,6 +167,12 @@ def train_cql_single_seed(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    objective = {
+        "method": "cql_var_differentiable_logsumexp", "building_id": building_id, "optimizer_seed": int(seed),
+        "train_data_seeds": sorted(train_data_seeds or ()), "val_seeds": sorted(val_seeds or ()),
+        "time_limit_transitions": {str(k): v for k, v in (time_limits or {}).items()},
+    }
+
     # Early-return if this seed already finished successfully.
     seed_done_path = output_dir / "seed.done"
     summary_path = output_dir / "seed_summary.json"
@@ -204,7 +181,9 @@ def train_cql_single_seed(
             f"[cql_entity] seed.done present at {output_dir} — skipping (force=False)",
             flush=True,
         )
-        return json.loads(summary_path.read_text())
+        saved = json.loads(summary_path.read_text())
+        require_training_objective(saved, objective)
+        return saved
 
     if force and seed_done_path.exists():
         seed_done_path.unlink()
@@ -213,7 +192,7 @@ def train_cql_single_seed(
     np.random.seed(int(seed))
 
     load_split = _load_split or cohort_dataset_loader(
-        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds
+        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits
     )
     train_ds, val_ds, spec, standardiser = load_split()
     device = _resolve_device(config.device)
@@ -271,6 +250,7 @@ def train_cql_single_seed(
     resumed = False
     if checkpoint_path.exists() and not force:
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        require_training_objective(ckpt, objective)
         policy.load_state_dict(ckpt["policy_state"])
         q1.load_state_dict(ckpt["qf1_state"])
         q2.load_state_dict(ckpt["qf2_state"])
@@ -305,6 +285,7 @@ def train_cql_single_seed(
         wall_clock = wall_clock_resumed + (time.time() - t0)
         payload = {
             "step": int(step),
+            "training_objective": objective,
             "policy_state": policy.state_dict(),
             "qf1_state": q1.state_dict(),
             "qf2_state": q2.state_dict(),
@@ -459,10 +440,13 @@ def train_cql_single_seed(
     arch["action_names"] = spec.action_names
     arch["obs_dim"] = obs_dim
     arch["action_dim"] = action_dim
-    arch["group_key"] = spec.group_key
+    if building_id is not None:
+        arch["building_id"] = building_id
+    arch["group_key"] = policy_directory(obs_dim, action_dim, building_id)
     (output_dir / "architecture.json").write_text(json.dumps(arch, indent=2))
 
     summary: Dict[str, Any] = {
+        "training_objective": objective,
         "seed": int(seed),
         "output_dir": str(output_dir),
         "group_key": spec.group_key,
@@ -508,6 +492,8 @@ def train_cql_multi_seed(
     seeds: Sequence[int],
     val_seeds: Optional[Sequence[int]] = None,
     train_data_seeds: Optional[Sequence[int]] = None,
+    building_id: Optional[str] = None,
+    time_limits: dict[int, int] | None = None,
     config: CQLTrainingConfig,
     force: bool = False,
 ) -> Dict[str, Any]:
@@ -523,12 +509,12 @@ def train_cql_multi_seed(
     output_root = Path(output_root)
     output_root.mkdir(parents=True, exist_ok=True)
 
-    group_key = f"obs{obs_dim}_act{action_dim}"
+    group_key = policy_directory(obs_dim, action_dim, building_id)
     seed_summaries: List[Dict[str, Any]] = []
     seeds_index: Dict[str, str] = {}
     t0 = time.time()
 
-    load_split = cohort_dataset_loader(data_dir, obs_dim, action_dim, train_data_seeds, val_seeds)
+    load_split = cohort_dataset_loader(data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits)
     for seed in seeds:
         seed_dir = output_root / f"seed_{seed}"
         print(f"[cql_entity] group={group_key} seed={seed} → {seed_dir}", flush=True)
@@ -540,6 +526,8 @@ def train_cql_multi_seed(
             seed=int(seed),
             val_seeds=val_seeds,
             train_data_seeds=train_data_seeds,
+            building_id=building_id,
+            time_limits=time_limits,
             config=config,
             force=force,
             _load_split=load_split,

@@ -32,6 +32,7 @@ Downstream IQL/CQL training trains *one policy per group*.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from urllib.parse import quote
 from typing import List, Tuple
 
 
@@ -68,6 +69,11 @@ AGENT_GROUPS: Tuple[Tuple[int, int], ...] = (
 # ---------------------------------------------------------------------------
 # Group descriptor
 # ---------------------------------------------------------------------------
+
+
+def policy_directory(obs_dim: int, action_dim: int, building_id: str | None = None) -> str:
+    cohort = f"obs{obs_dim}_act{action_dim}"
+    return cohort if building_id is None else f"{cohort}_member_{quote(building_id, safe='')}"
 
 
 @dataclass(frozen=True)

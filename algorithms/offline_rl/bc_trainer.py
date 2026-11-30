@@ -34,7 +34,6 @@ from torch.utils.data import DataLoader
 
 from algorithms.offline_rl import schema as S
 from algorithms.offline_rl.bc_dataset import (
-    BCDatasetSplit,
     load_and_split,
 )
 from algorithms.offline_rl.bc_policy import BCPolicy
@@ -99,18 +98,25 @@ def train_single_seed(
     config: BCTrainingConfig,
 ) -> Dict[str, Any]:
     """Train one BC model for one seed. Returns summary dict."""
+    split = load_and_split(parquet_path, val_fraction=config.val_fraction, seed=seed)
+    return train_on_split(
+        split.train, split.val, split.standardiser, output_dir,
+        obs_names=split.obs_feature_names, action_names=split.action_feature_names,
+        seed=seed, config=config,
+    )
+
+
+def train_on_split(
+    train, val, standardiser, output_dir: Path, *, obs_names, action_names,
+    seed: int, config: BCTrainingConfig, building_id: str | None = None,
+) -> Dict[str, Any]:
+    """Fit the supervised actor on an already standardised training and validation partition."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Determinism (within reason for CPU runs).
     torch.manual_seed(seed)
     np.random.seed(seed)
-
-    split: BCDatasetSplit = load_and_split(
-        parquet_path, val_fraction=config.val_fraction, seed=seed
-    )
-    obs_dim = split.standardiser.mean.shape[0]
-    action_dim = len(split.action_feature_names)
+    obs_dim = standardiser.mean.shape[0]
+    action_dim = len(action_names)
 
     device = _resolve_device(config.device)
     policy = BCPolicy(
@@ -126,14 +132,14 @@ def train_single_seed(
     )
 
     train_loader = DataLoader(
-        split.train,
+        train,
         batch_size=config.batch_size,
         shuffle=True,
         num_workers=config.num_workers,
         drop_last=False,
     )
     val_loader = DataLoader(
-        split.val,
+        val,
         batch_size=max(config.batch_size, 1024),
         shuffle=False,
         num_workers=config.num_workers,
@@ -212,17 +218,19 @@ def train_single_seed(
         torch.save(best_state, output_dir / "policy.pt")
     else:
         torch.save(policy.state_dict(), output_dir / "policy.pt")
-    split.standardiser.save(output_dir / "obs_standardiser.npz")
+    standardiser.save(output_dir / "obs_standardiser.npz")
     arch = policy.architecture_summary()
-    arch["action_feature_names"] = list(split.action_feature_names)
-    arch["obs_feature_names"] = list(split.obs_feature_names)
+    arch["action_feature_names"] = list(action_names)
+    arch["obs_feature_names"] = list(obs_names)
+    if building_id is not None:
+        arch["building_id"] = building_id
     (output_dir / "architecture.json").write_text(json.dumps(arch, indent=2))
 
     summary: Dict[str, Any] = {
         "seed": int(seed),
         "output_dir": str(output_dir),
-        "n_train": int(split.train_indices.shape[0]),
-        "n_val": int(split.val_indices.shape[0]),
+        "n_train": len(train),
+        "n_val": len(val),
         "obs_dim": int(obs_dim),
         "action_dim": int(action_dim),
         "epochs": int(config.epochs),
@@ -239,7 +247,7 @@ def train_single_seed(
         "best_val_mse": float(best_val),
         "best_val_per_dim_mse": list(best_per_dim),
         "config": dataclasses.asdict(config),
-        "action_feature_names": list(split.action_feature_names),
+        "action_feature_names": list(action_names),
     }
     (output_dir / "seed_summary.json").write_text(json.dumps(summary, indent=2))
     return summary

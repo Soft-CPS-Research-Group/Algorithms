@@ -36,6 +36,12 @@ pipeline:
     device: cpu
     offline_training:
       dataset_path: /data/offline/transitions
+      collection_contract:
+        episode_time_steps: 35040
+        seconds_per_time_step: 900
+        episodes_per_seed: 1
+        behaviour_policy: RBCSmartPolicy
+        reward_function: CostServiceCommunityFeasiblePrecisionRewardV46
       train_data_seeds:
       - 22
       - 23

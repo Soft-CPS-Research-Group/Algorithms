@@ -56,9 +56,13 @@ evaluation:
   episodes: 1
 checkpointing:
   resume_training: true
+  restore_optimizers: false
+  restore_replay_buffer: false
+  restore_exploration_state: false
+  restore_reward_normalizer: false
   stage_checkpoint_local_paths:
     0: /data/models/monteiro/l2_ppo/distilled_coordinator.pth
-    1: /data/models/monteiro/ppo
+    1: ./artifacts/frozen_ppo/annual_v1/seed789
 pipeline:
 - algorithm: CCLevel2
   hyperparameters:

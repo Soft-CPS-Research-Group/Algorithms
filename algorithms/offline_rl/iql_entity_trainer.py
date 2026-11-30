@@ -35,7 +35,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from algorithms.offline_rl.checkpoint_utils import atomic_save, write_status
+from algorithms.offline_rl.checkpoint_utils import atomic_save, require_training_objective, write_status
+from algorithms.offline_rl.entity_schema import policy_directory
 from algorithms.offline_rl.entity_dataset import CohortSplit, EntityOfflineDataset, cohort_dataset_loader
 from algorithms.offline_rl.entity_schema import AGENT_GROUPS, AgentGroupSpec
 from algorithms.offline_rl.iql_networks import GaussianPolicy, QNetwork, ValueNetwork
@@ -62,21 +63,21 @@ def _eval_policy_mse_entity(
     device: torch.device,
     batch_size: int = 4096,
 ) -> float:
-    policy.eval()
     n = len(val_ds)
     if n == 0:
         return float("nan")
-    obs_all = val_ds._obs.to(device)
-    act_all = val_ds._actions.to(device)
+    was_training = policy.training
+    policy.eval()
     sse = 0.0
-    total = 0
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        pred = policy.predict_deterministic(obs_all[start:end])
-        sse += float(((pred - act_all[start:end]) ** 2).sum().item())
-        total += end - start
-    policy.train()
-    return sse / max(total, 1) / max(int(act_all.shape[1]), 1)
+    try:
+        for start in range(0, n, batch_size):
+            obs = val_ds._obs[start:start + batch_size].to(device)
+            actions = val_ds._actions[start:start + batch_size].to(device)
+            pred = policy.predict_deterministic(obs)
+            sse += float(((pred - actions) ** 2).sum().item())
+    finally:
+        policy.train(was_training)
+    return sse / n / max(val_ds.action_dim, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +94,8 @@ def train_entity_single_seed(
     seed: int,
     val_seeds: Optional[Sequence[int]] = None,
     train_data_seeds: Optional[Sequence[int]] = None,
+    building_id: Optional[str] = None,
+    time_limits: dict[int, int] | None = None,
     config: IQLTrainingConfig,
     force: bool = False,
     _load_split: Optional[Callable[[], CohortSplit]] = None,
@@ -129,6 +132,12 @@ def train_entity_single_seed(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    objective = {
+        "method": "iql_time_limit_bootstrap", "building_id": building_id, "optimizer_seed": int(seed),
+        "train_data_seeds": sorted(train_data_seeds or ()), "val_seeds": sorted(val_seeds or ()),
+        "time_limit_transitions": {str(k): v for k, v in (time_limits or {}).items()},
+    }
+
     # Early-return if this seed already finished successfully.
     seed_done_path = output_dir / "seed.done"
     summary_path = output_dir / "seed_summary.json"
@@ -137,7 +146,9 @@ def train_entity_single_seed(
             f"[iql_entity] seed.done present at {output_dir} — skipping (force=False)",
             flush=True,
         )
-        return json.loads(summary_path.read_text())
+        saved = json.loads(summary_path.read_text())
+        require_training_objective(saved, objective)
+        return saved
 
     # If force=True, clear stale completion markers so a fresh run starts cleanly.
     if force and seed_done_path.exists():
@@ -147,7 +158,7 @@ def train_entity_single_seed(
     np.random.seed(int(seed))
 
     load_split = _load_split or cohort_dataset_loader(
-        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds
+        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits
     )
     train_ds, val_ds, spec, standardiser = load_split()
     device = _resolve_device(config.device)
@@ -205,6 +216,7 @@ def train_entity_single_seed(
     resumed = False
     if checkpoint_path.exists() and not force:
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        require_training_objective(ckpt, objective)
         policy.load_state_dict(ckpt["policy_state"])
         q1.load_state_dict(ckpt["qf1_state"])
         q2.load_state_dict(ckpt["qf2_state"])
@@ -241,6 +253,7 @@ def train_entity_single_seed(
         wall_clock = wall_clock_resumed + (time.time() - t0)
         payload = {
             "step": int(step),
+            "training_objective": objective,
             "policy_state": policy.state_dict(),
             "qf1_state": q1.state_dict(),
             "qf2_state": q2.state_dict(),
@@ -380,10 +393,13 @@ def train_entity_single_seed(
     arch["action_names"] = spec.action_names
     arch["obs_dim"] = obs_dim
     arch["action_dim"] = action_dim
-    arch["group_key"] = spec.group_key
+    if building_id is not None:
+        arch["building_id"] = building_id
+    arch["group_key"] = policy_directory(obs_dim, action_dim, building_id)
     (output_dir / "architecture.json").write_text(json.dumps(arch, indent=2))
 
     summary: Dict[str, Any] = {
+        "training_objective": objective,
         "seed": int(seed),
         "output_dir": str(output_dir),
         "group_key": spec.group_key,
@@ -430,6 +446,8 @@ def train_entity_multi_seed(
     seeds: Sequence[int],
     val_seeds: Optional[Sequence[int]] = None,
     train_data_seeds: Optional[Sequence[int]] = None,
+    building_id: Optional[str] = None,
+    time_limits: dict[int, int] | None = None,
     config: IQLTrainingConfig,
     force: bool = False,
 ) -> Dict[str, Any]:
@@ -437,12 +455,12 @@ def train_entity_multi_seed(
     output_root = Path(output_root)
     output_root.mkdir(parents=True, exist_ok=True)
 
-    group_key = f"obs{obs_dim}_act{action_dim}"
+    group_key = policy_directory(obs_dim, action_dim, building_id)
     seed_summaries: List[Dict[str, Any]] = []
     seeds_index: Dict[str, str] = {}
     t0 = time.time()
 
-    load_split = cohort_dataset_loader(data_dir, obs_dim, action_dim, train_data_seeds, val_seeds)
+    load_split = cohort_dataset_loader(data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits)
     for seed in seeds:
         seed_dir = output_root / f"seed_{seed}"
         print(f"[iql_entity] group={group_key} seed={seed} → {seed_dir}", flush=True)
@@ -454,6 +472,8 @@ def train_entity_multi_seed(
             seed=int(seed),
             val_seeds=val_seeds,
             train_data_seeds=train_data_seeds,
+            building_id=building_id,
+            time_limits=time_limits,
             config=config,
             force=force,
             _load_split=load_split,

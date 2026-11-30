@@ -69,6 +69,24 @@ Offline `prepare_training` runs once before environment attachment, within the
 job's output tree. The four offline agents share validated trainer settings with
 their research CLIs. Frozen/evaluation jobs must not request offline optimization.
 
+## Training with several simulators
+
+Each job currently owns one simulator. A community step contains the joint actions
+and rewards of its buildings. Launching several jobs creates independent learners.
+
+A first shared-learner implementation could use fixed-layout MADDPG with two
+CPU collectors. Each collector would own its simulator, random generator and
+episode state. Send complete community transitions through a bounded queue and
+record the collector, episode, step, layout and policy version. Keep updates per
+transition fixed when comparing throughput. Budget replay memory for both
+observations and next observations, plus the temporary copy at checkpoint time.
+
+Transformer MATD3 would also need a separate action history and n-step queue per
+collector. For PPO and TI-MARL, collect each rollout under one policy version
+and compute returns separately for each collector, episode and member. Resuming
+a shared learner would require the collector states and queue alongside the
+learner checkpoint. Offline BC, IQL and CQL can already fit recorded datasets.
+
 ## Verification before registration
 
 Add an agent-specific numerical test and use the common contract suite to check

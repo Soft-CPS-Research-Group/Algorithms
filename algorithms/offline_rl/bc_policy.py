@@ -61,6 +61,9 @@ class BCPolicy(nn.Module):
             x = self.dropout(x)
         return torch.tanh(self.output(x))
 
+    def predict_deterministic(self, obs: torch.Tensor) -> torch.Tensor:
+        return self(obs)
+
     def architecture_summary(self) -> Dict[str, Any]:
         """JSON-serialisable snapshot of the net shape (used in metadata)."""
         return {

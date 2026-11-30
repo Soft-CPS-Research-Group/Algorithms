@@ -13,14 +13,20 @@ def model_modules(unit):
     """Include legacy plain lists and per-building dataclasses, not only ModuleList."""
     visited, modules = set(), []
 
+    def walk_attributes(owner):
+        for name, child in vars(owner).items():
+            # Export evidence is already encoded as JSON. It can contain an
+            # entire community's observations for dozens of reference steps.
+            if name not in ("_export_references", "_export_initial_state"):
+                walk(child)
+
     def walk(value):
         if id(value) in visited:
             return
         visited.add(id(value))
         if isinstance(value, torch.nn.Module):
             modules.append(value)
-            for child in vars(value).values():
-                walk(child)
+            walk_attributes(value)
         elif isinstance(value, dict):
             for child in value.values():
                 walk(child)
@@ -33,8 +39,8 @@ def model_modules(unit):
 
     walk(unit)
     # ExecutionUnit is not itself a torch Module: visit its stored networks.
-    if hasattr(unit, "__dict__"):
-        walk(vars(unit))
+    if not isinstance(unit, torch.nn.Module) and hasattr(unit, "__dict__"):
+        walk_attributes(unit)
     for name in ("stages", "agents"):
         for child in getattr(unit, name, []):
             modules.extend(model_modules(child))
