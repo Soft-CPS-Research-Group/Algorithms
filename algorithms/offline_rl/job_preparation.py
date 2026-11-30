@@ -25,8 +25,12 @@ class OfflineTrainingPreparation:
             return
         from algorithms.offline_rl.bc_trainer import BCTrainingConfig, train_single_seed as train_bc
         from algorithms.offline_rl.iql_trainer import IQLTrainingConfig, train_single_seed as train_iql
-        from algorithms.offline_rl.iql_entity_trainer import train_entity_single_seed
-        from algorithms.offline_rl.cql_entity_trainer import CQLTrainingConfig, train_cql_single_seed
+        from algorithms.offline_rl.iql_entity_trainer import (
+            train_entity_multi_seed, train_entity_single_seed,
+        )
+        from algorithms.offline_rl.cql_entity_trainer import (
+            CQLTrainingConfig, train_cql_multi_seed, train_cql_single_seed,
+        )
 
         hyper = config['algorithm']['hyperparameters']
         preparation = hyper['offline_training']
@@ -52,11 +56,26 @@ class OfflineTrainingPreparation:
                 ))) if act > 0]
             if not groups:
                 raise ValueError('Entity offline training needs groups or an attached job topology')
-            trainer, settings = (train_cql_single_seed, CQLTrainingConfig) if name == 'CQLEntityAgent' else (train_entity_single_seed, IQLTrainingConfig)
+            if name == 'CQLEntityAgent':
+                single, multi = train_cql_single_seed, train_cql_multi_seed
+                settings = CQLTrainingConfig(**params)
+            else:
+                single, multi = train_entity_single_seed, train_entity_multi_seed
+                settings = IQLTrainingConfig(**params)
             for group in groups:
                 obs, act = int(group['obs_dim']), int(group['action_dim'])
-                trainer(source, output / f'obs{obs}_act{act}', obs_dim=obs, action_dim=act,
-                        seed=seed, config=settings(**params), val_seeds=preparation.get('val_seeds'))
+                group_dir = output / f'obs{obs}_act{act}'
+                options = {
+                    'obs_dim': obs,
+                    'action_dim': act,
+                    'config': settings,
+                    'train_data_seeds': preparation.get('train_data_seeds'),
+                    'val_seeds': preparation.get('val_seeds'),
+                }
+                if preparation.get('optimizer_seeds'):
+                    multi(source, group_dir, seeds=preparation['optimizer_seeds'], **options)
+                else:
+                    single(source, group_dir, seed=seed, **options)
         # Construct the same public agent class with the newly trained policy.
         prepared_config = deepcopy(config)
         prepared_config['algorithm']['hyperparameters'] = {

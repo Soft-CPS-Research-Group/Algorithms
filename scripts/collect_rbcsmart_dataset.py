@@ -41,6 +41,7 @@ import hashlib
 import json
 import math
 import subprocess
+import tempfile
 import sys
 from collections import Counter
 from pathlib import Path
@@ -62,6 +63,7 @@ _loguru_logger.add(sys.stderr, level="WARNING")
 # Uses the simulator version pinned in requirements.txt, without legacy runtime patches.
 from citylearn.citylearn import CityLearnEnv  # noqa: E402
 from algorithms.runtime.simulator import _resolve_citylearn_schema_input  # noqa: E402
+from algorithms.offline_rl.entity_layout import canonicalize_entity_names
 from reward_function import CostServiceCommunityFeasiblePrecisionRewardV46  # noqa: E402
 from utils.entity_adapter import EntityContractAdapter  # noqa: E402
 from algorithms.agents.baseline_policies import RBCSmartPolicy  # noqa: E402
@@ -123,6 +125,7 @@ ACTION_PREFIX = "action__"
 def _make_env(
     *,
     start_step: int = 0,
+    seed: int = 22,
     episode_steps: int = EPISODE_STEPS,
     schema_path: str = SCHEMA_PATH,
     offline: bool = True,
@@ -134,6 +137,7 @@ def _make_env(
         interface="entity",
         topology_mode="static",
         reward_function=CostServiceCommunityFeasiblePrecisionRewardV46,
+        random_seed=seed,
         simulation_start_time_step=start_step,
         episode_time_steps=episode_steps,
         offline=offline,
@@ -197,9 +201,7 @@ class _StreamingParquetWriter:
     """Accumulates row dicts and flushes them as row groups to a single parquet file.
 
     The schema (column set) is inferred from the *first* flush batch and then
-    reused for all subsequent batches. Missing columns in later batches are
-    filled with NaN, extra columns are dropped. In practice, since all 17
-    agents appear at every env step, the column set is identical across batches.
+    reused for later batches. A new column signals a change to the static layout.
     """
 
     def __init__(self, path: Path, compression: str = "snappy") -> None:
@@ -222,7 +224,9 @@ class _StreamingParquetWriter:
                 str(self._path), schema=self._schema, compression=self._compression
             )
 
-        # Align columns to schema (add missing as null, drop extras)
+        unexpected = set(table.column_names).difference(self._schema.names)
+        if unexpected:
+            raise ValueError(f"Unexpected columns in static collection: {sorted(unexpected)}")
         if table.schema != self._schema:
             table = _align_table(table, self._schema)
 
@@ -282,7 +286,7 @@ def collect_episode(
     batch_flush_steps:
         How many env steps to collect before calling ``on_batch``.
     """
-    env = _make_env(start_step=start_step, episode_steps=episode_steps, schema_path=schema_path, offline=offline)
+    env = _make_env(seed=seed, start_step=start_step, episode_steps=episode_steps, schema_path=schema_path, offline=offline)
     adapter = _make_adapter(env)
 
     # Backstop against runaway loops if the env never reports
@@ -311,6 +315,18 @@ def collect_episode(
 
     rbc = _make_rbc(obs_names, action_names, env)
 
+    encoded_names = adapter.encoded_observation_names(obs_names)
+    layouts = [
+        canonicalize_entity_names(obs, act) if act else (obs, [])
+        for obs, act in zip(encoded_names, action_names, strict=True)
+    ]
+    cohorts = {}
+    for features, actions_for_member in layouts:
+        key = (len(features), len(actions_for_member))
+        signature = (frozenset(features), frozenset(actions_for_member))
+        if key[1] and cohorts.setdefault(key, signature) != signature:
+            raise ValueError(f"Different named asset layouts share the cohort dimensions {key}")
+
     rows: List[Dict[str, Any]] = []
     terminated = False
     truncated = False
@@ -327,8 +343,7 @@ def collect_episode(
             obs_agent = enc_obs_list[agent_idx]
             next_obs_agent = next_enc_obs_list[agent_idx]
             act_agent = actions[agent_idx]
-            a_names = action_names[agent_idx]
-            o_names = obs_names[agent_idx]
+            o_names, a_names = layouts[agent_idx]
 
             row: Dict[str, Any] = {
                 "seed": int(seed),
@@ -341,11 +356,11 @@ def collect_episode(
                 "terminated": int(bool(terminated)),
                 "truncated": int(bool(truncated)),
             }
-            for name, val in zip(o_names, obs_agent):
+            for name, val in zip(o_names, obs_agent, strict=True):
                 row[_obs_col(name)] = float(val)
-            for name, val in zip(a_names, act_agent):
+            for name, val in zip(a_names, act_agent, strict=True):
                 row[_action_col(name)] = float(val)
-            for name, val in zip(o_names, next_obs_agent):
+            for name, val in zip(o_names, next_obs_agent, strict=True):
                 row[_next_obs_col(name)] = float(val)
             rows.append(row)
 
@@ -388,8 +403,8 @@ def collect_episode(
         "building_kpis": building_kpis_list,
         "obs_dims": [len(o) for o in enc_obs_list],
         "action_dims": [len(a) for a in actions],
-        "obs_names": obs_names,
-        "action_names": action_names,
+        "obs_names": [obs for obs, _ in layouts],
+        "action_names": [act for _, act in layouts],
     }
 
 
@@ -574,7 +589,8 @@ def write_kpi_summary(out_dir: Path, results: List[Dict[str, Any]]) -> Path:
 
 def write_sample_csv(out_dir: Path, seed_path: Path, n: int = 1000) -> Path:
     """Write sample CSV by reading first N rows from an existing parquet file."""
-    df = pq.read_table(str(seed_path)).to_pandas().head(n)
+    batch = next(pq.ParquetFile(seed_path).iter_batches(batch_size=n), None)
+    df = batch.to_pandas() if batch is not None else pd.DataFrame()
     path = out_dir / "sample_first_1000.csv"
     df.to_csv(path, index=False)
     return path
@@ -651,17 +667,28 @@ def main(argv: List[str] | None = None) -> int:
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Per-stage idempotency: short-circuit if .collect.done is present and
-    # the caller has not explicitly opted in to a fresh re-collection via
-    # --no-skip-existing.  --smoke always re-runs to validate the pipeline.
+    schema_hash = hashlib.sha256(Path(args.schema).read_bytes()).hexdigest()[:16]
     collect_done_path = out_dir / ".collect.done"
+    manifest_path = out_dir / "manifest.json"
     if args.skip_existing and collect_done_path.exists() and not args.smoke:
-        print(
-            f"[collect] .collect.done present at {out_dir} — skipping "
-            f"(use --no-skip-existing to force re-collection).",
-            flush=True,
-        )
-        return 0
+        manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+        requested = {
+            "schema_hash": schema_hash,
+            "episodes_per_seed": episodes_per_seed,
+            "episode_time_steps": episode_steps,
+            "seeds": sorted(seeds),
+        }
+        if manifest.get("seeds") is not None:
+            manifest["seeds"] = sorted(manifest["seeds"])
+        if any(manifest.get(key) != value for key, value in requested.items()):
+            raise ValueError(
+                "Existing collection has a different protocol. "
+                "Choose a separate output directory or use --no-skip-existing."
+            )
+        if all((out_dir / f"seed_{seed}.parquet").is_file() for seed in seeds):
+            print(f"[collect] requested collection already complete at {out_dir}", flush=True)
+            return 0
+    collect_done_path.unlink(missing_ok=True)
 
     print(f"[collect] schema:            {args.schema}")
     print(f"[collect] output_dir: {out_dir}")
@@ -671,7 +698,6 @@ def main(argv: List[str] | None = None) -> int:
     print(f"[collect] offline: {args.offline}")
     print(f"[collect] reward: CostServiceCommunityFeasiblePrecisionRewardV46 (live)")
 
-    schema_hash = hashlib.sha256(Path(args.schema).read_bytes()).hexdigest()[:16]
     print(f"[collect] schema_hash: {schema_hash}...")
 
     seed_files: Dict[int, Path] = {}
@@ -693,29 +719,33 @@ def main(argv: List[str] | None = None) -> int:
         seed_episode_results: List[Dict[str, Any]] = []
 
         # Use streaming writer to avoid OOM on wide-sparse DataFrames
-        streaming_writer = _StreamingParquetWriter(seed_path)
+        with tempfile.TemporaryDirectory(dir=out_dir, prefix=".collect-") as staging:
+            pending = Path(staging) / seed_path.name
+            streaming_writer = _StreamingParquetWriter(pending)
+            try:
+                for ep in range(episodes_per_seed):
+                    start_step = ep * episode_steps
+                    result = collect_episode(
+                        seed=seed, episode_idx=ep,
+                        start_step=start_step, episode_steps=episode_steps,
+                        schema_path=args.schema, offline=args.offline,
+                        on_batch=streaming_writer.write_batch,
+                        batch_flush_steps=BATCH_FLUSH_STEPS,
+                    )
+                    seed_episode_results.append(result)
+                    all_results.append(result)
 
-        for ep in range(episodes_per_seed):
-            start_step = ep * episode_steps
-            result = collect_episode(
-                seed=seed, episode_idx=ep,
-                start_step=start_step, episode_steps=episode_steps,
-                schema_path=args.schema, offline=args.offline,
-                on_batch=streaming_writer.write_batch,
-                batch_flush_steps=BATCH_FLUSH_STEPS,
-            )
-            seed_episode_results.append(result)
-            all_results.append(result)
-
-        n_rows_seed = streaming_writer.close()
+            finally:
+                n_rows_seed = streaming_writer.close()
+            if not n_rows_seed:
+                raise ValueError(f"No transitions collected for seed {seed}")
+            _action_variance_check_from_parquet(pending)
+            pending.replace(seed_path)
         seed_files[seed] = seed_path
         n_rows_total += n_rows_seed
 
         if first_seed_path is None:
             first_seed_path = seed_path
-
-        # Action variance check: read only action cols back from parquet (memory-efficient)
-        _action_variance_check_from_parquet(seed_path)
 
         # Compute group summary from lightweight read
         agent_groups = _agent_group_summary_from_parquet(seed_path)

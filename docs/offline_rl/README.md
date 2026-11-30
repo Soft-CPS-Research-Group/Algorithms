@@ -34,7 +34,7 @@ Use that stage inside a complete normal config with `metadata`, `simulator` and
 `training`. The simulator dataset must match the collection dataset's feature and
 action semantics. The transition dataset is distinct from the simulator schema.
 Entity groups are inferred from the job topology or explicitly supplied as
-`groups: [{obs_dim: 4, action_dim: 2}]`. Training uses `training.seed` and writes
+`groups: [{obs_dim: 4, action_dim: 2}]`. By default training uses `training.seed` and writes
 under the job's `offline_training/` directory; evaluation and final exports use
 the standard wrapper, results directory and manifest. `CQLEntityAgent` selects the
 CQL trainer. Flat `BCAgent`/`IQLAgent` take one parquet file and retain the original
@@ -45,11 +45,16 @@ preparation still trains before simulation. Supplying both `model_dir` and
 `offline_training` is rejected. Training options are the corresponding
 BCTrainingConfig/IQLTrainingConfig/CQLTrainingConfig dataclass fields.
 
-Exports contain policy weights, architecture and normalizers. They can be reloaded
-with the corresponding agent's existing loader and are marked non-deployable
-`research_torch`. Missing sidecars, unknown observation names, incompatible action
-layouts and ambiguous dimension groups fail rather than producing an apparently
-valid job. Dataset generalization and scientific model selection are later work.
+For the cohort study, set `train_data_seeds` and `val_seeds` to disjoint lists
+inside `offline_training`. Only those parquets enter fitting and validation.
+`optimizer_seeds` trains independently on that same split and selects the best
+validation checkpoint per cohort. [Ready-to-use study recipes](../../configs/templates/research/README.md).
+
+Entity IQL and CQL-var retain reloadable PyTorch policies and, once attached to
+a named layout, export one deterministic ONNX per member including feature
+ordering and standardisation. Passive members have empty actions. The older
+flat BC/IQL policies export research PyTorch artifacts. Job-level serving
+compatibility depends on bundle verification.
 
 Historical collectors, benchmarks, analysis and standalone trainer CLIs remain in
 `scripts/` for reproducing prior work. Their old full-year timing and KPI claims

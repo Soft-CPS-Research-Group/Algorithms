@@ -2,8 +2,7 @@
 
 Declarations and capabilities live in `algorithms/catalogue.py`; inspect them with
 `algorithms-job --list-agents` without loading model dependencies.
-The authoritative name list is `algorithms.registry.supported_algorithms()`: **40**
-registered agent/controller names, including `Smart`, the public name of the
+The registered names returned by `algorithms.registry.supported_algorithms()` include `Smart`, the public name of the
 audited `RBCSmartLocalPolicy` implementation. A registered name
 means it can enter the common job builder; deployment readiness and model quality
 are separate properties.
@@ -28,7 +27,7 @@ expect its original 35-feature/two-action schema. Entity IQL/CQL dispatch one
 Gaussian policy per trained group, with explicit named-input validation. They do
 not claim compatibility with arbitrary datasets just because dimensions match.
 
-New recipes live in `configs/templates/experimental/`. The three `*_smoke.yaml`
+The [master’s research recipes](../configs/templates/research/README.md) map the three dissertations to runnable configurations. Historical smoke and evaluation recipes live in `configs/templates/experimental/`. The three `*_smoke.yaml`
 recipes execute short jobs on the bundled dataset. The offline evaluation recipes
 require a trained `model_dir`; see [offline usage](offline_rl/README.md) to train
 inside the same job instead.

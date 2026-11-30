@@ -972,3 +972,13 @@ def test_cc_level2_schema_protects_causal_active_only_contract() -> None:
                 "bc_pretrain_enabled": True,
             }
         )
+
+
+def test_frozen_coordinator_uses_policy_before_bc_finishes():
+    agent = _attached_agent()
+    agent.frozen = True
+    agent._bc_pretrain_done = False
+    observations = [np.zeros(len(_observation_names(i)), dtype=np.float32) for i in (1, 2)]
+    assert len(agent.predict(observations, deterministic=True)) == 2
+    assert not agent._cached_policy_sample
+    assert not agent._bc_pretrain_done

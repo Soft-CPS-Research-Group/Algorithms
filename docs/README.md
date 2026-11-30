@@ -36,6 +36,7 @@ A UI do worker mostra as fases do job e o avanço do episódio em `logs/<job_id>
 
 ## O que existe e o que falta
 
+- **Teses de mestrado.** O Pedro tem coordenação por preço global ou por casa, o Gustavo tem TransformerPPO e TransformerMATD3 e o Guilherme tem IQL e CQL-var por grupo de equipamentos. [Receitas e inputs para Docker](../configs/templates/research/README.md)
 - **Controladores.** O catálogo inclui MADDPG, MATD3, agentes Transformer, TI-MARL, coordenadores hierárquicos e agentes com aprendizagem offline. `algorithms-job --list-agents` mostra os nomes registados e as capacidades de cada um. [Catálogo (EN)](agent_catalogue.md)
 - **Comparação.** As referências Core30 são os dois BAU (carregar até ao alvo do utilizador ou até 100%), Basic, Smart, Community e o oráculo semanal de custo. A poupança é calculada face ao BAU com limite do utilizador. Falta a comparação de longa duração dos candidatos MARL com este conjunto. [Referências Core30](baseline_comparison_core30.md) · [Critérios de avaliação](community_optimization_success_scorecard_pt.md)
 - **Inferência.** O job pode exportar a política avaliada. As políticas neuronais suportadas usam ONNX e as políticas por regras suportadas usam JSON executável. Confirma a elegibilidade para inferência no manifesto do pacote. O TI-MARL e os pipelines completos de coordenação ainda precisam de adaptadores especializados. [Formatos e suporte (EN)](inference_bundle.md#delivery-formats)

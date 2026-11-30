@@ -12,6 +12,7 @@ Templates are grouped by purpose:
   Transformer PPO and Transformer MATD3 default, residual, and behavior-cloning
   variants.
 
+- `research/`: [Monteiro, Jorge and Sousa](research/README.md).
 - `experimental/`: recovered Transformer/hierarchy smoke jobs and offline model
   evaluation recipes. Research status and input requirements remain explicit.
 

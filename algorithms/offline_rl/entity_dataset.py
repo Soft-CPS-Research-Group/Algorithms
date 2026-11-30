@@ -179,44 +179,26 @@ def _discover_group_cols_from_schema(
     obs_dim: int,
     action_dim: int,
 ) -> Tuple[List[str], List[str]]:
-    """Read just enough data from the first parquet to identify obs/action cols.
-
-    Strategy (memory-efficient):
-    1. Read all column names from the parquet schema (zero data read).
-    2. Read only the FIRST ROW GROUP (~3400 rows) with obs/act columns to
-       identify which columns are non-NaN for the target group.
-    This is far cheaper than reading the full file (97k rows × 2150 cols).
-    """
-    pf = pq.ParquetFile(str(parquet_files[0]))
-    all_cols = pf.schema_arrow.names
-    obs_schema_cols = sorted(c for c in all_cols if c.startswith(OBS_PREFIX))
-    act_schema_cols = sorted(c for c in all_cols if c.startswith(ACTION_PREFIX))
-
-    # Read only the first row group — contains all agent groups (17 agents/step)
-    sample_table = pf.read_row_group(
-        0, columns=["obs_dim", "action_dim"] + obs_schema_cols + act_schema_cols
-    )
-    sample_df = sample_table.to_pandas()
-    mask = (sample_df["obs_dim"] == obs_dim) & (sample_df["action_dim"] == action_dim)
-    if not mask.any():
-        raise ValueError(
-            f"No rows for group (obs_dim={obs_dim}, action_dim={action_dim}) "
-            f"in {parquet_files[0]}"
-        )
-    row = sample_df[mask].iloc[0]
-    obs_cols = [c for c in obs_schema_cols if not pd.isna(row[c])]
-    act_cols = [c for c in act_schema_cols if not pd.isna(row[c])]
-    if len(obs_cols) != obs_dim:
-        raise ValueError(
-            f"Expected {obs_dim} obs cols for group ({obs_dim},{action_dim}), "
-            f"got {len(obs_cols)}."
-        )
-    if len(act_cols) != action_dim:
-        raise ValueError(
-            f"Expected {action_dim} action cols for group ({obs_dim},{action_dim}), "
-            f"got {len(act_cols)}."
-        )
-    return obs_cols, act_cols
+    """Identify the named cohort even when its members are in later row groups."""
+    for path in parquet_files:
+        parquet = pq.ParquetFile(path)
+        columns = parquet.schema_arrow.names
+        features = sorted(c for c in columns if c.startswith(OBS_PREFIX))
+        actions = sorted(c for c in columns if c.startswith(ACTION_PREFIX))
+        for index in range(parquet.num_row_groups):
+            dims = parquet.read_row_group(index, columns=["obs_dim", "action_dim"]).to_pandas()
+            matching = (dims["obs_dim"] == obs_dim) & (dims["action_dim"] == action_dim)
+            if not matching.any():
+                continue
+            frame = parquet.read_row_group(index, columns=features + actions).to_pandas()
+            present = frame.loc[matching].notna().any()
+            obs_cols = [col for col in features if present[col]]
+            act_cols = [col for col in actions if present[col]]
+            if len(obs_cols) == obs_dim and len(act_cols) == action_dim:
+                return obs_cols, act_cols
+            if len(obs_cols) > obs_dim or len(act_cols) > action_dim:
+                raise ValueError(f"Conflicting named layouts for cohort ({obs_dim}, {action_dim}) in {path}")
+    raise ValueError(f"No rows with a complete layout for group (obs_dim={obs_dim}, action_dim={action_dim})")
 
 
 def load_entity_dataset(
@@ -225,6 +207,7 @@ def load_entity_dataset(
     obs_dim: int,
     action_dim: int,
     val_seeds: Optional[Sequence[int]] = None,
+    train_data_seeds: Optional[Sequence[int]] = None,
     reward_scale: float = 1.0,
     standardise: bool = True,
     device: str = "cpu",
@@ -239,6 +222,8 @@ def load_entity_dataset(
         Target agent group.
     val_seeds:
         Seeds to hold out as validation.  Default: last seed in directory.
+    train_data_seeds:
+        Optional explicit training partition. Only the named training and validation files are read.
     reward_scale:
         Multiply rewards by this factor (e.g. to normalise magnitude).
     standardise:
@@ -251,33 +236,44 @@ def load_entity_dataset(
     if not parquet_files:
         raise FileNotFoundError(f"No seed_*.parquet files found in {data_dir}")
 
-    # Discover which columns belong to the target group (schema-only + 1 sample read)
-    obs_cols, act_cols = _discover_group_cols_from_schema(
-        parquet_files, obs_dim=obs_dim, action_dim=action_dim
-    )
-    next_obs_cols = [NEXT_OBS_PREFIX + c[len(OBS_PREFIX):] for c in obs_cols]
-    meta_cols = ["seed", "obs_dim", "action_dim", "reward", "terminated", "truncated"]
-    needed_cols = meta_cols + obs_cols + act_cols + next_obs_cols
+    files_by_seed = {int(path.stem.removeprefix("seed_")): path for path in parquet_files}
+    if val_seeds and set(val_seeds).difference(files_by_seed):
+        raise ValueError("Missing parquet for a requested validation seed")
+    if train_data_seeds is not None:
+        if not train_data_seeds or not val_seeds or set(train_data_seeds).intersection(val_seeds):
+            raise ValueError("Explicit training and validation seeds must be disjoint and nonempty")
+        selected = set(train_data_seeds).union(val_seeds)
+        if selected.difference(files_by_seed):
+            raise ValueError(f"Missing seed parquets: {sorted(selected.difference(files_by_seed))}")
+        parquet_files = [files_by_seed[seed] for seed in sorted(selected)]
 
-    # Load only needed columns from each parquet — avoids materialising ~8 GB
-    # of wide-sparse data when only ~300 MB is actually required per group.
+    # A dimensional match is insufficient when different seeds have different devices.
+    cohort_columns = None
     dfs = []
-    all_seeds = []
-    for pf in parquet_files:
-        seed = int(pf.stem.split("_")[1])
-        all_seeds.append(seed)
-        # Read only the columns we need; pyarrow skips irrelevant column chunks
-        df_raw = pq.read_table(str(pf), columns=needed_cols).to_pandas()
-        mask = (df_raw["obs_dim"] == obs_dim) & (df_raw["action_dim"] == action_dim)
-        dfs.append(df_raw[mask].copy())
+    all_seeds = [int(path.stem.removeprefix("seed_")) for path in parquet_files]
+    filters = [("obs_dim", "=", obs_dim), ("action_dim", "=", action_dim)]
+    for seed, path in zip(all_seeds, parquet_files):
+        size = pq.read_table(path, columns=["obs_dim"], filters=filters).num_rows
+        if not size:
+            if train_data_seeds is not None or seed in (val_seeds or []):
+                raise ValueError(f"No rows for group ({obs_dim}, {action_dim}) in {path}")
+            continue
+        columns = _discover_group_cols_from_schema([path], obs_dim=obs_dim, action_dim=action_dim)
+        if cohort_columns is not None and columns != cohort_columns:
+            raise ValueError(f"Named cohort layout differs in {path}")
+        cohort_columns = columns
+        obs_cols, act_cols = columns
+        next_obs_cols = [NEXT_OBS_PREFIX + c[len(OBS_PREFIX):] for c in obs_cols]
+        meta = ["seed", "reward", "terminated", "truncated"]
+        frame = pq.read_table(path, columns=meta + obs_cols + act_cols + next_obs_cols,
+                              filters=filters).to_pandas()
+        if not frame["seed"].eq(seed).all():
+            raise ValueError(f"Transition seed differs from parquet filename: {path}")
+        dfs.append(frame)
 
+    if not dfs:
+        raise ValueError(f"No rows for group ({obs_dim}, {action_dim}) in {data_dir}")
     combined = pd.concat(dfs, ignore_index=True)
-    if combined.empty:
-        raise ValueError(
-            f"No rows found for group (obs_dim={obs_dim}, action_dim={action_dim}) "
-            f"in {data_dir}"
-        )
-
     obs_names = [obs_name_from_col(c) for c in obs_cols]
     action_names = [action_name_from_col(c) for c in act_cols]
     spec = AgentGroupSpec(
@@ -289,7 +285,7 @@ def load_entity_dataset(
 
     # Train / val split by seed
     if val_seeds is None:
-        val_seeds_list = [max(all_seeds)]
+        val_seeds_list = [int(combined["seed"].max())]
     else:
         val_seeds_list = list(val_seeds)
 
