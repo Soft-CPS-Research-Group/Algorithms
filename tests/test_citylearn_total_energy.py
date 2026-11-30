@@ -43,16 +43,22 @@ def test_extracts_full_real_dataset_assets_and_reserved_service() -> None:
     )
 
     assert len(problem.stationary_storage) == 17
-    assert len(problem.ev_sessions) == 2_795
+    # Four adjacent visits by the same EV reset the departure countdown without
+    # an intervening disconnected row in this legacy fixture.
+    assert len(problem.ev_sessions) == 2_799
+    for site, boundary in ((5, 19548), (7, 26924), (10, 6872), (12, 30960)):
+        visits = [s for s in problem.ev_sessions if s.building_id == f"Building_{site}"]
+        assert any(s.end_time_step == boundary - 1 for s in visits)
+        assert any(s.start_time_step == boundary for s in visits)
     assert len(problem.deferrable_cycles) == 365
     assert len(problem.electrical_services) == 1
     assert diagnostics.charger_count == 8
     assert diagnostics.left_truncated_ev_session_ids == ()
     assert diagnostics.assumed_initial_soc_ev_session_ids == ()
-    # Twenty-five later connections have no current/arrival SOC in the
+    # Twenty-three later connections lack SOC evidence even in the approach rows of the
     # packaged dataset.  CityLearn drifts those EVs while disconnected, so a
     # static schema fallback is visible and cannot be called replay-exact.
-    assert len(diagnostics.runtime_drift_initial_soc_ev_session_ids) == 25
+    assert len(diagnostics.runtime_drift_initial_soc_ev_session_ids) == 23
     # Each charger is still state=1 in the last dataset row, so all eight
     # terminal sessions are explicitly right-censored rather than treated as
     # observed departures.
