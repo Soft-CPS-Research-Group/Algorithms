@@ -1040,6 +1040,14 @@ class Ensemble(ExecutionUnit):
             root = root.parent
         if not any(root.glob("agent_*")):
             root = _latest_complete_checkpoint(root)
+        if self.frozen:
+            missing = [
+                index for index in range(len(self.agents)) if not (root / f"agent_{index}").is_dir()
+            ]
+            if missing:
+                raise FileNotFoundError(
+                    f"Frozen ensemble checkpoint {root} is missing members {missing}"
+                )
         for index, agent in enumerate(self.agents):
             agent_dir = root / f"agent_{index}"
             if not agent_dir.exists():
