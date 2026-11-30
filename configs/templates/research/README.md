@@ -73,6 +73,12 @@ The transfer loads the source checkpoint before rebinding the frozen actors thro
 
 ## P20 · Monteiro
 
+The continuous PPO implementations used for the house and community controllers
+mask returns at the transition that ended the episode. Older training runs
+could propagate a later episode's rewards across this boundary when episodes
+shared a rollout. The correction affects retraining. A frozen policy still
+uses the recorded weights for inference.
+
 The no-control reference outputs zero. The continuous direct controller controls stationary batteries. L1 broadcasts an hourly multiplier and L2 sends one per building. The local Smart, Community, PPO and MATD3 workers respond to the signalled price. Settlement uses the real tariff. Compare each hierarchy with the standalone worker at neutral price. The earlier discrete coordination prototype has no verified runnable recipe.
 
 - **PPO.** The 17 original seed-789 residual-battery checkpoints and their manifest ship in `artifacts/frozen_ppo/annual_v1/seed789`. The standalone recipe loads them directly. In the hierarchy stage 1 loads the same ensemble. The local rule and runtime safety layer are part of that worker.

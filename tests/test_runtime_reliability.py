@@ -88,6 +88,32 @@ def test_clipping_is_explicit_and_reject_policy_is_supported():
     assert SimulationController._clip_actions(wrapper, [[2.0]]) == [[1.0]]
 
 
+def test_observation_caches_track_mutable_inputs_and_encoder_rebinding():
+    wrapper = SimulationController.__new__(SimulationController)
+    wrapper.model = SimpleNamespace(use_raw_observations=False)
+    wrapper._entity_interface_mode = False
+    wrapper._entity_adapter = None
+    wrapper._configure_model_observation_profiles()
+    wrapper.get_all_encoded_observations = lambda rows: [np.array(rows[0]) * 2]
+    wrapper.observation_names = [["load"]]
+    wrapper.observation_space = [None]
+    wrapper._entity_profile_adapters = {
+        "manager": SimpleNamespace(normalize_observation=lambda **kw: kw["observation"] * 3)
+    }
+    rows = [np.array([1.0])]
+    initial = wrapper._encode_observations_for_model(rows)
+    profiled = wrapper._encode_profiled_observations(rows)
+    assert wrapper._encode_observations_for_model([rows[0].copy()]) is initial
+    assert wrapper._encode_profiled_observations([rows[0].copy()]) is profiled
+    rows[0][0] = 4.0
+    assert wrapper._encode_observations_for_model(rows)[0].item() == 8.0
+    assert wrapper._encode_profiled_observations(rows)["manager"][0].item() == 12.0
+    wrapper.get_all_encoded_observations = lambda rows: [np.array(rows[0]) * 5]
+    wrapper._restore_entity_layout_state({"wrapper": {}})
+    assert wrapper._encode_observations_for_model(rows)[0].item() == 20.0
+    assert wrapper._encode_profiled_observations(rows) == {}
+
+
 def test_atomic_json_preserves_previous_record_on_nonfinite_failure(tmp_path):
     target = tmp_path / "record.json"
     atomic_json(target, {"status": "running"})
@@ -317,6 +343,25 @@ def test_evaluation_freezes_dropout_and_normalizer_and_hash_tracks_actual_weight
     with torch.no_grad():
         model[0].weight.add_(1)
     assert before != policy_digest(unit)
+
+
+@pytest.mark.parametrize("torch_unit", [False, True])
+def test_evaluation_does_not_scan_serialized_export_samples(torch_unit):
+    from algorithms.runtime.evaluation import evaluation_mode, policy_digest
+
+    class Evidence(list):
+        def __iter__(self):
+            pytest.fail("A deterministic decision scanned serialized export evidence")
+
+    unit = torch.nn.Module() if torch_unit else SimpleNamespace()
+    unit.networks = [torch.nn.Sequential(torch.nn.Linear(2, 1), torch.nn.Dropout(0.5))]
+    before = policy_digest(unit)
+    unit._export_references = Evidence([{"observations": [0.2, 0.1]}])
+    unit._export_initial_state = {"outputs": Evidence([1.0])}
+    with evaluation_mode(unit):
+        assert not unit.networks[0][1].training
+    assert unit.networks[0][1].training
+    assert policy_digest(unit) == before
 
 
 def test_auxiliary_files_are_required_and_identified(tmp_path):

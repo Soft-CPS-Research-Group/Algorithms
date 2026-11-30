@@ -510,3 +510,48 @@ def test_annual_recipe_rejects_short_collection_before_reading_parquets(tmp_path
     }}}
     with pytest.raises(ValueError, match="5760.*35040"):
         validate_offline_cohort(stage, None)
+
+
+def test_cohort_batches_preserve_shard_order_and_hold_out_last_matching_seed(tmp_path):
+    train_frame = _make_synthetic_df(seed=22, n_steps=4100, groups=[(4, 1)])
+    obs_columns = sorted(col for col in train_frame if col.startswith(OBS_PREFIX))
+    train_frame.loc[4096, obs_columns[0]] = np.nan
+    _write_parquet(train_frame, tmp_path / "seed_22_a.parquet")
+    tail = train_frame.iloc[5:9]
+    _write_parquet(tail, tmp_path / "seed_22_b.parquet")
+    val_frame = _make_synthetic_df(seed=23, n_steps=3, groups=[(4, 1)])
+    _write_parquet(val_frame, tmp_path / "seed_23.parquet")
+    _write_parquet(_make_synthetic_df(seed=24, groups=[(6, 2)]), tmp_path / "seed_24.parquet")
+
+    train, val, _, scaler = load_entity_dataset(tmp_path, obs_dim=4, action_dim=1)
+    reference = pd.concat([train_frame, tail])[obs_columns].fillna(0).to_numpy(dtype=np.float32)
+    expected_mean = reference.mean(axis=0, dtype=np.float64).astype(np.float32)
+    expected_std = reference.std(axis=0, dtype=np.float64).astype(np.float32)
+    np.testing.assert_array_equal(scaler.mean, expected_mean)
+    np.testing.assert_array_equal(scaler.std, expected_std)
+    np.testing.assert_array_equal(train._obs.numpy(), (reference - expected_mean) / expected_std)
+    np.testing.assert_array_equal(val._rewards.numpy(), val_frame.reward.to_numpy(dtype=np.float32))
+
+
+def test_validation_moves_only_the_current_batch_and_preserves_eval_mode(monkeypatch):
+    from algorithms.offline_rl.iql_entity_trainer import _eval_policy_mse_entity
+
+    class Actor(torch.nn.Module):
+        def predict_deterministic(self, obs):
+            return obs[:, :1]
+
+    obs = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    actions = torch.ones(6, 1)
+    zeros = torch.zeros(6)
+    dataset = EntityOfflineDataset(obs, actions, zeros, obs, zeros)
+    original_to = torch.Tensor.to
+
+    def bounded_transfer(tensor, *args, **kwargs):
+        assert tensor.shape[0] <= 2
+        return original_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", bounded_transfer)
+    model = Actor().eval()
+    result = _eval_policy_mse_entity(model, dataset, device=torch.device("cpu"), batch_size=2)
+    assert result == pytest.approx((obs[:, 0] - 1).square().mean().item())
+    assert not model.training

@@ -43,6 +43,15 @@ from utils.progress_tracker import ProgressTracker
 
 ENCODER_RULES_PATH = Path(__file__).resolve().parents[2] / "configs" / "encoders" / "default.json"
 
+ObservationCacheKey = tuple[tuple[tuple[int, ...], bytes], ...]
+
+
+def _observation_cache_key(observations: List[Any]) -> ObservationCacheKey:
+    # A transport may reuse a mutable buffer between decisions. Cache the exact
+    # numerical inputs accepted by the encoders, including each member's shape.
+    rows = (np.asarray(observation, dtype=np.float64) for observation in observations)
+    return tuple((row.shape, row.tobytes()) for row in rows)
+
 
 ENCODER_TYPE_MAP: Dict[str, type[Encoder]] = {
     "NoNormalization": NoNormalization,
@@ -189,7 +198,9 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         self._entity_step_info: Mapping[str, Any] = {}
         self._entity_adapter: Optional[EntityContractAdapter] = None
         self._entity_profile_adapters: Dict[str, EntityContractAdapter] = {}
-        self._profiled_observation_cache_key: Optional[tuple[int, ...]] = None
+        self._encoded_observation_cache_key: Optional[ObservationCacheKey] = None
+        self._encoded_observation_cache_value: Optional[List[np.ndarray]] = None
+        self._profiled_observation_cache_key: Optional[ObservationCacheKey] = None
         self._profiled_observation_cache_value: Dict[str, List[np.ndarray]] = {}
         self._episode_execution_history: List[Dict[str, Any]] = []
         self.model = model
@@ -222,8 +233,6 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         self.update_step = False
         self.update_target_step = False
         self.global_step = 0
-        self._encoded_observation_cache_key: Optional[tuple[int, ...]] = None
-        self._encoded_observation_cache_value: Optional[List[np.ndarray]] = None
         self._entity_model_observations_direct = False
         self._action_bounds_cache: Optional[List[tuple[np.ndarray, np.ndarray]]] = None
         training_cfg = config.get("training", {})
@@ -578,6 +587,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                     self.action_names = self.action_names[: len(self.action_space)]
                 self.encoders = self.set_encoders()
                 self._action_bounds_cache = None
+                self._configure_model_observation_profiles()
 
             if topology_changed and self._entity_dynamic_mode and previous_version is not None:
                 from algorithms.registry import ALGORITHM_REGISTRY
@@ -648,6 +658,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         """Restore wrapper and adapter metadata after a failed rebuild."""
         for name, value in snapshot["wrapper"].items():
             setattr(self, name, deepcopy(value))
+        self._configure_model_observation_profiles()
         adapter_state = snapshot.get("adapter")
         if self._entity_adapter is None or adapter_state is None:
             return
@@ -948,6 +959,8 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
     def _configure_model_observation_profiles(self) -> None:
         """Build auxiliary entity encoders requested by hierarchical stages."""
         self._entity_profile_adapters = {}
+        self._encoded_observation_cache_key = None
+        self._encoded_observation_cache_value = None
         self._profiled_observation_cache_key = None
         self._profiled_observation_cache_value = {}
         if not self._entity_interface_mode or self.model is None:
@@ -973,7 +986,9 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         observations: List[Any],
     ) -> Dict[str, List[np.ndarray]]:
         """Encode one raw observation batch for every stage-specific profile."""
-        cache_key = tuple(id(observation) for observation in observations)
+        if not self._entity_profile_adapters:
+            return {}
+        cache_key = _observation_cache_key(observations)
         if (
             cache_key == self._profiled_observation_cache_key
             and self._profiled_observation_cache_value
@@ -1370,7 +1385,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         if getattr(self.model, "use_raw_observations", False):
             return [np.asarray(obs, dtype=np.float64) for obs in observations]
 
-        cache_key = tuple(id(obs) for obs in observations)
+        cache_key = _observation_cache_key(observations)
         if (
             getattr(self, "_encoded_observation_cache_key", None) == cache_key
             and getattr(self, "_encoded_observation_cache_value", None) is not None

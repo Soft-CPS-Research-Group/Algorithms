@@ -63,21 +63,21 @@ def _eval_policy_mse_entity(
     device: torch.device,
     batch_size: int = 4096,
 ) -> float:
-    policy.eval()
     n = len(val_ds)
     if n == 0:
         return float("nan")
-    obs_all = val_ds._obs.to(device)
-    act_all = val_ds._actions.to(device)
+    was_training = policy.training
+    policy.eval()
     sse = 0.0
-    total = 0
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        pred = policy.predict_deterministic(obs_all[start:end])
-        sse += float(((pred - act_all[start:end]) ** 2).sum().item())
-        total += end - start
-    policy.train()
-    return sse / max(total, 1) / max(int(act_all.shape[1]), 1)
+    try:
+        for start in range(0, n, batch_size):
+            obs = val_ds._obs[start:start + batch_size].to(device)
+            actions = val_ds._actions[start:start + batch_size].to(device)
+            pred = policy.predict_deterministic(obs)
+            sse += float(((pred - actions) ** 2).sum().item())
+    finally:
+        policy.train(was_training)
+    return sse / n / max(val_ds.action_dim, 1)
 
 
 # ---------------------------------------------------------------------------

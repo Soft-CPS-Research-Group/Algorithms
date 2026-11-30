@@ -45,7 +45,8 @@ import torch.nn as nn
 
 from algorithms.offline_rl.checkpoint_utils import atomic_save, require_training_objective, write_status
 from algorithms.offline_rl.entity_schema import policy_directory
-from algorithms.offline_rl.entity_dataset import CohortSplit, EntityOfflineDataset, cohort_dataset_loader
+from algorithms.offline_rl.entity_dataset import CohortSplit, cohort_dataset_loader
+from algorithms.offline_rl.iql_entity_trainer import _eval_policy_mse_entity
 from algorithms.offline_rl.entity_schema import AGENT_GROUPS, AgentGroupSpec
 from algorithms.offline_rl.iql_networks import GaussianPolicy, QNetwork, ValueNetwork
 from algorithms.offline_rl.iql_trainer import (
@@ -64,36 +65,6 @@ from algorithms.offline_rl.iql_trainer import (
 
 
 from algorithms.configuration.offline import CQLTrainingConfig
-
-
-# ---------------------------------------------------------------------------
-# Eval helper (shared with IQL entity trainer)
-# ---------------------------------------------------------------------------
-
-
-@torch.no_grad()
-def _eval_policy_mse_entity(
-    policy: GaussianPolicy,
-    val_ds: EntityOfflineDataset,
-    *,
-    device: torch.device,
-    batch_size: int = 4096,
-) -> float:
-    policy.eval()
-    n = len(val_ds)
-    if n == 0:
-        return float("nan")
-    obs_all = val_ds._obs.to(device)
-    act_all = val_ds._actions.to(device)
-    sse = 0.0
-    total = 0
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        pred = policy.predict_deterministic(obs_all[start:end])
-        sse += float(((pred - act_all[start:end]) ** 2).sum().item())
-        total += end - start
-    policy.train()
-    return sse / max(total, 1) / max(int(act_all.shape[1]), 1)
 
 
 # ---------------------------------------------------------------------------
