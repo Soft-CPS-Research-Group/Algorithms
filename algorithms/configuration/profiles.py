@@ -134,6 +134,8 @@ def validate_capabilities(project: Any) -> None:
                     f"evaluate requires a trained model source for {stage.algorithm}: "
                     "enable checkpointing.resume_training with a checkpoint source, or provide model_dir"
                 )
+    if project.bundle.inference_site and project.outputs.model_artifacts not in {"bundle", "both"}:
+        raise ValueError("bundle.inference_site requires outputs.model_artifacts=bundle or both")
     requested = project.outputs.model_artifacts
     if requested in {"checkpoint", "both"} and not any(
         agent_spec(stage.algorithm).capabilities.checkpoint_save for stage in stages

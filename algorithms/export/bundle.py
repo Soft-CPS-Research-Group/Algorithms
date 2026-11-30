@@ -74,10 +74,13 @@ def export_tree(unit, root, context):
         native_metadata = current.export_artifacts(str(directory), context)
         node["model_runtimes"] = inspect_model_files(native_metadata, directory)
         if getattr(cap, "learning", None) == "none" and hasattr(current, "_export_initial_state"):
+            from algorithms.export.policy_json import rule_implementation_digest
+
             atomic_json(
                 directory / "policy.json",
                 {
                     "format": "algorithms_policy_v1",
+                    "implementation_sha256": rule_implementation_digest(current.agent_name),
                     "algorithm": current.agent_name,
                     "state": current._export_initial_state,
                 },
@@ -319,6 +322,15 @@ def complete_manifest(manifest, context, wrapper):
     manifest["deployment"] = manifest["agent"]["deployment"]
     manifest["evidence"] = files
     manifest["build"] = build_identity()
+    manifest["site_delivery"] = {
+        "contract": "algorithms.inference.site.v1",
+        "status": "available_for_preparation"
+        if manifest["deployment"]["eligible"]
+        else "requires_runtime_validation",
+        "command": "algorithms-inference",
+        "requirements": manifest["deployment"]["requires"],
+        "reasons": manifest["deployment"]["reasons"],
+    }
     manifest["evaluation"] = getattr(wrapper, "evaluated_policy", None)
     manifest["environment"]["units_status"] = "not_declared_by_simulator_metadata"
     manifest["randomness"] = context.config["runtime"].get("randomness")

@@ -155,8 +155,7 @@ class TypedController(BaseAgent):
             if self.method_variant != "v2":
                 raise ValueError("The household readout requires TI-MARL V2")
             actor_class = HouseholdActor
-        self.actor = actor_class(
-            self.compiler.type_registry,
+        self.actor_constructor = dict(
             d_model=d_model,
             attention_heads=int(actor_cfg.get("attention_heads", 4)),
             **({"variant": self.method_variant} if self.thesis_method else {}),
@@ -183,7 +182,8 @@ class TypedController(BaseAgent):
                     "deterministic_non_idle_logit_margin_by_group_type", {}
                 )
             ),
-        ).to(self.device)
+        )
+        self.actor = actor_class(self.compiler.type_registry, **self.actor_constructor).to(self.device)
         if self.actor_readout in {"household", "household_start"}:
             self.actor.use_partial_ev_outlook = hyper.get("use_partial_ev_outlook", False)
         if self.actor_readout == "household_start":
@@ -1558,6 +1558,46 @@ class TypedController(BaseAgent):
         model_path = root / "ti_marl_model.pth"
         deployment_path = root / "ti_marl_deployment_bundle.pth"
         interface_path = root / "typed_interfaces.resolved.yaml"
+        # Keep each source description loadable by the installed compiler. The
+        # combined resolved registry is useful for inspection and provenance.
+        interface_files = []
+        registry = self.compiler.interface_registry
+        for index, definition in enumerate(registry.interfaces.values()):
+            rel = f"interfaces/site-{index}.yaml"
+            path = root / rel
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(Path(definition.source_path).read_bytes())
+            if type(definition).load(path, profiles=registry.profiles).interface_hash != definition.interface_hash:
+                raise ValueError("Typed interface changed since the evaluated policy was attached")
+            interface_files.append(rel)
+        bindings_path = root / "simulator_bindings.resolved.yaml"
+        bindings_path.write_text(yaml.safe_dump(self.compiler.simulator_bindings.payload, sort_keys=True), encoding="utf-8")
+        # These are source-side bindings. Each live installation binds its channels
+        # to the same typed identifiers and units through its own configuration.
+        serving_contract = {
+            "version": "ti_marl.serving.v1",
+            "input": "typed_runtime_v1",
+            "output": "TypedActionCommand",
+            "actor": deployment_path.name,
+            "interfaces": interface_path.name,
+            "site_interfaces": interface_files,
+            "training_bindings": bindings_path.name,
+            "contract_version": self.compiler.contract_version,
+            "compatibility_signature": asdict(self.compiler.compatibility_signature),
+            "training_step_seconds": getattr(getattr(self, "forecasts", None), "step_seconds", None),
+            "needs_reservation_solver": self.thesis_method,
+            "requires_community_coordinator": getattr(self, "manager", None) is not None,
+            "actor_constructor": self.actor_constructor,
+            "decision_settings": {key: getattr(self.actor, key) for key in (
+                "step_seconds", "tolerance_soc", "departure_margin_seconds",
+                "reserve_programmes_in_certified_window", "use_partial_ev_outlook",
+                "observe_programme_start_solar",
+            ) if hasattr(self.actor, key)},
+            "reservation_error_kw": getattr(self, "reservation_error", None),
+            "metered_export_reserve": getattr(self, "metered_export_reserve", False),
+            "requires_applied_action_feedback": True,
+            "requires_installation_bindings": True,
+        }
         with interface_path.open("w", encoding="utf-8") as handle:
             yaml.safe_dump(
                 self.compiler.resolved_typed_interface(),
@@ -1594,6 +1634,7 @@ class TypedController(BaseAgent):
         torch.save(
             {
                 "format": "ti_marl_deployment_bundle_v1",
+                "serving_contract": serving_contract,
                 **({"extra_policy_state": self._extra_deployment_state(),
                     "hyperparameters": deepcopy(self.config["algorithm"]["hyperparameters"])} if self.thesis_method else {}),
                 "actor": self.actor.state_dict(),
@@ -1653,7 +1694,8 @@ class TypedController(BaseAgent):
                     "path": model_path.name,
                     "format": "ti_marl_torch",
                     "deployable": False,
-                    "config": {"deployable": False},
+                    "config": {"deployable": False, "serving_contract": serving_contract,
+                               "auxiliary_paths": [deployment_path.name, interface_path.name, bindings_path.name, *interface_files]},
                 }
             ],
         }

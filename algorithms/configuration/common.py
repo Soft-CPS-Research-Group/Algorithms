@@ -589,7 +589,22 @@ class ExecutionConfig(BaseModel):
     deucalion: Optional[DeucalionExecutionConfig] = None
 
 
+class ActionConversion(BaseModel):
+    source_unit: str = Field(min_length=1)
+    target_unit: str = Field(min_length=1)
+    positive_scale: float = Field(gt=0, allow_inf_nan=False)
+    negative_scale: float = Field(gt=0, allow_inf_nan=False)
+
+
+class SiteDelivery(BaseModel):
+    building: str = Field(min_length=1)
+    site_id: str = Field(min_length=1)
+    device: Literal["cpu", "gpu"] = "cpu"
+    action_conversions: Dict[str, ActionConversion] = Field(default_factory=dict)
+
+
 class BundleConfig(BaseModel):
+    inference_site: Optional[SiteDelivery] = None
     verification_samples: int = Field(default=32, ge=2, le=1024)
     verification_atol: float = Field(default=1e-5, gt=0)
     verification_rtol: float = Field(default=1e-4, gt=0)

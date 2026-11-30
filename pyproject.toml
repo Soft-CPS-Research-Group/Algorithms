@@ -21,6 +21,7 @@ dev = ["pytest==8.3.2", "onnxruntime==1.20.1", "ruff==0.11.13", "mypy==1.15.0", 
 [project.scripts]
 algorithms-job = "algorithms.runtime.cli:cli_main"
 algorithms-bundle = "algorithms.export.consumer:main"
+algorithms-inference = "algorithms.export.site_delivery:main"
 
 [tool.setuptools]
 py-modules = ["run_experiment"]

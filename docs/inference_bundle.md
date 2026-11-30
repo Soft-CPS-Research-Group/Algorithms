@@ -118,6 +118,28 @@ Algorithms implementation version because behavior lives in that package.
 
 The shared [fixtures](../contracts/bundle/v2/README.md) are the handoff for
 [SOF-100](https://linear.app/softcps/issue/SOF-100) and
-[SOF-101](https://linear.app/softcps/issue/SOF-101). Integration into the separate
-inference service and backend remains tracked there. This delivery verifies the
-Algorithms reference consumer, not an unmodified production inference service.
+[SOF-101](https://linear.app/softcps/issue/SOF-101). The site delivery below adapts a verified export to the managed energAIze Inference service.
+
+## Deliver a policy to one site
+
+In a job, set `outputs.model_artifacts` to `bundle` or `both` and configure the site under `bundle`. The job writes the sealed research bundle and a separate `inference/artifact_manifest.json` for the selected installation.
+
+```yaml
+bundle:
+  inference_site:
+    building: Member_001
+    site_id: my-installation
+    device: cpu
+    action_conversions:
+      electrical_storage:
+        source_unit: fraction
+        target_unit: kW
+        positive_scale: 3
+        negative_scale: 2
+```
+
+The power ratings above are examples. Supply the installation's approved ratings. Omit conversions for outputs already expressed in the required units. For a completed job use `algorithms-inference BUNDLE NEW_DIRECTORY --building Member_001 --site-id my-installation`. The optional `--action-conversions FILE.json` takes the same mapping as the YAML. Register the generated manifest hash in the installation configuration and bind the declared channel names, units and directions to the site. Preparation checks the selected runtime before activation.
+
+Independent ONNX policies use the site's graph and declared encoders. The native backend replays the exported examples with the selected CPU or TensorRT provider. Executable BAU and local RBC policies use their original Algorithms implementation with only the selected observation row. Community rules and verified compositions retain their joint inputs. The CPU worker uses a pinned Algorithms environment and records the physical interval as `episode_step`. A repeated interval with identical values returns the previous action. After a restart, restore the sequence by replaying from its exported start. Names prefixed with `encoded/` identify policy-ready coordinates whose training transformation must be supplied upstream. The source bundle retains its reference samples, which can contain observations from all training sites.
+
+TI-MARL exports its actor, the observation and action contracts, the loadable site descriptions, source simulator bindings, decision interval and solver settings. The actor-only `TypedSitePolicy.from_bundle(...)` adapter accepts a standalone V2 policy and a typed installation registry. Its `propose` method takes a `TypedRuntimeFrame`, received forecast records and the PV meter lag, then returns typed commands following site reservation. The managed service still needs a typed channel adapter and parity evidence for this path. V3 also needs the community coordinator's live state. The weekly oracle and models marked `research` remain identified as such in the source manifest.

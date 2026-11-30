@@ -161,6 +161,12 @@ def finalize_outputs(
         logger.info("Artifact manifest written to {}", manifest_path)
         result_payload["provenance"] = manifest["provenance"]
         result_payload["manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        delivery = (config.get("bundle") or {}).get("inference_site")
+        if delivery:
+            from algorithms.export.site_delivery import prepare
+
+            path = prepare(artifacts_root, path_info["job_dir"] / "inference", **delivery)
+            result_payload["inference_manifest"] = str(path.relative_to(path_info["job_dir"]))
         result_payload["export_status"] = "completed"
         result_payload["deployment"] = manifest["deployment"]
     else:
