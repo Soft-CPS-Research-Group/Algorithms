@@ -3296,8 +3296,10 @@ class AgentTransformerMATD3(BaseAgent):
         action: torch.Tensor,
     ) -> torch.Tensor:
         state = self._per_building[index]
-        span = (state.action_high - state.action_low).clamp_min(1.0e-6)
-        return (2.0 * (action - state.action_low) / span - 1.0).clamp(-1.0, 1.0)
+        low = state.action_low.to(device=action.device)
+        high = state.action_high.to(device=action.device)
+        span = (high - low).clamp_min(1.0e-6)
+        return (2.0 * (action - low) / span - 1.0).clamp(-1.0, 1.0)
 
     def _bc_a_action_weights(
         self,

@@ -396,10 +396,9 @@ class EntityTokenLayoutBuilder:
            If multiple action_fields could prefix-match, the longest one
            wins.
 
-        Within an action_field, segments are picked in sorted ``instance_id``
-        order. When the suffix of ``action_name`` matches a segment's
-        ``instance_id`` exactly, that segment is preferred; otherwise the
-        first unconsumed segment in sorted order is used.
+        Qualified actions bind their physical IDs first. Legacy actions without
+        an ID use the remaining segments of that type in sorted instance order.
+        The returned segments always follow the simulator's action order.
         """
         if len(ca_segments) != len(action_names):
             raise ValueError(
@@ -411,17 +410,14 @@ class EntityTokenLayoutBuilder:
         for seg in ca_segments:
             af = self._ca_action_field_by_type[seg.type_name]
             by_action_field.setdefault(af, []).append(seg)
-        for v in by_action_field.values():
-            v.sort(key=lambda s: s.instance_id or "")
-
-        # Build (action_field, action_name) pairs by matching each action
-        # name to its action_field via exact-or-prefix.
-        all_action_fields = set(by_action_field.keys())
-        ordered: List[TokenSegment] = []
-        # Track which segments we've already consumed (by id()) so each one
-        # is used exactly once.
+        for pool in by_action_field.values():
+            pool.sort(key=lambda segment: segment.instance_id or "")
+        all_action_fields = set(by_action_field)
+        bound: Dict[int, TokenSegment] = {}
         consumed_ids: set = set()
-        for action_name in action_names:
+        # Reserve named devices before filling any unnamed slots.
+        for index in sorted(range(len(action_names)), key=lambda i: action_names[i] in all_action_fields):
+            action_name = action_names[index]
             chosen_field: Optional[str] = None
             if action_name in all_action_fields:
                 chosen_field = action_name
@@ -443,30 +439,22 @@ class EntityTokenLayoutBuilder:
                     f"building {building_id!r}"
                 )
 
-            # Find the next unconsumed segment in this action_field's pool.
-            # Prefer instance_id == suffix-of-action_name when present.
             pool = by_action_field[chosen_field]
-            suffix = action_name[len(chosen_field) + 1 :] if action_name != chosen_field else None
-            picked: Optional[TokenSegment] = None
-            if suffix:
-                for seg in pool:
-                    if id(seg) in consumed_ids:
-                        continue
-                    if seg.instance_id == suffix:
-                        picked = seg
-                        break
-            if picked is None:
-                # Fall back to first unconsumed segment in deterministic order.
-                for seg in pool:
-                    if id(seg) not in consumed_ids:
-                        picked = seg
-                        break
-            if picked is None:
+            if action_name == chosen_field:
+                candidates = [segment for segment in pool if id(segment) not in consumed_ids][:1]
+            else:
+                suffix = action_name[len(chosen_field) + 1:]
+                candidates = [
+                    segment for segment in pool
+                    if segment.instance_id == suffix
+                    or (segment.instance_id or "").rsplit("/", 1)[-1] == suffix
+                ]
+            if len(candidates) != 1 or id(candidates[0]) in consumed_ids:
                 raise ValueError(
-                    f"Cannot satisfy action_names ordering for building "
-                    f"{building_id!r}: ran out of CA segments for "
-                    f"action_field {chosen_field!r} (have {len(pool)})"
+                    f"Cannot uniquely bind action {action_name!r} in building {building_id!r} "
+                    f"to an available asset of type {chosen_field!r}"
                 )
-            ordered.append(picked)
+            picked = candidates[0]
+            bound[index] = picked
             consumed_ids.add(id(picked))
-        return ordered
+        return [bound[index] for index in range(len(action_names))]

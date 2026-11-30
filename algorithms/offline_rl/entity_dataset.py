@@ -34,8 +34,9 @@ Usage example
 from __future__ import annotations
 
 import math
+from functools import cache, partial
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -201,6 +202,44 @@ def _discover_group_cols_from_schema(
     raise ValueError(f"No rows with a complete layout for group (obs_dim={obs_dim}, action_dim={action_dim})")
 
 
+CohortSplit = Tuple[EntityOfflineDataset, EntityOfflineDataset, AgentGroupSpec, ObservationStandardiser]
+
+
+def cohort_dataset_loader(
+    data_dir: Path, obs_dim: int, action_dim: int,
+    train_data_seeds: Optional[Sequence[int]], val_seeds: Optional[Sequence[int]],
+) -> Callable[[], CohortSplit]:
+    """Read and standardise once per cohort, on the first optimiser seed that needs it."""
+    return cache(partial(
+        load_entity_dataset, data_dir, obs_dim=obs_dim, action_dim=action_dim,
+        train_data_seeds=train_data_seeds, val_seeds=val_seeds, standardise=True,
+    ))
+
+
+def select_entity_seed_files(
+    data_dir: Path,
+    train_data_seeds: Optional[Sequence[int]],
+    val_seeds: Optional[Sequence[int]],
+) -> List[Path]:
+    """Resolve the same cohort inputs for preflight and training, without reading transitions."""
+    parquet_files = sorted(data_dir.glob("seed_*.parquet"))
+    if not parquet_files:
+        raise FileNotFoundError(f"No seed_*.parquet files found in {data_dir}")
+
+    files_by_seed = {int(path.stem.removeprefix("seed_")): path for path in parquet_files}
+    if val_seeds and set(val_seeds).difference(files_by_seed):
+        raise ValueError("Missing parquet for a requested validation seed")
+    if train_data_seeds is not None:
+        if not train_data_seeds or not val_seeds or set(train_data_seeds).intersection(val_seeds):
+            raise ValueError("Explicit training and validation seeds must be disjoint and nonempty")
+        selected = set(train_data_seeds).union(val_seeds)
+        if selected.difference(files_by_seed):
+            raise ValueError(f"Missing seed parquets: {sorted(selected.difference(files_by_seed))}")
+        parquet_files = [files_by_seed[seed] for seed in sorted(selected)]
+
+    return parquet_files
+
+
 def load_entity_dataset(
     data_dir: Path,
     *,
@@ -231,21 +270,7 @@ def load_entity_dataset(
     device:
         Torch device for returned tensors.
     """
-    data_dir = Path(data_dir)
-    parquet_files = sorted(data_dir.glob("seed_*.parquet"))
-    if not parquet_files:
-        raise FileNotFoundError(f"No seed_*.parquet files found in {data_dir}")
-
-    files_by_seed = {int(path.stem.removeprefix("seed_")): path for path in parquet_files}
-    if val_seeds and set(val_seeds).difference(files_by_seed):
-        raise ValueError("Missing parquet for a requested validation seed")
-    if train_data_seeds is not None:
-        if not train_data_seeds or not val_seeds or set(train_data_seeds).intersection(val_seeds):
-            raise ValueError("Explicit training and validation seeds must be disjoint and nonempty")
-        selected = set(train_data_seeds).union(val_seeds)
-        if selected.difference(files_by_seed):
-            raise ValueError(f"Missing seed parquets: {sorted(selected.difference(files_by_seed))}")
-        parquet_files = [files_by_seed[seed] for seed in sorted(selected)]
+    parquet_files = select_entity_seed_files(Path(data_dir), train_data_seeds, val_seeds)
 
     # A dimensional match is insufficient when different seeds have different devices.
     cohort_columns = None
