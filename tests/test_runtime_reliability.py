@@ -19,6 +19,7 @@ from algorithms.runtime.paths import _prepare_paths
 from algorithms.runtime.randomness import RandomStreams, derived_seed
 from algorithms.runtime.tracking import mlflow, tracking_session
 from utils.checkpoint_manager import CheckpointManager
+from utils.entity_adapter import EntityContractAdapter
 
 
 def base_config():
@@ -112,6 +113,61 @@ def test_observation_caches_track_mutable_inputs_and_encoder_rebinding():
     wrapper._restore_entity_layout_state({"wrapper": {}})
     assert wrapper._encode_observations_for_model(rows)[0].item() == 20.0
     assert wrapper._encode_profiled_observations(rows) == {}
+
+
+@pytest.mark.parametrize("learn", [True, False])
+@pytest.mark.parametrize("successor_width", [2, 3])
+def test_transition_keeps_each_layouts_encodings(learn, successor_width):
+    wrapper = SimulationController.__new__(SimulationController)
+    raw_context, profiles, received = {}, {}, {}
+    wrapper.model = SimpleNamespace(
+        set_transition_context=lambda **values: raw_context.update(values),
+        set_profiled_transition_context=lambda **values: profiles.update(values),
+        observe_transition=lambda **values: received.update(values),
+        learn_transition=lambda transition, schedule: received.update(
+            observations=transition.observations, next_observations=transition.next_observations
+        ),
+    )
+    wrapper._entity_interface_mode = True
+    wrapper._entity_model_observations_direct = False
+    wrapper._entity_step_info = {}
+    wrapper._entity_adapter = EntityContractAdapter(
+        SimpleNamespace(), normalization_enabled=True, clip=True
+    )
+    wrapper._refresh_update_schedule = lambda: None
+    wrapper._resolve_building_names = lambda: ["home"]
+    wrapper.global_step = 0
+    wrapper.update_step = wrapper.update_target_step = wrapper.initial_exploration_done = False
+
+    def bind_layout(width, high):
+        wrapper._configure_model_observation_profiles()
+        wrapper.observation_names = [[f"load_{n}" for n in range(width)]]
+        wrapper.observation_space = [
+            SimpleNamespace(low=np.zeros(width), high=np.full(width, high))
+        ]
+        wrapper._entity_profile_adapters["manager"] = SimpleNamespace(
+            normalize_observation=lambda **kw: kw["observation"] / kw["observation_space"].high * 2
+        )
+
+    bind_layout(2, 4.0)
+    source = [np.array([1.0, 2.0])]
+    boundary = wrapper._capture_previous_layout_observations(source)
+    source[0][:] = -1.0
+    bind_layout(successor_width, 8.0)
+    successor = [np.full(successor_width, 6.0)]
+    wrapper.update(
+        source, [[0.0]], [0.0], successor, False, False, learn=learn, previous_layout=boundary
+    )
+
+    np.testing.assert_array_equal(raw_context["raw_observations"][0], [1.0, 2.0])
+    np.testing.assert_array_equal(received["observations"][0], [0.25, 0.5])
+    np.testing.assert_array_equal(received["next_observations"][0], np.full(successor_width, 0.75))
+    np.testing.assert_array_equal(
+        profiles["profiled_encoded_observations"]["manager"][0], [0.5, 1.0]
+    )
+    np.testing.assert_array_equal(
+        profiles["profiled_encoded_next_observations"]["manager"][0], np.full(successor_width, 1.5)
+    )
 
 
 def test_atomic_json_preserves_previous_record_on_nonfinite_failure(tmp_path):

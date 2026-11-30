@@ -319,12 +319,16 @@ def run_episodes(
             )
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             entity_layout_snapshot = None
+            previous_layout_observations = None
             model_topology_snapshot = None
             restore_model_topology = None
             if self._entity_interface_mode:
                 if self._entity_adapter is not None and self._entity_adapter.needs_rebuild(
                     next_observations_raw
                 ):
+                    previous_layout_observations = self._capture_previous_layout_observations(
+                        observations
+                    )
                     entity_layout_snapshot = self._snapshot_entity_layout_state()
                 next_observations = self._apply_entity_layout(
                     next_observations_raw,
@@ -404,6 +408,8 @@ def run_episodes(
 
             topology_transition_recorded = False
             if self._topology_changed_during_step:
+                if previous_layout_observations is None:
+                    raise RuntimeError("Topology changed without preserved decision observations.")
                 handles_cross_topology = bool(
                     getattr(self.model, "handles_cross_topology_transitions", False)
                 )
@@ -420,13 +426,8 @@ def run_episodes(
                     if not episode_deterministic and not handles_cross_topology:
                         transition_hook = getattr(self.model, "record_topology_transition", None)
                         if callable(transition_hook):
-                            transition_observations = (
-                                [np.asarray(obs, dtype=np.float64) for obs in observations]
-                                if self._entity_model_observations_direct
-                                else self._encode_observations_for_model(observations)
-                            )
                             transition_hook(
-                                observations=transition_observations,
+                                observations=previous_layout_observations.encoded,
                                 actions=actions,
                                 rewards=rewards,
                                 terminated=terminated,
@@ -468,6 +469,7 @@ def run_episodes(
                     terminated=terminated,
                     truncated=truncated,
                     learn=False,
+                    previous_layout=previous_layout_observations,
                 )
                 model_update_duration = time.perf_counter() - phase_start_time
                 self._last_model_update_seconds = model_update_duration
@@ -542,6 +544,7 @@ def run_episodes(
                                     next_observations,
                                     terminated=terminated,
                                     truncated=truncated,
+                                    previous_layout=previous_layout_observations,
                                 )
                         else:
                             self.update(
