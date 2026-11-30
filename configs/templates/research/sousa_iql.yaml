@@ -21,6 +21,9 @@ simulator:
     timeseries_final_episode_only: true
     final_episode_only: true
   random_seed: 200
+  simulation_start_time_step: 0
+  simulation_end_time_step: 35039
+  episode_time_steps: 35040
 training:
   episodes: 0
   seed: 22

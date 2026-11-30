@@ -14,7 +14,16 @@ Mount the 15-minute schema and its data under `/data/datasets/<dataset_name>/`. 
 
 Jorge's recipes reconstruct the published schedules. For TransformerMATD3, the dissertation specifies a deterministic demonstrator without naming the class. The recipe selects `RBCSmartPolicy` and inherits the remaining unpublished settings from the archived cost4 implementation. The catalogue also includes the [conventional MATD3 comparator](../comparators/matd3.yaml). The historical MATD3 actor depends on the runtime safety projection for the reported behaviour. To reproduce a particular result, match the original dataset, event schedule, checkpoint and resolved job config.
 
-For Sousa, mount the V46 transitions from the historical RBCSmart collector in `/data/offline/transitions/`. Both recipes pool data seeds 22–30, hold out 31, fit nine initialisations and choose the lowest validation MSE per cohort. The in-job evaluation uses seed 200. To evaluate on the remaining scenarios, load the prepared model, use the matching evaluation inputs and set `simulator.random_seed` to 201–209 in separate jobs. A random seed alone cannot change a fixed input time series. See [offline inputs and exports](../../../docs/offline_rl/README.md).
+For Sousa, mount the V46 transitions in `/data/offline/transitions/`. To generate the dissertation's inputs, run the following collector command once from the checkout with the dataset mounted. Use a separate output directory for each collection protocol. Each seed covers one year at 15-minute resolution.
+
+```bash
+python scripts/collect_rbcsmart_dataset.py \
+  --schema /data/datasets/citylearn_three_phase_electrical_service_demo_15min_parquet/schema.json \
+  --seeds 22 23 24 25 26 27 28 29 30 31 --episodes 1 --episode-steps 35040 \
+  --output-dir /data/offline/transitions
+```
+
+Both recipes pool data seeds 22–30, hold out 31, fit nine initialisations and choose the lowest validation MSE per cohort. The in-job evaluation uses seed 200. To evaluate on the remaining scenarios, load the prepared model, use the matching evaluation inputs and set `simulator.random_seed` to 201–209 in separate jobs. A random seed alone cannot change a fixed input time series. See [offline inputs and exports](../../../docs/offline_rl/README.md).
 
 Validate a job locally or in the worker image before mounting the training inputs.
 

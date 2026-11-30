@@ -397,3 +397,22 @@ def test_cohort_can_first_appear_in_later_parquet_row_group(tmp_path):
     )
     assert (len(train), len(val)) == (2, 2)
     assert (len(group.obs_names), len(group.action_names)) == (6, 2)
+
+
+def test_collector_rejects_completed_daily_data_for_an_annual_request(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"seconds_per_time_step": 900}))
+    (tmp_path / ".collect.done").write_text("{}")
+    (tmp_path / "manifest.json").write_text(json.dumps({"episode_time_steps": 96}))
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.collect_rbcsmart_dataset", "--schema", str(schema),
+         "--output-dir", str(tmp_path), "--episode-steps", "35040", "--episodes", "1"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0
+    assert "different protocol" in result.stderr
+    assert (tmp_path / ".collect.done").exists()

@@ -667,17 +667,28 @@ def main(argv: List[str] | None = None) -> int:
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Per-stage idempotency: short-circuit if .collect.done is present and
-    # the caller has not explicitly opted in to a fresh re-collection via
-    # --no-skip-existing.  --smoke always re-runs to validate the pipeline.
+    schema_hash = hashlib.sha256(Path(args.schema).read_bytes()).hexdigest()[:16]
     collect_done_path = out_dir / ".collect.done"
+    manifest_path = out_dir / "manifest.json"
     if args.skip_existing and collect_done_path.exists() and not args.smoke:
-        print(
-            f"[collect] .collect.done present at {out_dir} — skipping "
-            f"(use --no-skip-existing to force re-collection).",
-            flush=True,
-        )
-        return 0
+        manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+        requested = {
+            "schema_hash": schema_hash,
+            "episodes_per_seed": episodes_per_seed,
+            "episode_time_steps": episode_steps,
+            "seeds": sorted(seeds),
+        }
+        if manifest.get("seeds") is not None:
+            manifest["seeds"] = sorted(manifest["seeds"])
+        if any(manifest.get(key) != value for key, value in requested.items()):
+            raise ValueError(
+                "Existing collection has a different protocol. "
+                "Choose a separate output directory or use --no-skip-existing."
+            )
+        if all((out_dir / f"seed_{seed}.parquet").is_file() for seed in seeds):
+            print(f"[collect] requested collection already complete at {out_dir}", flush=True)
+            return 0
+    collect_done_path.unlink(missing_ok=True)
 
     print(f"[collect] schema:            {args.schema}")
     print(f"[collect] output_dir: {out_dir}")
@@ -687,7 +698,6 @@ def main(argv: List[str] | None = None) -> int:
     print(f"[collect] offline: {args.offline}")
     print(f"[collect] reward: CostServiceCommunityFeasiblePrecisionRewardV46 (live)")
 
-    schema_hash = hashlib.sha256(Path(args.schema).read_bytes()).hexdigest()[:16]
     print(f"[collect] schema_hash: {schema_hash}...")
 
     seed_files: Dict[int, Path] = {}
@@ -729,15 +739,13 @@ def main(argv: List[str] | None = None) -> int:
                 n_rows_seed = streaming_writer.close()
             if not n_rows_seed:
                 raise ValueError(f"No transitions collected for seed {seed}")
+            _action_variance_check_from_parquet(pending)
             pending.replace(seed_path)
         seed_files[seed] = seed_path
         n_rows_total += n_rows_seed
 
         if first_seed_path is None:
             first_seed_path = seed_path
-
-        # Action variance check: read only action cols back from parquet (memory-efficient)
-        _action_variance_check_from_parquet(seed_path)
 
         # Compute group summary from lightweight read
         agent_groups = _agent_group_summary_from_parquet(seed_path)
