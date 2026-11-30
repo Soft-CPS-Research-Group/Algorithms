@@ -4,6 +4,7 @@ import json
 import sys
 
 import numpy as np
+import pytest
 
 from utils import wrapper_citylearn as wrapper_module
 from utils.wrapper_citylearn import Wrapper_CityLearn
@@ -177,7 +178,8 @@ def test_stall_watchdog_cancels_only_after_completion_progress_write(tmp_path, m
     assert events[-2:] == ["progress", "cancel"]
 
 
-def test_lightweight_step_progress_updates_without_phase_heartbeats(tmp_path):
+@pytest.mark.parametrize(("settings", "interval"), [({}, 25), ({"progress_update_interval": 4}, 4)])
+def test_lightweight_step_progress_updates_without_phase_heartbeats(tmp_path, settings, interval):
     wrapper = Wrapper_CityLearn(
         env=_DummyEnv(),
         config={
@@ -187,7 +189,7 @@ def test_lightweight_step_progress_updates_without_phase_heartbeats(tmp_path):
             "tracking": {
                 "progress_updates_enabled": True,
                 "progress_phase_updates_enabled": False,
-                "progress_update_interval": 4,
+                **settings,
             },
         },
         job_id="lightweight-progress-test",
@@ -195,13 +197,13 @@ def test_lightweight_step_progress_updates_without_phase_heartbeats(tmp_path):
     updates = []
     wrapper.progress_tracker.update = lambda **payload: updates.append(payload)
 
-    wrapper.global_step = 3
+    wrapper.global_step = interval - 1
     wrapper._write_step_progress(
         episode=0,
-        step=2,
+        step=interval - 2,
         episode_total=2,
-        step_total=8,
-        global_step_total=16,
+        step_total=interval * 2,
+        global_step_total=interval * 4,
         rewards=[-1.0],
         step_duration=0.5,
         normal_step_duration=0.4,
@@ -209,13 +211,13 @@ def test_lightweight_step_progress_updates_without_phase_heartbeats(tmp_path):
     )
     assert updates == []
 
-    wrapper.global_step = 4
+    wrapper.global_step = interval
     wrapper._write_step_progress(
         episode=0,
-        step=3,
+        step=interval - 1,
         episode_total=2,
-        step_total=8,
-        global_step_total=16,
+        step_total=interval * 2,
+        global_step_total=interval * 4,
         rewards=[-0.5],
         step_duration=0.6,
         normal_step_duration=0.45,
@@ -223,7 +225,7 @@ def test_lightweight_step_progress_updates_without_phase_heartbeats(tmp_path):
     )
 
     assert len(updates) == 1
-    assert updates[0]["global_step"] == 4
+    assert updates[0]["global_step"] == interval
     assert updates[0]["status"] == "running"
     assert updates[0]["extra"]["phase"] == "step_end"
     assert updates[0]["extra"]["update_duration_seconds"] == 0.15
