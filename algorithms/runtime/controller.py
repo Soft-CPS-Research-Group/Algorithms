@@ -744,6 +744,13 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             ],
         }
 
+        if metadata["topology_mode"] == "dynamic" and "LocalMPC" in self._algorithm_names:
+            # Only changes already applied by the simulator are observable.
+            metadata["applied_topology_changes"] = tuple(
+                (event["id"], event["target_member_id"]) for event in (getattr(self.env, "topology_event_log", ()) or ())
+                if event.get("applied")
+            )
+
         attach = getattr(self.model, "attach_environment", None)
         if callable(attach):
             from algorithms.runtime.randomness import call_hook

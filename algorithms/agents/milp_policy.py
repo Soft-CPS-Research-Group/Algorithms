@@ -73,7 +73,7 @@ class MILPPolicy(BaseAgent):
             problem_id="milp-mpc-attachment",
             horizon=1,
             timestep_hours=self.forecast.timestep_hours,
-            series=complete_idle_series([], action_inventory(self.forecast.schema, self._site_names()), 1),
+            series=complete_idle_series([], self._initial_inventory(), 1),
             metadata={},
         )
         self.converter = TotalOracleReplayPolicy({}, schedule=idle)
@@ -85,6 +85,12 @@ class MILPPolicy(BaseAgent):
         self._decision_log = None
         self._plan_step = None
         self._planned_starts = {}
+
+    def _initial_inventory(self):
+        return action_inventory(self.forecast.schema, self._site_names())
+
+    def _artifact_sites(self):
+        return self.converter._building_names
 
     def _make_forecast(self, *args, **kwargs):
         return BoundedDatasetForecast(*args, **kwargs)
@@ -274,8 +280,7 @@ class MILPPolicy(BaseAgent):
             "service_phase_optimal": result.service_phase_optimal,
         }
         if result.schedule is None:
-            self._record({**row, "decision_seconds": time.perf_counter() - begin, "failed": True})
-            raise RuntimeError(f"MILP has no feasible plan at step {self._step}: {result.solver}")
+            return self._no_plan({**row, "decision_seconds": time.perf_counter() - begin, "failed": True})
         schedule = result.schedule
         if self.continuation_steps:
             prices = problem.price_eur_per_kwh[:self.horizon_steps]
@@ -321,6 +326,10 @@ class MILPPolicy(BaseAgent):
         self._record(row)
         return actions
 
+    def _no_plan(self, row):
+        self._record(row)
+        raise RuntimeError(f"MILP has no feasible plan at step {self._step}: {row['solver']}")
+
     def _execute(self, observations, offset):
         actions = self.converter.predict_at_step(observations, schedule_step=offset)
         for cycle in self._planned_starts.get(offset, ()):
@@ -359,7 +368,7 @@ class MILPPolicy(BaseAgent):
         }
         (destination / "milp_decisions.json").write_text(json.dumps(self._rows, indent=2) + "\n")
         artifacts = []
-        for i, bid in enumerate(self.converter._building_names):
+        for i, bid in enumerate(self._artifact_sites()):
             name = f"policy_agent_{i}.json"
             (destination / name).write_text(
                 json.dumps({**shared, "building_id": bid}, indent=2) + "\n"

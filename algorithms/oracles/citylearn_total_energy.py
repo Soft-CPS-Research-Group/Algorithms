@@ -27,7 +27,11 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from algorithms.oracles.citylearn_contract import action_inventory, validate_static_oracle_schema
+from algorithms.oracles.citylearn_contract import (
+    UnsupportedEquipmentModel,
+    action_inventory,
+    validate_static_oracle_schema,
+)
 from algorithms.oracles.citylearn_ev import deterministic_ev_initial_soc
 from algorithms.oracles.total_energy_milp import (
     DeferrableCycle,
@@ -284,7 +288,7 @@ def _stationary_asset(
     if not storage:
         return None
     if bool(storage.get("autosize", False)):
-        raise ValueError("Autosized stationary batteries are not supported.")
+        raise UnsupportedEquipmentModel("Autosized stationary batteries are not supported.")
     attributes = dict(storage.get("attributes") or {})
     capacity = _non_negative(
         f"{building_id}.electrical_storage.capacity", attributes.get("capacity")
@@ -562,7 +566,7 @@ def build_citylearn_total_energy_problem(
             (pv.get("attributes") or {}).get("generation_mode", "absolute")
         ).lower()
         if generation_mode != "absolute":
-            raise ValueError(
+            raise UnsupportedEquipmentModel(
                 f"{building_id} PV generation_mode={generation_mode!r}; this adapter "
                 "requires absolute solar_generation kWh."
             )
@@ -591,7 +595,7 @@ def build_citylearn_total_energy_problem(
         for charger_id, charger in (building.get("chargers") or {}).items():
             charger_count += 1
             if bool(charger.get("autosize", False)):
-                raise ValueError("Autosized EV chargers are not supported.")
+                raise UnsupportedEquipmentModel("Autosized EV chargers are not supported.")
             frame = read_frame(dataset_root, charger.get("charger_simulation"))
             if end > len(frame):
                 raise ValueError(f"Requested source window exceeds charger {charger_id!r}.")
@@ -626,7 +630,7 @@ def build_citylearn_total_energy_problem(
                     )
                 battery = definition.get("battery") or {}
                 if bool(battery.get("autosize", False)):
-                    raise ValueError("Autosized EV batteries are not supported.")
+                    raise UnsupportedEquipmentModel("Autosized EV batteries are not supported.")
                 battery_attributes = dict(battery.get("attributes") or {})
                 capacity = _non_negative(
                     f"{ev_id}.battery.capacity", battery_attributes.get("capacity")

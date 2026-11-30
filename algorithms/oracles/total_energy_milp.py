@@ -26,8 +26,8 @@ from __future__ import annotations
 
 import json
 import math
-from time import monotonic
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any, Literal, Mapping, Optional, Sequence
 
 import numpy as np
@@ -111,6 +111,10 @@ def _phase_connection(value: str) -> str:
 
 
 def _validate_power_envelopes(asset: Any) -> None:
+    for key in ("first_charge_kw", "first_discharge_kw"):
+        value = getattr(asset, key)
+        if value is not None:
+            object.__setattr__(asset, key, _finite(key, value, minimum=0.0))
     for field_name in ("charge_power_envelope", "discharge_power_envelope"):
         envelope = tuple(tuple(float(x) for x in line) for line in getattr(asset, field_name))
         if any(len(line) != 2 or not all(math.isfinite(x) for x in line) for line in envelope):
@@ -142,6 +146,8 @@ class StorageAsset:
     charge_power_envelope: tuple[tuple[float, float], ...] = ()
     discharge_power_envelope: tuple[tuple[float, float], ...] = ()
     reserve_is_discharge_only: bool = False
+    first_charge_kw: Optional[float] = None
+    first_discharge_kw: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not str(self.building_id).strip() or not str(self.action_name).strip():
@@ -191,7 +197,9 @@ class StorageAsset:
         _validate_power_envelopes(self)
 
     def to_dict(self) -> dict[str, Any]:
-        return {field_name: getattr(self, field_name) for field_name in self.__dataclass_fields__}
+        # Preserve the serialized contract of offline problems without live caps.
+        return {key: value for key in self.__dataclass_fields__
+                if (value := getattr(self, key)) is not None}
 
 
 @dataclass(frozen=True)
@@ -219,6 +227,8 @@ class EVSession:
     charge_power_envelope: tuple[tuple[float, float], ...] = ()
     discharge_power_envelope: tuple[tuple[float, float], ...] = ()
     allow_charge_clipping: bool = False
+    first_charge_kw: Optional[float] = None
+    first_discharge_kw: Optional[float] = None
 
     def __post_init__(self) -> None:
         _validate_power_envelopes(self)
@@ -286,7 +296,9 @@ class EVSession:
         return self.end_time_step - self.start_time_step + 1
 
     def to_dict(self) -> dict[str, Any]:
-        return {field_name: getattr(self, field_name) for field_name in self.__dataclass_fields__}
+        # Preserve the serialized contract of offline problems without live caps.
+        return {key: value for key in self.__dataclass_fields__
+                if (value := getattr(self, key)) is not None}
 
 
 @dataclass(frozen=True)
@@ -816,6 +828,10 @@ def _solve(
         discharge_limit = asset.max_discharge_kw * problem.timestep_hours
         upper_bounds[variables.charge] = charge_limit
         upper_bounds[variables.discharge] = discharge_limit
+        if asset.first_charge_kw is not None:
+            upper_bounds[variables.charge[0]] = min(charge_limit, asset.first_charge_kw * problem.timestep_hours)
+        if asset.first_discharge_kw is not None:
+            upper_bounds[variables.discharge[0]] = min(discharge_limit, asset.first_discharge_kw * problem.timestep_hours)
         upper_bounds[variables.soc] = asset.capacity_kwh
         if asset.reserve_is_discharge_only:
             # Valid strengthening: charging cannot lower energy and discharge
@@ -905,6 +921,10 @@ def _solve(
         min_discharge = session.min_discharge_kw * problem.timestep_hours
         upper_bounds[variables.charge] = charge_limit
         upper_bounds[variables.discharge] = discharge_limit
+        if session.first_charge_kw is not None:
+            upper_bounds[variables.charge[0]] = min(charge_limit, session.first_charge_kw * problem.timestep_hours)
+        if session.first_discharge_kw is not None:
+            upper_bounds[variables.discharge[0]] = min(discharge_limit, session.first_discharge_kw * problem.timestep_hours)
         upper_bounds[variables.soc] = session.capacity_kwh
         lower_bounds[variables.soc] = session.minimum_energy_kwh
         if session.max_discharge_kw == 0:
