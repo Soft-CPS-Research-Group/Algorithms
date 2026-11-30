@@ -227,6 +227,18 @@ def test_dynamic_attachment_fault_and_recovery(tmp_path, monkeypatch):
     assert policy.order == ("A",)
     attach(["B", "A"])
 
+    reads = []
+
+    def delivery(now):
+        reads.append(now)
+        return {site: {"site": site, "time": now} for site in ("A", "B")}
+
+    monkeypatch.setattr(policy.archive, "at", delivery)
+    for now in (900, 1800, 0):  # A new episode can move the clock backwards.
+        for site in policy.order:
+            assert policy.sites[site].site_forecast(site, now) == {"site": site, "time": now}
+    assert reads == [900, 1800, 0]
+
     def measured_solve(unit, observations, deterministic):
         return [[0.25]]
 
@@ -251,7 +263,8 @@ def test_dynamic_attachment_fault_and_recovery(tmp_path, monkeypatch):
     assert len(artifacts) == 2  # B left; its stable directory and decision history survive.
 
 
-def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path):
+@pytest.mark.parametrize("demand_and_solar", ["issued", "perfect"])
+def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_solar):
     # An intentionally absent charger file ensures an EV cannot be selected by peeking at its calendar.
     battery = {
         "capacity": 20,
@@ -291,7 +304,8 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path):
     }
     path = tmp_path / "schema.json"
     path.write_text(json.dumps(schema))
-    (tmp_path / "load.parquet").touch()  # Only used to locate the dataset directory.
+    # There is no PV record for this site. Only the perfect variant may read future load.
+    pd.DataFrame({"non_shiftable_load": np.full(96, 0.75)}).to_parquet(tmp_path / "load.parquet")
     issued = tmp_path / "issued.jsonl"
     issued.write_text(
         json.dumps(
@@ -315,6 +329,7 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path):
             "algorithm": {
                 "hyperparameters": {
                     "issued_forecasts_path": str(issued),
+                    "demand_and_solar": demand_and_solar,
                     "forecast_error_kw": 0,
                     "time_limit_seconds": 1,
                     "mip_relative_gap": 0.01,
@@ -395,7 +410,17 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path):
     assert ev.end_time_step == 7 and ev.first_charge_kw == 2
     assert ev.required_final_energy_kwh == pytest.approx(16)
     assert unit._measured(problem, [[]])[1][("A", ev.action_name)] == pytest.approx((12, 20))
-    np.testing.assert_allclose(problem.base_net_load_kwh[0, :2], [0.25, 0.5])
+    next_load = 0.5 if demand_and_solar == "issued" else 0.75
+    np.testing.assert_allclose(problem.base_net_load_kwh[0, :2], [0.25, next_load])
+    # A site without a PV unit need not expose a solar meter.
+    del unit.live.indices["building"][1]["solar_generation"]
+    no_panel = unit._build_problem(0, 96, [[]])
+    np.testing.assert_array_equal(no_panel.base_net_load_kwh, problem.base_net_load_kwh)
+    # With a PV unit, a missing generation measurement is material.
+    unit.live.indices["pv"] = ({"A/panel": 0}, {})
+    with pytest.raises(SiteUnavailable, match="PV"):
+        unit._build_problem(0, 96, [[]])
+    del unit.live.indices["pv"]
     unit.live.status = {
         "asset_availability": [
             {

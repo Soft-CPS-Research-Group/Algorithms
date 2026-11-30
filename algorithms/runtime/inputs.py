@@ -161,11 +161,88 @@ def validate_table(path, *, required_end=None, seconds=3600, contract=None):
     }
 
 
+def validated_agent_assets(config):
+    # Agent-specific input assets share the same integrity record. Output paths
+    # (e.g. traces) are deliberately not treated as inputs.
+    asset_keys = {
+        "tokenizer_config_path",
+        "typed_interfaces_dir",
+        "simulator_bindings_path",
+        "model_dir",
+        "dataset_path",
+        "schedule_path",
+        "bc_oracle_schedule_path",
+        "issued_forecasts_path",
+        "samples_path",
+        "archive_path",
+        "validation_archive_path",
+        "training_tariffs_path",
+        "bau_result_path",
+    }
+
+    def agent_assets(value, label):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in asset_keys and isinstance(child, str) and child:
+                    path = (
+                        configuration_asset(child)
+                        if key == "tokenizer_config_path"
+                        else Path(child)
+                    )
+                    yield f"{label}.{key}", path.expanduser().resolve()
+                elif isinstance(child, (dict, list)):
+                    yield from agent_assets(child, f"{label}.{key}")
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from agent_assets(child, f"{label}[{index}]")
+
+    assets = []
+    for index, stage in enumerate(config.get("pipeline", [])):
+        parameters = stage.get("hyperparameters") or {}
+        ignored = set()
+        if stage.get("algorithm") == "GNNDT" and parameters.get("phase") != "fit":
+            ignored.update(("archive_path", "validation_archive_path"))
+        if stage.get("algorithm") == "PASPO" and parameters.get("phase") != "train":
+            ignored.add("samples_path")
+        for label, path in agent_assets(stage, f"pipeline[{index}]"):
+            if label.rsplit(".", 1)[-1] not in ignored:
+                assets.append((label, path))
+    assets.extend(agent_assets(config.get("evaluation", {}), "evaluation"))
+    assets.extend(
+        agent_assets((config.get("tracking") or {}).get("action_audit"), "tracking.action_audit")
+    )
+    file_fields = {
+        "issued_forecasts_path",
+        "simulator_bindings_path",
+        "samples_path",
+        "archive_path",
+        "validation_archive_path",
+        "training_tariffs_path",
+        "bau_result_path",
+    }
+    missing = {}
+    for label, path in assets:
+        field = label.rsplit(".", 1)[-1]
+        if field == "typed_interfaces_dir":
+            present = path.is_dir()
+        elif field in file_fields:
+            present = path.is_file()
+        else:
+            present = path.exists()
+        if not present:
+            missing.setdefault(path, label)
+    if missing:
+        detail = "\n".join(f"  {label}: {path}" for path, label in missing.items())
+        raise FileNotFoundError(f"Missing agent input mounts:\n{detail}")
+    return assets
+
+
 def validate_inputs(config, schema):
     if not isinstance(schema, dict):
         raise ValueError(
             "Jobs require an existing local JSON dataset schema; remote dataset names are not resolved implicitly"
         )
+    assets = validated_agent_assets(config)
     simulator = config["simulator"]
     root = Path(schema.get("root_directory", ".")).resolve()
     seconds = float(schema.get("seconds_per_time_step", 3600))
@@ -237,49 +314,8 @@ def validate_inputs(config, schema):
                     "references": [f"simulator.{key}"],
                 }
             )
-    # Agent-specific input assets share the same integrity record. Output paths
-    # (e.g. traces) are deliberately not treated as inputs.
-    asset_keys = {
-        "tokenizer_config_path",
-        "typed_interfaces_dir",
-        "simulator_bindings_path",
-        "model_dir",
-        "dataset_path",
-        "schedule_path",
-        "bc_oracle_schedule_path",
-        "issued_forecasts_path",
-        "samples_path",
-        "archive_path",
-        "validation_archive_path",
-        "training_tariffs_path",
-        "bau_result_path",
-    }
-
-    def agent_assets(value, label):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if key in asset_keys and isinstance(child, str) and child:
-                    path = (
-                        configuration_asset(child)
-                        if key == "tokenizer_config_path"
-                        else Path(child)
-                    )
-                    yield f"{label}.{key}", path.expanduser().resolve()
-                elif isinstance(child, (dict, list)):
-                    yield from agent_assets(child, f"{label}.{key}")
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                yield from agent_assets(child, f"{label}[{index}]")
-
-    assets = list(agent_assets(config.get("pipeline", []), "pipeline"))
-    assets.extend(agent_assets(config.get("evaluation", {}), "evaluation"))
-    assets.extend(
-        agent_assets((config.get("tracking") or {}).get("action_audit"), "tracking.action_audit")
-    )
     asset_records = {}
     for label, asset in assets:
-        if not asset.exists():
-            raise FileNotFoundError(f"Missing agent input {label}: {asset}")
         files = (
             sorted(path for path in asset.rglob("*") if path.is_file())
             if asset.is_dir()

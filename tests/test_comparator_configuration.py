@@ -86,3 +86,41 @@ def test_ideal_teacher_and_weekly_oracle_share_solve_and_continuation_defaults()
     teacher = validate_config(config).pipeline[0].hyperparameters.teacher_solver
     oracle = validate_config(recipe("weekly-oracle")).pipeline[0].hyperparameters
     assert teacher.model_dump() == oracle.model_dump()
+
+
+def test_comparator_inputs_cover_phase_specific_mounts_before_simulator_startup(tmp_path):
+    from algorithms.runtime.inputs import validated_agent_assets
+
+    interfaces = tmp_path / "interfaces"
+    interfaces.mkdir()
+    bindings = interfaces / "simulator.yaml"
+    bindings.touch()
+    shared = {
+        "typed_interfaces_dir": str(interfaces),
+        "simulator_bindings_path": str(bindings),
+        "issued_forecasts_path": str(tmp_path / "forecast.jsonl"),
+    }
+    settings = {
+        **shared,
+        "phase": "fit",
+        "archive_path": str(tmp_path / "train.jsonl"),
+        "validation_archive_path": str(tmp_path / "validation.jsonl"),
+    }
+    job = {
+        "tracking": {"action_audit": shared},
+        "pipeline": [{"algorithm": "GNNDT", "hyperparameters": settings}],
+    }
+    with pytest.raises(FileNotFoundError) as failure:
+        validated_agent_assets(job)
+    assert str(failure.value).count("forecast.jsonl") == 1
+    assert "train.jsonl" in str(failure.value) and "validation.jsonl" in str(failure.value)
+    (tmp_path / "forecast.jsonl").touch()
+    settings["phase"] = "evaluate"
+    validated_agent_assets(job)
+
+
+def test_thesis_maddpg_requires_its_typed_single_simulator_adapter():
+    job = recipe("maddpg")
+    job["training"]["simulators"] = 3
+    with pytest.raises(ValueError, match="configured stage: ThesisMADDPG"):
+        validate_config(job)

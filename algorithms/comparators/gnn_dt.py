@@ -84,6 +84,8 @@ def frame(features, edges, actions, active, rtg, targets=None):
     x = torch.as_tensor(features, dtype=torch.float32)
     a = torch.eye(len(x))
     for i, j in edges:
+        if not (0 <= i < len(x) and 0 <= j < len(x)):
+            raise ValueError(f"GNN-DT edge {(i, j)} lies outside its {len(x)} nodes")
         a[i, j] = a[j, i] = 1
     normaliser = a.sum(-1).rsqrt()
     return GraphFrame(
@@ -220,9 +222,9 @@ def load_trajectories(path, gamma, *, horizon, total=None, balanced=False):
                     if (
                         value.features.ndim != 2
                         or value.features.shape[-1] != FEATURES
-                        or len(value.features) != len(value.actions)
-                        or len(value.actions) != len(value.active)
-                        or len(value.targets) != len(value.active)
+                        or value.actions.shape != (len(value.features),)
+                        or value.active.shape != value.actions.shape
+                        or value.targets.shape != value.actions.shape
                         or not torch.isfinite(value.features).all()
                         or not torch.isfinite(value.actions).all()
                         or not torch.isfinite(value.targets).all()

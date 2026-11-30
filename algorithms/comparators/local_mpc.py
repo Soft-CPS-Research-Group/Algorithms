@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
@@ -56,11 +57,11 @@ class SiteMPC(MILPPolicy):
         config: dict[str, Any],
         site: str,
         settings: LocalMPCSettings,
-        archive: IssuedForecastArchive,
+        site_forecast: Callable[[str, int], dict[str, Any] | None],
         forecast: BoundedDatasetForecast,
     ) -> None:
         self.site, self.forecast = site, forecast
-        self.local_settings, self.archive = settings, archive
+        self.local_settings, self.site_forecast = settings, site_forecast
         super().__init__(
             {
                 **config,
@@ -352,7 +353,7 @@ class SiteMPC(MILPPolicy):
             raise SiteUnavailable("missing current observation or declaration")
         live: LiveObservation = self.live
         stage = self.local_settings
-        forecast = self.archive.at(now * 900).get(self.site)
+        forecast = self.site_forecast(self.site, now * 900)
         if forecast is None:
             raise SiteUnavailable(f"No forecast has arrived for {self.site} at interval {now}")
         if forecast.get("mpc_candidate") != stage.forecast_candidate:
@@ -371,13 +372,14 @@ class SiteMPC(MILPPolicy):
         )
         self.current_limits = definition["electrical_service"]["limits"]
         load_now = self._local("non_shiftable_load")
-        solar_observation = live.read("building", self.site, "solar_generation")
-        pv_now = (
-            abs(solar_observation)
-            if solar_observation is not None
-            else self._local("pv_power_kw") / 4
-        )
         pv_active = live.has_pv(self.site)
+        solar = live.read("building", self.site, "solar_generation")
+        if solar is None:
+            power = live.read("building", self.site, "pv_power_kw")
+            if power is None and pv_active:
+                raise SiteUnavailable(f"missing current PV generation for {self.site}")
+            solar = (power or 0.0) * self.forecast.timestep_hours
+        pv_now = abs(solar)
         if not pv_active and pv_now > 1e-5:
             raise SiteUnavailable("measured PV generation without an attached PV model")
         price_now = self._local("electricity_pricing", "district__electricity_pricing")
@@ -424,7 +426,9 @@ class SiteMPC(MILPPolicy):
             name = str(filename)
             if name == str(definition["energy_simulation"]):
                 if stage.demand_and_solar == "perfect":
-                    fields = ["non_shiftable_load", "solar_generation"]
+                    fields = ["non_shiftable_load"]
+                    if pv_active:
+                        fields.append("solar_generation")
                     data = (
                         self._source(root, name).iloc[now:end][fields].reset_index(drop=True).copy()
                     )
@@ -434,7 +438,7 @@ class SiteMPC(MILPPolicy):
                         )
                     if not pv_active:
                         data["solar_generation"] = 0.0
-                    data.loc[0, fields] = [load_now, pv_now]
+                    data.loc[0, ["non_shiftable_load", "solar_generation"]] = [load_now, pv_now]
                     return data
                 return pd.DataFrame(
                     {
@@ -628,6 +632,8 @@ class LocalMPC(BaseAgent):
         self.config = config
         self.settings = LocalMPCSettings.model_validate(config["algorithm"]["hyperparameters"])
         self.archive = IssuedForecastArchive(self.settings.issued_forecasts_path)
+        self._issue_time: int | None = None
+        self._issued_records: dict[str, dict[str, Any]] = {}
         self.sites: dict[str, SiteMPC] = {}
         self.log_dir: Path | None = None
         simulator = config["simulator"]
@@ -642,6 +648,13 @@ class LocalMPC(BaseAgent):
         self.tables: dict[str, Any] = {}
         self.indices: EntityIndices = {}
         self.episode = 0
+
+    def _site_forecast(self, site: str, now: int) -> dict[str, Any] | None:
+        # A delivery lookup scans all site timelines. All decisions at this clock share it.
+        if self._issue_time != now:
+            self._issued_records = self.archive.at(now)
+            self._issue_time = now
+        return self._issued_records.get(site)
 
     def prepare_training(
         self, output_dir: str | Path, context: dict[str, Any] | None = None
@@ -679,7 +692,7 @@ class LocalMPC(BaseAgent):
             if name in sites:
                 unit = copy(sites[name])
             else:
-                unit = SiteMPC(self.config, name, self.settings, self.archive, self.forecast)
+                unit = SiteMPC(self.config, name, self.settings, self._site_forecast, self.forecast)
                 if self.log_dir is not None:
                     unit.prepare_training(self.log_dir / f"site-{len(sites)}")
             unit.attach_environment(

@@ -205,6 +205,13 @@ class Allocation:
     bundle: LocalActionBundle
 
 
+def joint_ratio_and_kl(log_ratios):
+    """Likelihood ratio and sampled KL for one site's joint allocation."""
+    joint = torch.stack(log_ratios).sum()
+    detached = joint.detach()
+    return joint.exp(), float(detached.expm1() - detached)
+
+
 class PASPO(ComparatorInterface):
     requires_deterministic_transition_observation = True
 
@@ -280,6 +287,14 @@ class PASPO(ComparatorInterface):
     def _domain(self, site):
         status = self.snapshot
         options = self.settings
+        group_types = {g.group_id: g.group_type for g in status.groups_for(site)}
+        if group_types.keys() != self.modes.keys():
+            raise ValueError("PASPO fixed mode map differs from the declared equipment inventory")
+        for key, mode in self.modes.items():
+            if mode not in MODES[group_types[key]]:
+                raise ValueError(
+                    f"PASPO fixed mode {mode} is incompatible with {key} ({group_types[key]})"
+                )
         inputs = read_site_inputs(status, site, 900, options.ev_service_tolerance_ratio)
         domain = SiteReservation.plan(
             inputs,
@@ -470,11 +485,8 @@ class PASPO(ComparatorInterface):
                             distribution = self.network.distribution(hidden, index, prefix, bounds)
                             scores.append(distribution.log_prob(unit) - old_log)
                             entropies.append(distribution.entropy())
-                        log_ratios = torch.stack(scores)
-                        ratio = log_ratios.sum().exp()
-                        epoch_kl += float(
-                            (log_ratios.detach().exp() - 1 - log_ratios.detach()).mean()
-                        )
+                        ratio, kl = joint_ratio_and_kl(scores)
+                        epoch_kl += kl
                         clip = self.settings.clip_eps
                         adv = advantages[i]
                         loss -= torch.minimum(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv)

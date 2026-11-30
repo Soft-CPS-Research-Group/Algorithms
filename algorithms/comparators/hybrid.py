@@ -45,6 +45,7 @@ class HybridComparator(ComparatorInterface):
         self.family = stage["name"]
         self.padded = self.family == "PaddedMAPPO"
         self.off_policy = self.family in {"ThesisMADDPG", "ThesisMATD3"}
+        self.warmup = self.off_policy and settings.warmup_steps > 0
         self.changed_inventory = (
             self.off_policy and config["simulator"]["topology_mode"] == "dynamic"
         )
@@ -58,6 +59,7 @@ class HybridComparator(ComparatorInterface):
         self.pending_restore = None
         self.frame = None
         self.next_snapshot = None
+        self._prepared_successor = None
         self.action_log = None
         self.fallback = (
             NormalTargetPolicy(
@@ -99,6 +101,7 @@ class HybridComparator(ComparatorInterface):
         self.episode = episode
         self.training_episode = training
         self.next_snapshot = None
+        self._prepared_successor = None
         self.frame = None
 
     def set_entity_transition_context(self, *, observation_payload, next_observation_payload, info):
@@ -168,22 +171,32 @@ class HybridComparator(ComparatorInterface):
         self.warmup = self.off_policy and global_learning_step < self.settings.warmup_steps
         return not self.warmup
 
+    def _decision_inputs(self, snapshot):
+        sites, rows, slots, outside = self._view(snapshot)
+        mask, bounds = self._inputs(snapshot, sites, slots)
+        inputs = tuple(torch.from_numpy(value) for value in (rows, mask, bounds))
+        return sites, slots, outside, inputs
+
     @torch.no_grad()
     def predict(self, observations, deterministic=None, *, context=None):
         if self.network is None:
             self._initialise()
-        sites, row, slots, outside = self._view(self.snapshot)
-        masks = self._inputs(self.snapshot, sites, slots)
-        x, mask, bounds = (torch.from_numpy(a) for a in (row, *masks))
-        inputs = x, mask, bounds
+        cached = self._prepared_successor
+        self._prepared_successor = None
+        if cached is not None and cached[0] is self.snapshot:
+            sites, slots, outside, inputs = cached[1]
+        else:
+            sites, slots, outside, inputs = self._decision_inputs(self.snapshot)
         if self.off_policy:
-            modes, frac, action = self.learner.propose(
-                *inputs, bool(deterministic), getattr(self, "warmup", True)
-            )
+            modes, frac, action = self.learner.propose(*inputs, bool(deterministic), self.warmup)
             samples = {"action": action}
         elif sites:
             modes, unit, frac, log_prob, _ = self.network.policy(*inputs, bool(deterministic))
-            samples = {"unit": unit, "value": self.network.values(x), "log_prob": log_prob}
+            samples = (
+                {"unit": unit, "value": self.network.values(inputs[0]), "log_prob": log_prob}
+                if self.training_episode and not self.frozen
+                else {}
+            )
         else:
             modes = frac = torch.empty((0, self.layout.action_slots))
             samples = {"value": torch.empty(0)}
@@ -308,16 +321,18 @@ class HybridComparator(ComparatorInterface):
         gamma = self.settings.gamma_per_hour ** (self.forecasts.step_seconds / 3600)
         boundary = terminated or truncated
         sites = self.frame["sites"]
-        next_sites, next_rows, next_slots, _ = self._view(self.next_snapshot)
-        next_x = torch.from_numpy(next_rows)
         if self.off_policy:
-            masks = (
-                self._inputs(self.next_snapshot, next_sites, next_slots)
-                if not terminated
-                else tuple(t.numpy() for t in self.frame["inputs"][1:])
-            )
-            next_mask, next_bounds = (torch.from_numpy(item) for item in masks)
             x, mask, bounds = self.frame["inputs"]
+            if terminated:
+                _, next_rows, _, _ = self._view(self.next_snapshot)
+                next_x, next_mask, next_bounds = torch.from_numpy(next_rows), mask, bounds
+            else:
+                prepared = self._decision_inputs(self.next_snapshot)
+                next_x, next_mask, next_bounds = prepared[3]
+                if not truncated:
+                    # The next decision receives this exact compiled snapshot. Reuse its
+                    # immutable tensors across the adjacent transitions in joint replay.
+                    self._prepared_successor = self.next_snapshot, prepared
             self.learner.remember(
                 (
                     x,
@@ -331,9 +346,15 @@ class HybridComparator(ComparatorInterface):
                     torch.tensor(terminated),
                 )
             )
-            if update_step and initial_exploration_done:
+            if (
+                update_step
+                and initial_exploration_done
+                and global_learning_step > self.settings.warmup_steps
+            ):
                 self.learner.train_step(gamma)
         else:
+            next_sites, next_rows, _, _ = self._view(self.next_snapshot)
+            next_x = torch.from_numpy(next_rows)
             with torch.no_grad():
                 future = (
                     dict(zip(next_sites, self.network.values(next_x)))

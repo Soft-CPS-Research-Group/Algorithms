@@ -19,13 +19,13 @@ class RuleInputs:
         self.rule.attach_environment(**kwargs)
         self.names = tuple(kwargs["metadata"]["building_names"])
         self.raw_widths = [len(row) for row in kwargs["observation_names"]]
+        columns = self.column_names()
         for width, index in zip(self.raw_widths, self.rule._obs_index, strict=True):
             # Native heuristic aliases can mix independently generated
             # forecasts. Keep raw positions intact, then add the common view.
             for key in tuple(index):
                 if "forecast" in key.casefold() or "predicted" in key.casefold():
                     del index[key]
-            columns = self.column_names()
             index.update({key: width + i for i, key in enumerate(columns)})
 
     def column_names(self):
@@ -52,15 +52,11 @@ class RuleInputs:
 
     def observations(self, snapshot, raw):
         issued = {c.site: self.curves(c) for c in snapshot.outlooks}
-        enabled = tuple(snapshot.agent_ids)
-        views = {}
-        for site in self.names:
-            p, load, pv = issued.get(site, self.curves(None))
-            local = [p, pv, load - pv]
-            views[site] = local
+        absent = self.curves(None)
         if self.shared:
+            enabled = snapshot.agent_ids
             shared = (
-                np.sum([issued.get(site, self.curves(None))[1:] for site in enabled], axis=0)
+                np.sum([issued.get(site, absent)[1:] for site in enabled], axis=0)
                 if enabled
                 else np.full((2, 95), np.nan)
             )
@@ -79,7 +75,8 @@ class RuleInputs:
                 key = f"{fault.target_type}::{fault.target_id}::{fault.target_feature}"
                 missing.setdefault(site, set()).add(key)
         for site, row, index in zip(self.names, raw, self.rule._obs_index, strict=True):
-            features = views[site]
+            price, load, pv = issued.get(site, absent)
+            features = [price, pv, load - pv]
             if self.shared:
                 features.extend((shared[0] - shared[1], shared[1]))
             augmented = np.concatenate((row, *features))

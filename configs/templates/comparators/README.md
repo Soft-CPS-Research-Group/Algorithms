@@ -16,7 +16,9 @@ The recipes use the common Algorithms job and the SoftCPS entity interface. Each
 | `gnn-dt-collect.yaml`, `gnn-dt.yaml` | Collect graphs from BAU, Local RBC or ideal optimisation in separate jobs, then fit the charging-only Decision Transformer. Local RBC controls the other equipment during evaluation. |
 | `paspo-gather.yaml`, `paspo.yaml` | Gather de-biasing samples in a chronological BAU replay. Train a sequential Beta policy on a single site with explicitly fixed modes and linear power intervals. |
 
-The mixed-action integrations reuse the published training mechanisms with a SoftCPS device adapter. The external references are the authors' [MAPPO](https://github.com/marlbenchmark/on-policy), [MAT](https://github.com/PKU-MARL/Multi-Agent-Transformer), [MADDPG and MATD3](https://github.com/marlbenchmark/off-policy), [MAPPO-Lagrangian paper](https://doi.org/10.1016/j.artint.2023.103905), [GNN-DT](https://github.com/StavrosOrf/DT4EVs) and [PASPO](https://github.com/niklasdbs/paspo).
+The mixed-action integrations reuse the published training mechanisms with a SoftCPS device adapter. The external references are the authors' [MAPPO](https://github.com/marlbenchmark/on-policy), [MAT](https://github.com/PKU-MARL/Multi-Agent-Transformer), [MADDPG and MATD3](https://github.com/marlbenchmark/off-policy) and [MAPPO-Lagrangian paper](https://doi.org/10.1016/j.artint.2023.103905).
+
+GNN-DT combines graph encoders for state and action, causal return/state/action tokens and a per-EV dot-product output. The SoftCPS version uses local equipment graphs and unidirectional charging. PASPO applies conditional Beta distributions to the fixed-mode site's power intervals using the shared reservation solver. Both need their own Algorithms checkpoints for evaluation. [GNN-DT authors' implementation](https://github.com/StavrosOrf/DT4EVs/blob/8b327d122efe13678df1dc74c42c673ce33541d9/DT/models/gnn_emb_decision_transformer.py) · [PASPO authors' implementation](https://github.com/niklasdbs/paspo/blob/81c65cd6046edd1507753819c1184169aa641d29/src/action_distributions/generic_autoregressive_distribution.py)
 
 ## Run a recipe
 
@@ -29,9 +31,13 @@ docker run --rm -v "$PWD/datasets:/app/datasets:ro" -v "$PWD/runs:/data" \
   "$IMAGE" --config "$recipe" --job_id chapter7-mappo
 ```
 
+The Chapter 7 MADDPG recipe selects `ThesisMADDPG` and uses one simulator per learner to preserve its typed proposal and reward records. The separate `MADDPG` recipe supports [parallel collection](../../../docs/runtime/agents.md#training-with-several-simulators).
+
 The second command requires the selected dataset, its typed inventory and the input archives named by the recipe. Use `--set pipeline.0.hyperparameters.actor_lr=0.0001` to select another MAPPO learning rate. The examples fix `simulator.random_seed` at 22 so changing `training.seed` alone preserves the exogenous seed. Padded MAPPO and MAPPO-Lagrangian count the active sites at the first observation of each episode and retain that denominator through membership changes. An explicit `reference_sites` asserts the expected count. Other learned methods that require this field take the initial population as an integer. The resolved job configuration records the effective settings. Learned checkpoints are for the Algorithms research runtime.
 
 Every recipe enables `tracking.action_audit`. Keep its bindings, issued forecasts, service tolerance and forecast margin common across runs. For each site it writes the proposal, command sent, execution evidence and the independent feasibility check to `results/action-audit/`. Each summary gives the coverage of its measurements. An unverified continuation is reported as unknown. The seasonal run reports the week and its follow-up separately. Audit time is recorded separately from controller inference.
+
+The standard and Union builds validate the bundled recipes and import their stage implementations. They use SoftCPS 2.2.0. The legacy Jetson image uses an older simulator. Datasets, forecasts, preparation archives and learned weights must be supplied to each job. Preparation writes `gnn-dt-trajectories.jsonl` or `paspo-bau-domains.json` in the job's `offline_training/` directory. Add `--set outputs.model_artifacts=bundle` when the worker only returns declared artifacts, then mount the archive in the subsequent job.
 
 ## Prepare the recipes for the campaign
 
