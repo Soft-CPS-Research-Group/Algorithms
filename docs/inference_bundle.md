@@ -62,7 +62,7 @@ raw/encoded form declared for each node. Application adapters use the manifest's
 names and preprocessing metadata to construct those vectors. Mixed pipelines may
 supply both raw and encoded observations. Ensemble context vectors are routed to
 the corresponding member. `episode_step` is explicit for temporal signal policies.
-Final clipping/rejection follows the exported action bounds and policy.
+Chapter 7 controllers also require the entity frame and forecast context described below. Final clipping or rejection of equipment actions follows the exported bounds and policy.
 
 Pipelines run every stage in order and pass its signal onward. Ensembles execute
 each member on its observation slice. Joint Transformer graphs consume all
@@ -84,15 +84,18 @@ adapt to future membership changes.
 | MADDPG, MATD3, MASAC, PPO, TD3, IPPO, MAPPO, HAPPO | ONNX; base policies compared with actual evaluation. PPO/TD3 ensembles use explicit composition. |
 | TransformerMADDPG | Joint ONNX including learned CA/SRO/NFC tokenizer and actor, static layout; research checkpoint retained for restoration. |
 | AgentTransformerPPO / AgentTransformerMATD3 | ONNX per exported building/layout, tokenizer embedded by existing exporter; base policies verified. |
-| IQLEntityAgent / CQLEntityAgent | ONNX including learned mean/std and observation/action permutation; restoration sidecars retained. |
+| BCEntityAgent / IQLEntityAgent / CQLEntityAgent | ONNX including learned mean/std and observation/action permutation; restoration sidecars retained. |
 | BuildingAgent | ONNX with learned observation normalization and appended scalar context; tested with a signal manager and two members. |
 | RBC, BAU/Normal, random and signal-aware variants | `algorithms_policy` executable JSON state, exact registered implementation and Algorithms version. Old generic rule descriptions are not equivalent executable policies. |
 | FixedPriceSignal / CausalPriceSignal | Executable JSON state, including schedules/interval state; verified in whole pipelines. |
-| CCLevel1, CCLevel2, CommunityCoordinator | ONNX components retained and loadable; generic consumer still lacks the full context/history/interval adapter. Explicit research status. Downstream workers are not advertised as independent replacements for the hierarchy. |
-| CCLevel2Capacity | Research Torch payload and restoration metadata. |
-| BCAgent / flat IQLAgent | Historical Building_5 policy plus OfflineRBC companions; research export, not an interchangeable actor for arbitrary communities. |
+| CCLevel1, CCLevel2, CCLevel2Capacity, CommunityCoordinator | Frozen coordinator, normalisation and interval state. A price signal requires a downstream worker in the same pipeline. |
+| BCAgent / flat IQLAgent | Target building's ONNX actor with embedded standardisation and the original OfflineRBC for companion buildings. |
+| ThesisLocalRBC, ThesisCommunityRBC, ConstructorPriceRule | CPU entity policy with the declared inventory, forecast adapter and original decision logic. |
+| ThesisMAPPO, MAT, ThesisMADDPG, ThesisMATD3, PaddedMAPPO, MAPPOLagrangian, PASPO, GNNDT | CPU entity policy with its learned weights and original action decoder. MAT retains site order. PASPO retains its fixed modes. GNN-DT requires the previous interval's measured charger execution and reward ledger. |
+| LocalMPC with issued forecasts | CPU entity policy with the equipment model and solver. Each frame supplies the issued forecast and any announced programme data. |
+| Weekly MILP, perfect-forecast MPC and oracle replay variants | Offline reference covering the completed evaluation. Look up submitted actions by site and absolute source interval. |
+| GNNDTCollect / PASPOPrepare | Training data for GNN-DT / PASPO. Use the subsequent fitted controller for inference. |
 | TIMARL | Typed actor/deployment payload, interface registry and feasibility metadata retained; requires typed runtime/compiler/projector adapter, research status in this consumer. |
-| Oracle replay policies | Reference schedules/perfect-foresight research artifacts; no automatic production promotion. |
 
 Variants may add external residual teachers, price conditioning, local safety or
 other runtime state. Existing exporter guards remain active. Such variants must
@@ -152,3 +155,29 @@ observation path to the equipment ID that the telemetry publisher must supply.
 Interval conversions for derived meter readings and the publication time of
 forecasts belong to that publisher. Device category alone establishes neither a
 writable channel nor a signed kW conversion.
+
+
+### Chapter 7 entity input
+
+Run the job with `outputs.model_artifacts: bundle` (or `both`) and a deterministic evaluation.
+Use `bundle.require_deployable: true` to require parity before delivery. The source manifest lists
+the input buildings for each destination. A joint controller consumes all those sites at one
+decision time and returns the selected site's row. Use the matching Algorithms wheel in Inference.
+
+```sh
+algorithms-inference source-bundle house-bundle --building Building_1 --site-id RH01 --equipment-by-action equipment.json
+```
+
+For `algorithms.entity_site.v1`, submit a chronological sequence to the authenticated
+`POST /admin/v1/typed-policy/evaluations`. Each frame supplies `site_id`, `sequence`,
+`observations[building][channel]` and `entity_frame`. The latter contains the current SoftCPS
+entity payload (tables, edges and metadata) and `episode_start_time_step`. Put issued curves in
+`payload.meta.ti_marl_forecasts`. LocalMPC takes `issued` and `appliance_tables` alongside the
+payload. GNN-DT takes `previous_feedback` from the second frame onwards. The source leaf's
+`references.json` contains examples with the actual dataset layout. Replay from the exported
+initial interval. Output values retain their model units unless a signed conversion was supplied.
+
+To inspect a foresight method, pass `--recorded-reference` instead of an equipment mapping.
+Submit `{"site_id":"RH01","sequence":672}` for absolute dataset interval 672. The response
+contains the commands submitted at that interval in source action units. This route has no
+connection to a device command channel.

@@ -96,6 +96,7 @@ class CommunityCoordinatorAgent(BaseAgent):
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__()
+        self._export_constructor = (config.get("algorithm") or {}).get("hyperparameters", {})
 
         self.use_raw_observations = True
 
@@ -181,6 +182,10 @@ class CommunityCoordinatorAgent(BaseAgent):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Cache name→index lookups for observations and actions."""
+        self._export_attachment = {
+            "observation_names": observation_names, "action_names": action_names, "metadata": metadata or {},
+        }
+
         self._obs_index    = [{n: i for i, n in enumerate(ns)} for ns in observation_names]
         self._action_index = [{n: i for i, n in enumerate(ns)} for ns in action_names]
         self._action_dims  = [len(ns) for ns in action_names]

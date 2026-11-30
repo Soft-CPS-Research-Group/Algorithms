@@ -40,6 +40,15 @@ def verify_leaf(metadata, root, samples, settings):
     if not samples:
         report["reason"] = "no_final_evaluation_samples"
         return report
+    if metadata.get("format") == "algorithms_entity_policy":
+        from algorithms.export.entity_policy import EntityPolicy
+
+        policy = EntityPolicy(confined_path(root, metadata["artifacts"][0]["path"]))
+        for sample in samples:
+            actual = policy.predict(decode(sample["observations"]), decode(sample["entity_frame"]))
+            _compare(actual, decode(sample["output"]), report, atol, rtol)
+        report["status"] = "passed"
+        return report
     if metadata.get("format") == "algorithms_policy":
         from algorithms.export.policy_json import load_policy
 
@@ -48,6 +57,12 @@ def verify_leaf(metadata, root, samples, settings):
             hook = getattr(policy, "set_episode_context", None)
             if callable(hook):
                 hook(episode_step=sample["episode_step"], next_episode_step=None)
+            view_hook = getattr(policy, "set_observation_context", None)
+            if callable(view_hook):
+                view_hook(
+                    raw_observations=decode(sample.get("raw_observations")),
+                    encoded_observations=decode(sample.get("encoded_observations")),
+                )
             actual = policy.predict(
                 decode(sample["observations"]), True, context=decode(sample["context"])
             )

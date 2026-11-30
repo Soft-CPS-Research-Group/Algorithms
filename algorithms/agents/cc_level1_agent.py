@@ -258,6 +258,7 @@ class CCLevel1Agent(BaseAgent):
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__()
+        self._export_constructor = (config.get("algorithm") or {}).get("hyperparameters", {})
         self.use_raw_observations = False
 
         hyper = (config.get("algorithm", {}).get("hyperparameters") or {})
@@ -410,6 +411,10 @@ class CCLevel1Agent(BaseAgent):
         observation_space: List[Any],
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
+        self._export_attachment = {
+            "observation_names": observation_names, "action_names": action_names, "metadata": metadata or {},
+        }
+
         # Only the first building's vector is needed — district features are
         # identical across buildings in entity mode.
         self._obs_index = {n: i for i, n in enumerate(observation_names[0])}

@@ -104,7 +104,14 @@ def validate_capabilities(project: Any) -> None:
         if not project.simulator.deterministic_finish:
             raise ValueError("require_deployable requires final deterministic evaluation")
     for index, stage in enumerate(stages):
-        if project.bundle.require_deployable and stage.algorithm in SPECIALISED_ADAPTERS:
+        issued_mpc = (
+            stage.algorithm == "LocalMPC" and stage.hyperparameters.demand_and_solar == "issued"
+        )
+        if (
+            project.bundle.require_deployable
+            and stage.algorithm in SPECIALISED_ADAPTERS
+            and not issued_mpc
+        ):
             raise ValueError(
                 f"{stage.algorithm} requires a specialised export runtime; cannot promise a deployable bundle"
             )

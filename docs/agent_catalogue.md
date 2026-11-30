@@ -14,11 +14,11 @@ are separate properties.
 | Typed multi-agent | `TIMARL` | Existing main implementation retained; research export. |
 | Hierarchical coordination | `BuildingAgent`, `CommunityCoordinator`, `CCLevel1`, `CCLevel2`, `CausalPriceSignal`, `FixedPriceSignal` | Existing implementations retained. |
 | Baselines and signal policies | `RandomPolicy`, `NormalPolicy`, `NormalTargetPolicy`, `NormalNoBatteryPolicy`, `RBCBasicPolicy`, `Smart`, `RBCCommunityPolicy`, `RBCSmartPolicy`, `RBCSmartLocalPolicy`, `SignalAwareRBC`, `SignalAwareRBCSmartLocal` | `NormalTargetPolicy` is the primary BAU; `NormalPolicy` is the BAU 100% variant. `Smart` is the public local baseline; the older names remain compatible. Basic uses current-price/service scheduling and reactive battery self-consumption; Community defaults to a 15 kW battery-support trigger. |
-| Community optimization | `MILP` | Reoptimizes each step with measured state and at most 24 h of perfect forecasts. Static entity, one controller, evaluation only; research bundle requiring the live solver. The default physical profile rejects unsupported nonlinear devices. See the [oracle guide](oracles/total_energy_milp.md). |
+| Community optimization | `MILP` | Reoptimizes each step with measured state and at most 24 h of perfect forecasts. Static inventory and evaluation only. The site delivery can replay the completed evaluation by timestamp. The default physical profile rejects unsupported nonlinear devices. See the [oracle guide](oracles/total_energy_milp.md). |
 | Oracle replays | `FixedServiceOracleReplayPolicy`, `TotalHomeOracleReplayPolicy`, `TotalOracleReplayPolicy` | Use `TotalOracleReplayPolicy` with the complete individual/community model for new Core30 references. Fixed-service and total-home implementations remain diagnostic/historical. See the [weekly oracle procedure](oracles/total_energy_milp.md). |
 | Historical Transformer | `TransformerMADDPG` | Recovered experimental joint actor. Static topology, uniform nonzero action dimensions. Joint ONNX includes learned tokenizer and actor; deterministic parity checked. Complete research checkpoint retained. |
 | Offline policies | `BCAgent`, `IQLAgent`, `BCEntityAgent`, `IQLEntityAgent`, `CQLEntityAgent` | Common offline fitting, evaluation and export. Entity policies can rebind compatible named layouts. |
-| Capacity coordinator | `CCLevel2Capacity` | Recovered distinct capacity-aware teacher/network. Does not replace current CCLevel2. Research checkpoint. |
+| Capacity coordinator | `CCLevel2Capacity` | Capacity-aware coordinator. Its frozen weights, normalisation and decision interval travel with the pipeline. |
 | Recovered signal workers | `SignalAwareRBCCommunity`, `SignalDirectedRBC` | Community price multiplier / directional stationary-battery worker. Common hierarchy; requires manager context for serving. |
 
 `BCAgent` and flat `IQLAgent` retain the historical Building_5 experiment: the
@@ -40,8 +40,8 @@ Origins, validation scope and pending work: [first consolidation](consolidation/
 
 ## Export support
 
-The catalogue uses common finalization, KPI and bundle contracts. The [Chapter 7 recipes](../configs/templates/comparators/README.md) describe the research comparators, preparation jobs and simulator requirements. The original [v2 export matrix](inference_bundle.md#delivery-formats) separates 14 neural names with verified ONNX, 13 rules/signal names with executable JSON, and 10 names requiring specialised research adapters. `NormalTargetPolicy` adds immediate charging with a strict user-requested SOC ceiling. The additional public `Smart` name uses the same executable JSON implementation as `RBCSmartLocalPolicy`. `MILP` adds a research-only receding-horizon controller, not an executable JSON serving policy. Counts describe registered names, not distinct algorithms or model quality. Hierarchical leaves are consumed as part of their declared graph.
+The [delivery matrix](inference_bundle.md#delivery-formats) gives the runtime and input requirements per family. The [Chapter 7 recipes](../configs/templates/comparators/README.md) identify fitted controllers, training-data preparation jobs and offline references.
 
-`bundle.require_deployable: true` rejects known specialised families during configuration validation and requires actual final-evaluation parity for the others. Ordinary exports retain research artifacts and explicit limitations.
+Set `bundle.require_deployable: true` to require a verified executable policy at finalisation. A house using a joint controller needs the observations of the whole trained group. An archived oracle decision can be consulted by source interval.
 
 The [BAU/RBC behavior contract](baseline_comparison_core30.md) defines user-target BAU as the primary reference and full-charge BAU as a variant, retires `RuleBasedPolicy`, and preserves the historical `RBCSmartPolicy` teacher for compatibility. The public `Smart` reference is strictly local.

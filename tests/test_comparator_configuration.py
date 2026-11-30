@@ -43,7 +43,7 @@ def test_invalid_stage_setting_is_rejected(name, field, value):
         validate_config(config)
 
 
-@pytest.mark.parametrize("name", ["mappo", "local-mpc", "weekly-oracle", "gnn-dt", "paspo"])
+@pytest.mark.parametrize("name", ["local-mpc-perfect-forecast", "weekly-oracle", "gnn-dt-collect", "paspo-gather"])
 def test_research_adapter_requires_its_runtime(name):
     config = recipe(name)
     config["bundle"]["require_deployable"] = True

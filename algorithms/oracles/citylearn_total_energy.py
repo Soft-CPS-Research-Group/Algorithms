@@ -473,6 +473,7 @@ def build_citylearn_total_energy_problem(
     electrical_service_reserve_kw: float = 0.1,
     conservative_capacity_ratio: float = 0.99,
     episode_end_time_step: int | None = None,
+    data_root: Path | None = None,
     read_data: Callable[[Path, Any], pd.DataFrame] | None = None,
     effective_schema: Mapping[str, Any] | None = None,
     physics: Literal["conservative", "simulator_linear"] = "conservative",
@@ -489,7 +490,9 @@ def build_citylearn_total_energy_problem(
     raw_schema = schema_path.read_bytes()
     schema = json.loads(raw_schema) if effective_schema is None else effective_schema
     validate_static_oracle_schema(schema)
-    dataset_root = _dataset_root(schema_path, schema)
+    if data_root is not None and read_data is None:
+        raise ValueError("An explicit data root requires a supplied table reader")
+    dataset_root = _dataset_root(schema_path, schema) if data_root is None else data_root
     read_frame = read_data or _read_parquet
     if physics == "simulator_linear":
         raw_reader = read_frame

@@ -55,7 +55,12 @@ def local_rule_node(source):
 def site_layout(source, index):
     env = source["environment"]
     leaves = [n for n in source["execution"]["nodes"] if n["kind"] == "agent"]
-    views = sorted({n["input"] for n in leaves})
+    from algorithms.export.support import COORDINATORS
+
+    views = sorted(
+        {n["input"] for n in leaves}
+        | ({"raw"} if any(n["algorithm"] in COORDINATORS for n in leaves) else set())
+    )
     if not set(views) <= {"raw", "encoded"}:
         raise ValueError("A vector delivery needs declared raw or encoded policy inputs")
     layout = {kind: _rows(env, kind) for kind in views}
@@ -68,6 +73,16 @@ def site_layout(source, index):
     if not actions or len(actions) != len(set(actions)):
         raise ValueError("Training action names must identify unique outputs")
     return layout, names, actions
+
+
+def produces_actions(source):
+    nodes = {node["id"]: node for node in source["execution"]["nodes"]}
+    node = nodes[source["execution"]["root"]]
+    while node["kind"] == "pipeline":
+        node = nodes[node["children"][-1]]
+    if node["kind"] == "ensemble":
+        return all(nodes[k].get("output_signal") == "actions" for k in node["children"])
+    return node.get("output_signal") == "actions"
 
 
 def _native_artifact(source, index):
@@ -129,6 +144,7 @@ def prepare(
     action_conversions=None,
     typed_bindings=None,
     equipment_by_action=None,
+    recorded_reference=False,
 ):
     from algorithms.export.consumer import verify_bundle
     from algorithms.export.verification import onnx_session
@@ -138,6 +154,33 @@ def prepare(
         raise ValueError("Use a new destination outside the sealed source bundle")
     source_path = confined_path(root, "artifact_manifest.json")
     source = read_json(source_path)
+    if recorded_reference:
+        from algorithms.export.recorded import project
+
+        if (
+            not site_id.strip()
+            or device != "cpu"
+            or (
+                typed_bindings is not None
+                or equipment_by_action is not None
+                or bool(action_conversions)
+            )
+        ):
+            raise ValueError(
+                "A historical reference has a site, source units and an offline CPU reader"
+            )
+        if any(
+            s["building_id"] == building and s.get("site_id") not in (None, site_id)
+            for s in source["provenance"].get("sites", [])
+        ):
+            raise ValueError("Destination differs from the recorded platform site")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=destination.parent) as temp:
+            package = Path(temp) / "delivery"
+            package.mkdir()
+            project(root, package, source, building, site_id)
+            package.rename(destination)
+        return destination / "artifact_manifest.json"
     if typed_bindings is not None:
         from algorithms.ti_marl.runtime.site_delivery import prepare_typed
 
@@ -148,12 +191,31 @@ def prepare(
         raise ValueError(
             f"Requires a verified Algorithms bundle: {source.get('deployment', {}).get('reasons')}"
         )
+    if not produces_actions(source):
+        raise ValueError("A coordinator signal needs a downstream equipment controller")
     verify_bundle(root)
     env = source["environment"]
     sites = env["building_names"]
     if not site_id or sites.count(building) != 1:
         raise ValueError("Choose a unique exported building and an installation site ID")
     index = sites.index(building)
+    # Never retarget a frozen, mapped training site silently.
+    for mapping in source.get("provenance", {}).get("sites", []):
+        if mapping.get("building_id") == building and mapping.get("site_id") not in (None, site_id):
+            raise ValueError("Destination differs from the recorded platform site")
+    if any(item["format"] == "algorithms_entity_policy" for item in source["agent"]["artifacts"]):
+        from algorithms.export.entity_delivery import prepare_entity
+
+        return prepare_entity(
+            root,
+            destination,
+            source,
+            building,
+            site_id,
+            device,
+            equipment_by_action,
+            action_conversions,
+        )
     layout, names, actions = site_layout(source, index)
     samples = _verify_widths(root, source, layout, index)
     bound = env["action_bounds"][index]
@@ -163,10 +225,6 @@ def prepare(
         for lo, hi in zip(bound["low"], bound["high"])
     ):
         raise ValueError("Inference needs declared finite action bounds")
-    # Never retarget a frozen, mapped training site silently.
-    for mapping in source.get("provenance", {}).get("sites", []):
-        if mapping.get("building_id") == building and mapping.get("site_id") not in (None, site_id):
-            raise ValueError("Destination differs from the recorded platform site")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as temp:
         package = Path(temp) / "delivery"
@@ -320,6 +378,7 @@ def main():
     parser.add_argument(
         "--equipment-by-action", type=Path, help="Flat action to installation asset IDs"
     )
+    parser.add_argument("--recorded-reference", action="store_true")
     args = parser.parse_args()
     print(
         prepare(
@@ -328,6 +387,7 @@ def main():
             args.building,
             args.site_id,
             device=args.device,
+            recorded_reference=args.recorded_reference,
             equipment_by_action=read_json(args.equipment_by_action)
             if args.equipment_by_action
             else None,

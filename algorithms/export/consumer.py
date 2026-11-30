@@ -27,7 +27,7 @@ class BundleRuntime:
             if not self.manifest["deployment"]["eligible"]:
                 raise ValueError("Bundle is not eligible for this runtime")
             if any(
-                node.get("format") == "algorithms_policy"
+                node.get("format") in ("algorithms_policy", "algorithms_entity_policy")
                 for node in self.manifest["execution"]["nodes"]
             ):
                 from algorithms import __version__
@@ -53,6 +53,12 @@ class BundleRuntime:
                 self.models[identifier] = load_policy(
                     confined_path(self.root, artifacts[0]["path"])
                 )
+            elif node["format"] == "algorithms_entity_policy":
+                from algorithms.export.entity_policy import EntityPolicy
+
+                self.models[identifier] = EntityPolicy(
+                    confined_path(self.root, artifacts[0]["path"])
+                )
             elif node["format"] == "onnx":
                 self.models[identifier] = [
                     (item, onnx_session(confined_path(self.root, item["path"]))[0])
@@ -70,6 +76,7 @@ class BundleRuntime:
         raw_observations=None,
         encoded_observations=None,
         episode_step=None,
+        entity_frame=None,
         context=None,
     ):
         raw = observations if raw_observations is None else raw_observations
@@ -100,7 +107,12 @@ class BundleRuntime:
                 hook = getattr(model, "set_episode_context", None)
                 if callable(hook):
                     hook(episode_step=episode_step, next_episode_step=None)
+                view_hook = getattr(model, "set_observation_context", None)
+                if callable(view_hook):
+                    view_hook(raw_observations=raw, encoded_observations=encoded)
                 return model.predict(values, True, context=signal)
+            if node["format"] == "algorithms_entity_policy":
+                return model.predict(values, entity_frame)
             outputs = []
             for index, (artifact, session) in enumerate(model):
                 inputs = session.get_inputs()
@@ -124,7 +136,9 @@ class BundleRuntime:
 
         result = execute(self.manifest["execution"]["root"], raw, encoded, context)
         bounds = self.manifest.get("environment", {}).get("action_bounds", [])
-        if bounds:
+        from algorithms.export.site_delivery import produces_actions
+
+        if bounds and produces_actions(self.manifest):
             from algorithms.export.portable import decode
 
             if len(result) != len(bounds):
@@ -162,6 +176,7 @@ def verify_bundle(root):
             encoded_observations=decode(sample.get("encoded_observations")),
             episode_step=sample["episode_step"],
             context=decode(sample["context"]),
+            entity_frame=decode(sample.get("entity_frame")),
         )
         _compare(
             actual, decode(sample.get("submitted_actions", sample["output"])), report, 1e-5, 1e-4

@@ -168,6 +168,15 @@ def run_episodes(
         terminated = False
         truncated = False
         time_step = comparison.start if comparison else 0
+        recording = None
+        if episode_deterministic and getattr(self.model, "_export_references", None) is not None:
+            from algorithms.export.recorded import DecisionRecording, needs_recording
+
+            if needs_recording(self.config.get("pipeline", [])):
+                if getattr(self, "_offline_recording", None) is not None:
+                    self._offline_recording.close()
+                origin = getattr(self.episode_tracker, "episode_start_time_step", 0) or 0
+                recording = self._offline_recording = DecisionRecording(episode, int(origin))
         rewards_list = []  # Stores rewards per step
 
         while not (terminated or truncated):
@@ -285,6 +294,8 @@ def run_episodes(
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
             )
+            if recording is not None:
+                recording.append(time_step, self._resolve_building_names(), self.action_names, actions)
             self._last_step_duration_seconds = simulator_step.duration_seconds
             if should_profile_step:
                 runtime_profile_metrics["Runtime/env_step_seconds"] = (

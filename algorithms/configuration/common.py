@@ -629,6 +629,7 @@ class SiteDelivery(BaseModel):
     building: str = Field(min_length=1)
     site_id: str = Field(min_length=1)
     device: Literal["cpu", "gpu"] = "cpu"
+    recorded_reference: bool = False
     typed_bindings: Optional[Dict[str, Any]] = None
     equipment_by_action: Optional[Dict[str, str]] = None
     action_conversions: Dict[str, ActionConversion] = Field(default_factory=dict)

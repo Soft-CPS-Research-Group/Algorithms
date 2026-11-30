@@ -396,6 +396,40 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path):
     assert ev.required_final_energy_kwh == pytest.approx(16)
     assert unit._measured(problem, [[]])[1][("A", ev.action_name)] == pytest.approx((12, 20))
     np.testing.assert_allclose(problem.base_net_load_kwh[0, :2], [0.25, 0.5])
+    # Export an issued-forecast decision, then remove access to the dataset
+    # before replay. Both the current measurements and the forecast are needed.
+    from algorithms.export.references import begin_capture, set_capture_step
+    from algorithms.export.bundle import export_tree
+    from algorithms.export.consumer import BundleRuntime
+    from algorithms.export.portable import decode
+    from algorithms.runtime.interaction import decide
+    from algorithms.registry import agent_spec
+
+    policy.agent_name = "LocalMPC"
+    policy.capabilities = agent_spec(policy.agent_name).capabilities
+    begin_capture(policy, {})
+    set_capture_step(policy, 0)
+    payload = {
+        "meta": {"time_step": 0},
+        "tables": {k: v[2] for k, v in features.items()},
+        "edges": {"charger_to_ev_connected": [[0, 0]], "charger_to_ev_connected_mask": [1]},
+    }
+    policy.set_entity_observation_context(observation_payload=payload)
+    expected = decide(policy, [[]], True)
+    source = tmp_path / "bundle"
+    exported = export_tree(policy, source, {"config": {"training": {"seed": 22}}})
+    assert exported["deployment"]["eligible"]
+    runtime = BundleRuntime(
+        source, {"execution": exported["composition"], "agent": exported}, validate=False
+    )
+    (tmp_path / "load.parquet").unlink()
+    issued.unlink()
+    np.testing.assert_allclose(
+        runtime.predict([[]], entity_frame=decode(policy._export_references[0]["entity_frame"])),
+        expected,
+    )
+    (tmp_path / "load.parquet").touch()
+
     unit.live.status = {
         "asset_availability": [
             {

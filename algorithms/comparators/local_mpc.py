@@ -241,6 +241,12 @@ class SiteMPC(MILPPolicy):
         raise SiteUnavailable(f"missing current {names} for {self.site}")
 
     def _source(self, root: Path, filename: str) -> pd.DataFrame:
+        supplied = getattr(self, "serving_tables", None)
+        if supplied is not None:
+            if filename not in supplied:
+                raise SiteUnavailable(f"Missing announced appliance data: {filename}")
+            table = supplied[filename]
+            return pd.DataFrame.from_records(table["rows"], columns=table["columns"])
         path = (root / filename).resolve()
         if path not in self.forecast._cache:
             self.forecast._cache[path] = pd.read_parquet(path)
@@ -286,10 +292,22 @@ class SiteMPC(MILPPolicy):
         match = schedule.loc[
             (schedule.earliest_start_time_step == first) & (schedule.latest_start_time_step == last)
         ]
+        trace = getattr(self, "serving_evidence", None)
+        if trace is not None:
+            key = declaration["flexibility_schedule_file"]
+            table = trace.setdefault(key, {"columns": list(schedule.columns), "rows": []})
+            for row in match.to_dict(orient="records"):
+                if row not in table["rows"]:
+                    table["rows"].append(row)
         if len(match) != 1:
             raise SiteUnavailable(f"no unique model for the observed request on {aid}")
         request = match.iloc[0]
         profiles = self._source(root, declaration["cycle_profiles_file"])
+        if trace is not None:
+            trace[declaration["cycle_profiles_file"]] = {
+                "columns": list(profiles.columns),
+                "rows": profiles.to_dict(orient="records"),
+            }
         match_profile = profiles.loc[profiles.profile_id.astype(str) == str(request.profile_id)]
         if len(match_profile) != 1:
             raise SiteUnavailable(f"missing declared load profile for {aid}")
@@ -496,11 +514,22 @@ class SiteMPC(MILPPolicy):
                 return self._request_frame(
                     aid, declaration, definition, root, now, observations, running, end=end
                 )
-            return self._source(root, name)
+            data = self._source(root, name)
+            trace = getattr(self, "serving_evidence", None)
+            if trace is not None:
+                trace[name] = {
+                    "columns": list(data.columns),
+                    "rows": data.to_dict(orient="records"),
+                }
+            return data
 
+        root_override = (
+            self.forecast.schema_path.parent if hasattr(self, "serving_tables") else None
+        )
         problem = build_citylearn_total_energy_problem(
             schema_path=self.forecast.schema_path,
             effective_schema=schema,
+            data_root=root_override,
             start_time_step=0,
             end_time_step=size,
             settlement="individual",
@@ -623,20 +652,28 @@ class LocalMPC(BaseAgent):
     requires_final_pipeline_stage = True
     _use_raw_observations = True
 
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(self, config: dict[str, Any], *, archive=None, forecast=None) -> None:
         super().__init__()
         self.config = config
         self.settings = LocalMPCSettings.model_validate(config["algorithm"]["hyperparameters"])
-        self.archive = IssuedForecastArchive(self.settings.issued_forecasts_path)
+        self.archive = (
+            archive
+            if archive is not None
+            else IssuedForecastArchive(self.settings.issued_forecasts_path)
+        )
         self.sites: dict[str, SiteMPC] = {}
         self.log_dir: Path | None = None
         simulator = config["simulator"]
-        self.forecast = BoundedDatasetForecast(
-            simulator["dataset_path"],
-            simulator_config={
-                **simulator,
-                "building_ids": None,
-            },
+        self.forecast = (
+            forecast
+            if forecast is not None
+            else BoundedDatasetForecast(
+                simulator["dataset_path"],
+                simulator_config={
+                    **simulator,
+                    "building_ids": None,
+                },
+            )
         )
         self.order: tuple[str, ...] = ()
         self.tables: dict[str, Any] = {}
@@ -653,6 +690,7 @@ class LocalMPC(BaseAgent):
     def attach_environment(self, *, metadata: dict[str, Any] | None = None, **kwargs: Any) -> None:
         if metadata is None:
             raise ValueError("LocalMPC requires entity metadata")
+        self._attachment = {"metadata": metadata, **kwargs}
         names = tuple(metadata["building_names"])
         if (
             metadata.get("interface") != "entity"
@@ -707,6 +745,25 @@ class LocalMPC(BaseAgent):
     def set_entity_observation_context(
         self, *, observation_payload: dict[str, Any], info: dict[str, Any] | None = None
     ) -> None:
+        samples = getattr(self, "_export_references", None)
+        capture = (
+            samples is not None
+            and len(samples) < self._export_reference_limit
+            and self.settings.demand_and_solar == "issued"
+        )
+        for unit in self.sites.values():
+            unit.serving_evidence = {} if capture else None
+        if capture:
+            start = (info or {}).get("episode_start_time_step", 0)
+            step = observation_payload["meta"]["time_step"]
+            self._export_mpc_frame = {
+                "payload": observation_payload,
+                "episode_start_time_step": start,
+                "issued": self.archive.at((start + step) * 900),
+                "appliance_tables": {
+                    site: self.sites[site].serving_evidence for site in self.order
+                },
+            }
         missing = (self.forecast.schema.get("robustness") or {}).get(
             "missing_replacement_value", -9999.0
         )

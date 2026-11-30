@@ -149,7 +149,14 @@ class HybridComparator(ComparatorInterface):
             self.learner = OnPolicyLearner(self.network, self.settings)
         if self.pending_restore is not None:
             state, self.pending_restore = self.pending_restore, None
-            self._restore(state)
+            if getattr(self, "_serving_weights_only", False):
+                self._restore_model(state)
+            else:
+                self._restore(state)
+
+    def load_serving_weights(self, state):
+        self._serving_weights_only = True
+        self.pending_restore = state
 
     def _inputs(self, snapshot, selected, slots):
         domains = {
@@ -378,7 +385,7 @@ class HybridComparator(ComparatorInterface):
             state["optimizer"] = self.learner.optimizer.state_dict()
         atomic_save(state, path)
 
-    def _restore(self, state):
+    def _restore_model(self, state):
         if state["family"] != self.family or state["layout"] != self.layout.signature:
             raise ValueError("Checkpoint family or inventory differs from the job")
         if (
@@ -387,6 +394,9 @@ class HybridComparator(ComparatorInterface):
         ):
             raise ValueError("MAT requires a checkpoint trained with the encoder–decoder actor")
         self.network.load_state_dict(state["model"])
+
+    def _restore(self, state):
+        self._restore_model(state)
         if self.off_policy:
             for kind in ("actor_optimizers", "critic_optimizers"):
                 for opt, value in zip(getattr(self.learner, kind), state[kind], strict=True):

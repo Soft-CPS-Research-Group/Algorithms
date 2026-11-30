@@ -70,10 +70,30 @@ def export_tree(unit, root, context):
         node["input"] = getattr(cap, "observations", "undeclared")
         node["input_signal"] = getattr(cap, "input_signal", "undeclared")
         node["output_signal"] = getattr(cap, "output_signal", "undeclared")
+        if node["algorithm"] == "CommunityCoordinator":
+            node["output_signal"] = "price" if current._output_mode == "signal" else "actions"
         samples = getattr(current, "_export_references", [])
         native_metadata = current.export_artifacts(str(directory), context)
         node["model_runtimes"] = inspect_model_files(native_metadata, directory)
-        if getattr(cap, "learning", None) == "none" and hasattr(current, "_export_initial_state"):
+        if (
+            samples
+            and hasattr(current, "_export_coordinator")
+            and not (current.agent_name == "CCLevel2Capacity" and not current._bc_pretrain_done)
+        ):
+            from algorithms.export.coordinator import export
+
+            metadata = export(current, directory)
+        elif samples and hasattr(current, "_export_offline_rule"):
+            from algorithms.export.offline import export_flat_policy
+
+            metadata = export_flat_policy(current, directory)
+        elif samples and "entity_frame" in samples[0]:
+            from algorithms.export.entity_policy import export
+
+            metadata = export(
+                current, directory, native_metadata, context["config"]["training"]["seed"]
+            )
+        elif getattr(cap, "learning", None) == "none" and hasattr(current, "_export_initial_state"):
             from algorithms.export.policy_json import rule_implementation_digest
 
             atomic_json(
@@ -138,7 +158,7 @@ def export_tree(unit, root, context):
         )
         node["requirements"] = (
             ["energaize-algorithms"]
-            if metadata["format"] == "algorithms_policy"
+            if metadata["format"] in ("algorithms_policy", "algorithms_entity_policy")
             else ["onnxruntime"]
             if metadata["format"] == "onnx"
             else ["specialised_runtime"]
@@ -189,6 +209,7 @@ def export_tree(unit, root, context):
                 encoded_observations=decode(sample.get("encoded_observations")),
                 episode_step=sample["episode_step"],
                 context=decode(sample["context"]),
+                entity_frame=decode(sample.get("entity_frame")),
             )
             _compare(
                 actual,
@@ -332,12 +353,34 @@ def complete_manifest(manifest, context, wrapper):
         "reasons": manifest["deployment"]["reasons"],
     }
     if manifest["deployment"]["eligible"]:
-        from algorithms.export.site_delivery import _native_artifact
+        from algorithms.export.site_delivery import (
+            _native_artifact,
+            local_rule_node,
+            produces_actions,
+        )
+
+        equipment = produces_actions(manifest)
+        if not equipment:
+            manifest["site_delivery"]["status"] = "requires_downstream_controller"
 
         manifest["site_delivery"]["devices_by_building"] = {
-            building: ["cpu", "gpu"] if _native_artifact(manifest, index) else ["cpu"]
+            building: (["cpu", "gpu"] if _native_artifact(manifest, index) else ["cpu"])
+            if equipment
+            else []
             for index, building in enumerate(manifest["environment"].get("building_names", []))
         }
+        sites = manifest["environment"].get("building_names", [])
+        manifest["site_delivery"]["inputs_by_building"] = {
+            building: [building]
+            if _native_artifact(manifest, i) or local_rule_node(manifest)
+            else sites
+            for i, building in enumerate(sites)
+        }
+    recording = getattr(wrapper, "_offline_recording", None)
+    if recording is not None:
+        manifest["offline_reference"] = recording.publish(root)
+        recording.close()
+        wrapper._offline_recording = None
     manifest["evaluation"] = getattr(wrapper, "evaluated_policy", None)
     manifest["environment"]["units_status"] = "not_declared_by_simulator_metadata"
     manifest["randomness"] = context.config["runtime"].get("randomness")

@@ -122,6 +122,13 @@ class ComparatorView:
             )
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
+        samples = getattr(self, "_export_references", None)
+        if samples is not None and len(samples) < self._export_reference_limit:
+            from algorithms.export.entity_policy import capture_frame
+            from algorithms.export.support import ENTITY_POLICIES
+
+            if getattr(self, "agent_name", None) in ENTITY_POLICIES:
+                self._export_entity_frame = capture_frame(self, observation_payload, info)
         meta = observation_payload.get("meta", {})
         candidate = getattr(self, "next_snapshot", None) or getattr(self, "following", None)
         if (

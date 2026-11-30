@@ -23,6 +23,14 @@ def rule_implementation_digest(name):
         for base in cls.__mro__
         if base.__module__.startswith("algorithms.")
     }
+    if name in ("BCAgent", "IQLAgent"):
+        from algorithms.offline_rl.rbc import OfflineRBC
+
+        files.update(
+            Path(inspect.getfile(base)).resolve()
+            for base in OfflineRBC.__mro__
+            if base.__module__.startswith("algorithms.")
+        )
     files.add(Path(__file__).with_name("portable.py"))
     files.add(Path(__file__).parents[1] / "configuration" / "baseline_defaults.py")
     root = Path(__file__).resolve().parents[2]
@@ -60,6 +68,14 @@ def policy_state(unit):
 
 def load_policy(path):
     payload = read_json(path)
+    if payload.get("format") == "coordinator_v1":
+        from algorithms.export.coordinator import CoordinatorPolicy
+
+        return CoordinatorPolicy(path, payload)
+    if payload.get("format") == "offline_target_and_rbc_v1":
+        from algorithms.export.offline import FlatOfflinePolicy
+
+        return FlatOfflinePolicy(path, payload)
     if payload.get("format") != "algorithms_policy_v1":
         raise ValueError("Unsupported executable policy format")
     spec = agent_spec(payload["algorithm"])
@@ -69,9 +85,13 @@ def load_policy(path):
     if expected is not None and expected != rule_implementation_digest(spec.name):
         raise ValueError("Installed rule implementation differs from its exported code identity")
     cls = import_symbol(spec.implementation)
+    return restore_rule_state(cls, payload["state"])
+
+
+def restore_rule_state(cls, encoded_state):
     policy = cls.__new__(cls)
     torch.nn.Module.__init__(policy)
-    state = decode(payload["state"])
+    state = decode(encoded_state)
     for key, value in state.items():
         if key.startswith("__") or callable(getattr(cls, key, None)):
             raise ValueError(f"Invalid policy state field: {key}")
