@@ -204,7 +204,10 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
                 action_orders.append([])
                 continue
             if group not in self._policy_map:
-                raise ValueError(f"Agent {i}: no policy was loaded for group {group}; available {sorted(self._policy_map)}")
+                raise ValueError(
+                    f"Agent {i}: no policy for observation/action dimensions {group}. "
+                    f"Available groups: {sorted(self._policy_map)}"
+                )
             trained_names = self._standardiser_map[group].feature_names
             current_names, current_actions = observation_names[i], action_names[i]
             if set(trained_names) != set(current_names):
