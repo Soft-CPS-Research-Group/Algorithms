@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from algorithms.configuration.assets import configuration_asset
 from algorithms.runtime.atomic import atomic_json, file_hash
 
 TIME_SERIES = {"energy_simulation", "weather", "pricing", "carbon_intensity", "charger_simulation"}
@@ -258,7 +259,12 @@ def validate_inputs(config, schema):
         if isinstance(value, dict):
             for key, child in value.items():
                 if key in asset_keys and isinstance(child, str) and child:
-                    yield f"{label}.{key}", Path(child).expanduser().resolve()
+                    path = (
+                        configuration_asset(child)
+                        if key == "tokenizer_config_path"
+                        else Path(child)
+                    )
+                    yield f"{label}.{key}", path.expanduser().resolve()
                 elif isinstance(child, (dict, list)):
                     yield from agent_assets(child, f"{label}.{key}")
         elif isinstance(value, list):

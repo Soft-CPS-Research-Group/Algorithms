@@ -346,7 +346,12 @@ def test_explicit_seed_split_excludes_unseen_data(tmp_path):
 
 
 @pytest.mark.parametrize("method", ["IQLEntityAgent", "CQLEntityAgent"])
-def test_job_prepares_and_selects_best_initialisation(tmp_path, method):
+def test_job_prepares_and_selects_best_initialisation(tmp_path, method, monkeypatch):
+    from unittest.mock import Mock
+    from algorithms.offline_rl import entity_dataset
+
+    read_data = Mock(wraps=entity_dataset.load_entity_dataset)
+    monkeypatch.setattr(entity_dataset, "load_entity_dataset", read_data)
     import json
     from algorithms.offline_rl.cql_entity_agent import CQLEntityAgent
     from algorithms.offline_rl.iql_entity_agent import IQLEntityAgent
@@ -375,6 +380,7 @@ def test_job_prepares_and_selects_best_initialisation(tmp_path, method):
     agent.prepare_training(output_dir)
     group_dir = output_dir / "obs4_act1"
     summary = json.loads((group_dir / "multi_seed_summary.json").read_text())
+    read_data.assert_called_once()
     assert summary["seeds"] == [4, 7]
     scores = summary["per_seed"]
     assert all(np.isfinite(entry["best_val_policy_mse"]) for entry in scores)
@@ -416,3 +422,14 @@ def test_collector_rejects_completed_daily_data_for_an_annual_request(tmp_path):
     assert result.returncode != 0
     assert "different protocol" in result.stderr
     assert (tmp_path / ".collect.done").exists()
+
+
+def test_offline_preflight_requires_the_held_out_seed(tmp_path):
+    from algorithms.agents.environment_validation import validate_offline_cohort
+
+    (tmp_path / "seed_22.parquet").touch()
+    stage = {"hyperparameters": {"offline_training": {
+        "dataset_path": str(tmp_path), "train_data_seeds": [22], "val_seeds": [31],
+    }}}
+    with pytest.raises(ValueError, match="validation seed"):
+        validate_offline_cohort(stage, None)

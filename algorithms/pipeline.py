@@ -575,9 +575,13 @@ class Pipeline(ExecutionUnit):
         if not root.exists():
             raise FileNotFoundError(f"Pipeline stage checkpoint root not found: {root}")
 
+        from algorithms.runtime.checkpoint_index import discover_legacy
+
         stage = self.stages[index]
+        artifact = getattr(stage, "checkpoint_artifact", None) or "latest_checkpoint.pth"
+        source = discover_legacy(root, artifact)
         try:
-            stage.load_checkpoint(str(root))
+            stage.load_checkpoint(str(source))
         except NotImplementedError as exc:
             raise RuntimeError(
                 f"Pipeline stage {index} ({type(stage).__name__}) does not support checkpoint loading."

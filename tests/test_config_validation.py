@@ -1416,3 +1416,16 @@ def test_rbc_smart_templates_keep_house_level_cost_objective():
 
         assert kwargs.get("local_cost_weight", 1.0) == pytest.approx(1.0)
         assert kwargs["community_settlement_cost_weight"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("role", ["standalone", "l1", "l2"])
+def test_monteiro_frozen_matd3_loads_without_training_demonstrations(role):
+    from pathlib import Path
+    import yaml
+
+    recipe = Path(__file__).resolve().parents[1] / "configs/templates/research" / f"monteiro_{role}_matd3.yaml"
+    worker = validate_config(yaml.safe_load(recipe.read_text())).to_dict()["pipeline"][-1]
+    params = worker["exploration"]["params"]
+    assert worker["frozen"] and params["residual_policy_enabled"]
+    assert not params.get("actor_behavior_cloning_teacher_policy")
+    assert not params.get("actor_offline_bc_pretrain_steps")

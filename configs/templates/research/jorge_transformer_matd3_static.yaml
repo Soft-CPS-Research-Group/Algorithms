@@ -34,7 +34,7 @@ pipeline:
 - algorithm: AgentTransformerMATD3
   count: 1
   frozen: false
-  tokenizer_config_path: configs/tokenizers/entity_default.json
+  tokenizer_config_path: configs/tokenizers/entity_electrical_service.json
   transformer:
     d_model: 64
     nhead: 4

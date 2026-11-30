@@ -1136,3 +1136,28 @@ def test_run_experiment_fails_fast_for_placeholder_algorithm(tmp_path):
     with pytest.raises(SystemExit) as exc_info:
         runner.run_experiment(str(config_path), "job-placeholder", tmp_path)
     assert exc_info.value.code == 1
+
+
+def test_selected_stage_loads_verified_artifact_from_previous_job(tmp_path):
+    from algorithms.runtime.atomic import file_hash
+    from algorithms.runtime.checkpoint_index import INDEX_VERSION
+
+    prior = tmp_path / "previous-job"
+    generation = prior / "checkpoints" / "step_3"
+    generation.mkdir(parents=True)
+    (generation / ".complete").touch()
+    weights = generation / "cc_step_3.pt"
+    weights.write_bytes(b"fixture")
+    index = {"version": INDEX_VERSION, "latest": "3", "entries": [{
+        "id": "3", "directory": "step_3", "artifact": weights.name,
+        "files": [{"path": weights.name, "sha256": file_hash(weights)}],
+    }]}
+    (generation.parent / "index.json").write_text(json.dumps(index))
+    manager, worker = _DummyResumeAgent(), _DummyResumeAgent()
+    pipeline = Pipeline([manager, worker])
+    pipeline.load_stage_checkpoint(0, str(prior))
+    assert manager.loaded_checkpoint_paths == [str(weights)]
+    assert worker.loaded_checkpoint_paths == []
+    weights.write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="integrity mismatch"):
+        pipeline.load_stage_checkpoint(0, str(prior))

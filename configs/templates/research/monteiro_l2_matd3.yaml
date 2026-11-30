@@ -161,22 +161,6 @@ pipeline:
       actor_action_saturation_threshold: 0.85
       actor_auxiliary_hidden_layers: []
       actor_auxiliary_loss_weight: 0.0
-      actor_behavior_cloning_clip_target_to_residual_authority: true
-      actor_behavior_cloning_decay_start_step: 1024
-      actor_behavior_cloning_decay_steps: 69054
-      actor_behavior_cloning_extra_update_end_step: 35039
-      actor_behavior_cloning_extra_update_start_step: 256
-      actor_behavior_cloning_extra_updates: 1
-      actor_behavior_cloning_min_weight: 0.06
-      actor_behavior_cloning_source: teacher_policy
-      actor_behavior_cloning_teacher_action_scope: residual_authority
-      actor_behavior_cloning_teacher_hyperparameters:
-        schedule_path: configs/demonstrations/community_fixed_service_battery_global_scorecard_teacher_annual_v5.json.gz
-        schedule_step_offset: 0
-        service_policy: RBCSmartPolicy
-        local_action_safety_enabled: false
-      actor_behavior_cloning_teacher_policy: FixedServiceOracleReplayPolicy
-      actor_behavior_cloning_weight: 0.45
       actor_community_context_enabled: true
       actor_community_context_features:
       - community_net_power
@@ -195,10 +179,6 @@ pipeline:
       actor_ev_v2g_action_l2_penalty: 0.0
       actor_ev_v2g_action_mass_penalty: 0.0
       actor_frame_stack_steps: 4
-      actor_offline_bc_pretrain_min_replay: 256
-      actor_offline_bc_pretrain_steps: 96
-      actor_offline_bc_pretrain_sync_targets: true
-      actor_offline_bc_pretrain_weight: 0.5
       actor_policy_loss_normalization: true
       actor_policy_loss_normalization_epsilon: 0.001
       actor_policy_loss_normalization_max_scale: 80.0

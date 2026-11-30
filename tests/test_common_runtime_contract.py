@@ -265,3 +265,20 @@ def test_evaluation_requires_a_model_source():
     config["job"] = {"profile": "evaluate"}
     with pytest.raises(ValueError, match="trained model source"):
         validate_config(config)
+
+
+def test_coordinator_checks_member_count_before_constructing_learner():
+    from types import SimpleNamespace
+
+    import pytest
+
+    from algorithms.registry import agent_spec, import_symbol
+
+    wrapper = SimpleNamespace(action_dimension=[2, 1, 0])
+    for name in ("CommunityCoordinator", "CCLevel2"):
+        validate = import_symbol(agent_spec(name).environment_validator)
+        stage = {"algorithm": name, "hyperparameters": {"num_buildings": 2}}
+        with pytest.raises(ValueError, match="receives 3 members"):
+            validate(stage, wrapper)
+        stage["hyperparameters"]["num_buildings"] = 3
+        validate(stage, wrapper)

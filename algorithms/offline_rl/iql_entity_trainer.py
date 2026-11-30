@@ -29,14 +29,14 @@ import json
 import math
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 
 from algorithms.offline_rl.checkpoint_utils import atomic_save, write_status
-from algorithms.offline_rl.entity_dataset import EntityOfflineDataset, load_entity_dataset
+from algorithms.offline_rl.entity_dataset import CohortSplit, EntityOfflineDataset, cohort_dataset_loader
 from algorithms.offline_rl.entity_schema import AGENT_GROUPS, AgentGroupSpec
 from algorithms.offline_rl.iql_networks import GaussianPolicy, QNetwork, ValueNetwork
 from algorithms.offline_rl.iql_trainer import (
@@ -95,6 +95,7 @@ def train_entity_single_seed(
     train_data_seeds: Optional[Sequence[int]] = None,
     config: IQLTrainingConfig,
     force: bool = False,
+    _load_split: Optional[Callable[[], CohortSplit]] = None,
 ) -> Dict[str, Any]:
     """Train one IQL seed for a given agent group.
 
@@ -145,14 +146,10 @@ def train_entity_single_seed(
     torch.manual_seed(int(seed))
     np.random.seed(int(seed))
 
-    train_ds, val_ds, spec, standardiser = load_entity_dataset(
-        data_dir,
-        obs_dim=obs_dim,
-        action_dim=action_dim,
-        val_seeds=val_seeds,
-        train_data_seeds=train_data_seeds,
-        standardise=True,
+    load_split = _load_split or cohort_dataset_loader(
+        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds
     )
+    train_ds, val_ds, spec, standardiser = load_split()
     device = _resolve_device(config.device)
 
     # Move dataset to device
@@ -445,6 +442,7 @@ def train_entity_multi_seed(
     seeds_index: Dict[str, str] = {}
     t0 = time.time()
 
+    load_split = cohort_dataset_loader(data_dir, obs_dim, action_dim, train_data_seeds, val_seeds)
     for seed in seeds:
         seed_dir = output_root / f"seed_{seed}"
         print(f"[iql_entity] group={group_key} seed={seed} → {seed_dir}", flush=True)
@@ -458,6 +456,7 @@ def train_entity_multi_seed(
             train_data_seeds=train_data_seeds,
             config=config,
             force=force,
+            _load_split=load_split,
         )
         seed_summaries.append(summary)
         seeds_index[str(int(seed))] = str(seed_dir)
