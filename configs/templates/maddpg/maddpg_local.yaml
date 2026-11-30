@@ -128,7 +128,7 @@ simulator:
     squash: none
 # Training schedule knobs used by the wrapper/agent update cadence.
 training:
-  # Set to 2 for an additional CPU simulator feeding the same learner and replay.
+  # Total CPU simulators feeding one learner and replay (1 uses the ordinary job loop).
   simulators: 1
   episodes: 1
   seed: 123

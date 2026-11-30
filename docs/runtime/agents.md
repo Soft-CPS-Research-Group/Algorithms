@@ -71,26 +71,29 @@ their research CLIs. Frozen/evaluation jobs must not request offline optimizatio
 
 ## Training with several simulators
 
-Fixed-layout MADDPG can train from two CPU simulators in one job. Set
-`training.simulators: 2` in the MADDPG config. Omitting the key or setting it to
-`1` uses the ordinary single-simulator loop. Both simulators use the same
-dataset and named interface with different seeds. Each has its own exploration
-stream, observation history and n-step queue. A single learner owns the live
-actors, critics, optimizer and CPU replay. The second process can step while the
-primary simulator or learner is working. There is at most one action outstanding
-per simulator.
+Use `training.simulators: N` with the fixed-layout `MADDPG` stage. The default
+is one. Each additional simulator runs in a CPU process with its own seed,
+exploration stream, observation history and n-step queue. One learner owns the
+actors, critics, optimizer and CPU replay. It sends at most one action per
+worker, steps the primary simulator and ingests the replies in simulator order.
+The actors and optimizer execute in the learner process on its selected device.
+Independent seeds can still select the same weather or tariff window.
 
-`training.episodes` counts episodes **per simulator**. At a fixed episode length,
-four training episodes with two simulators supply as many joint transitions as
-eight with one. Both streams advance the same learning and periodic checkpoint
-counters. When configured, the final deterministic evaluation and its KPI exports
-run once on the primary simulator. See `results/result.json` under
-`training_collectors` for the two seeds, transition counts, joint transitions per second and time
-spent waiting for the second process. Throughput covers both streams from reset
-completion to the last transition, including learning and periodic checkpoints.
-The two-simulator option supports a single trainable MADDPG stage and checkpoint initialization
-in weights mode. Exact continuation of both simulator trajectories and external
-teacher or base policies require additional support.
+`training.episodes` counts episodes per simulator. With fixed-length episodes,
+eight episodes on one simulator, four each on two and two each on four supply
+the same number of joint transitions. The update schedule follows this total.
+The final deterministic evaluation and its KPI exports run once, on the primary
+simulator. Compare the records in `results/result.json` under `training_collectors`
+for one and N. Each episode records the per-simulator counts, total transitions
+per second and time waiting for workers. Timing starts after reset and includes
+learning and periodic checkpoints. Account separately for process startup and
+the host memory used by each additional simulator.
+
+This option uses the standard MADDPG stage and its dense replay. The Chapter 7
+recipe uses a different stage, `ThesisMADDPG`, whose typed observations, proposed
+actions and reward evidence run through its own one-simulator adapter.
+Multi-simulator MADDPG supports weight initialization. Exact continuation of
+all trajectories and external teacher or base policies need additional support.
 
 Other algorithms retain their usual runner. Extending PPO or TI-MARL would
 require rollout buffers tied to each policy version and returns computed per

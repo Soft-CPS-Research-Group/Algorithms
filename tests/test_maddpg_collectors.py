@@ -13,7 +13,7 @@ import yaml
 from algorithms.configuration.project import validate_config
 from algorithms.registry import build_execution_unit
 from algorithms.runtime.controller import SimulationController
-from algorithms.runtime.maddpg_collectors import SecondMADDPGCollector
+from algorithms.runtime.maddpg_collectors import MADDPGCollectors, simulator_seeds
 from algorithms.runtime.resume import resume_signature
 from algorithms.utils.replay_buffer import (
     MultiAgentReplayBuffer,
@@ -34,8 +34,12 @@ def test_single_is_default_and_only_static_maddpg_opts_in():
     old_signature = resume_signature(cfg)
     cfg["training"]["simulators"] = 1
     assert resume_signature(cfg) == old_signature
-    cfg["training"]["simulators"] = 2
-    assert validate_config(cfg).training.simulators == 2
+    for invalid in (0, -1, True, 1.5):
+        cfg["training"]["simulators"] = invalid
+        with pytest.raises(ValueError):
+            validate_config(cfg)
+    cfg["training"]["simulators"] = 4
+    assert validate_config(cfg).training.simulators == 4
     assert resume_signature(cfg) != old_signature
     cfg["checkpointing"]["resume_mode"] = "episode"
     cfg["checkpointing"].update(resume_training=True, checkpoint_local_path="previous")
@@ -99,19 +103,55 @@ def obs(value):
 
 def send_recorded_frames(connection, config, seed):
     """Serve two fixed transitions over the real process transport, independent of actions."""
+    seeds = simulator_seeds(config["simulator"], config["training"]["simulators"])
+    index = seeds.index(seed)
+    origin = 10 * index
     with connection:
         while (message := connection.recv()) is not None:
             command, identity, actions = message
             if command == "reset":
-                response = ("fixture", obs(10), obs(10))
+                response = ("fixture", obs(origin), obs(origin))
             else:
                 episode, step = identity
-                assert command == "step" and episode == 0 and step in (0, 1)
-                response = (actions, [10.0, 5.0], obs(11 + step), obs(11 + step), step == 1, False)
+                assert command == "step" and episode == 0 and step <= index
+                next_obs = obs(origin + step + 1)
+                response = (actions, [origin, origin / 2], next_obs, next_obs, step == index, False)
             connection.send(("ok", identity, response))
 
 
-def test_one_learner_updates_from_two_distinct_n_step_trajectories(tmp_path, monkeypatch):
+def test_worker_start_failure_releases_already_started_collectors(monkeypatch):
+    from contextlib import contextmanager
+
+    exited = []
+
+    @contextmanager
+    def worker(wrapper, index, seed):
+        if index == 2:
+            raise OSError("no process slots")
+        try:
+            yield index
+        finally:
+            exited.append(index)
+
+    monkeypatch.setattr("algorithms.runtime.maddpg_collectors.MADDPGWorker", worker)
+    with pytest.raises(OSError, match="no process slots"):
+        with MADDPGCollectors(SimpleNamespace(config={"simulator": {"random_seed": 2}}), 4):
+            pytest.fail("A group with a missing worker must not start training")
+    assert exited == [1]
+
+
+def test_seed_collisions_and_random_split_budget(monkeypatch):
+    monkeypatch.setattr("algorithms.runtime.randomness.derived_seed", lambda *args: 0)
+    simulator = {"random_seed": 1, "random_episode_split": True, "episodes": 2**30 - 1}
+    seeds = simulator_seeds(simulator, 4)
+    assert len(set(seeds)) == 4 and max(seeds) < 4
+    assert simulator_seeds(simulator, 2) == seeds[:2]
+    with pytest.raises(ValueError, match="distinct seeds"):
+        simulator_seeds(simulator, 5)
+
+
+@pytest.mark.parametrize("count", (1, 2, 3))
+def test_one_learner_updates_from_separate_trajectories(tmp_path, monkeypatch, count):
     cfg = recipe()
     stage = cfg["pipeline"][0]
     for net in stage["networks"].values():
@@ -125,7 +165,7 @@ def test_one_learner_updates_from_two_distinct_n_step_trajectories(tmp_path, mon
         end_initial_exploration_time_step=0,
         reward_normalization=False,
     )
-    cfg["training"].update(simulators=2, steps_between_training_updates=2)
+    cfg["training"].update(simulators=count, steps_between_training_updates=2)
     cfg["topology"].update(num_agents=2, observation_dimensions=[2, 1], action_dimensions=[1, 0])
     cfg["tracking"]["mlflow_step_sample_interval"] = 1
     cfg["simulator"]["random_seed"] = 37
@@ -149,10 +189,11 @@ def test_one_learner_updates_from_two_distinct_n_step_trajectories(tmp_path, mon
     )
     monkeypatch.setattr("algorithms.runtime.maddpg_collectors._layout", lambda w: "fixture")
     monkeypatch.setattr("algorithms.runtime.maddpg_collectors._worker", send_recorded_frames)
-    with SecondMADDPGCollector(wrapper) as collector:
+    with MADDPGCollectors(wrapper, count) as collector:
         collector.reset(0)
-        assert collector.policy.actors is learner.actors
-        assert collector.policy.replay_buffer is learner.replay_buffer
+        for worker in collector.workers:
+            assert worker.policy.actors is learner.actors
+            assert worker.policy.replay_buffer is learner.replay_buffer
         before = [p.detach().clone() for p in learner.actors[0].parameters()]
         for step in (0, 1):
             done = step == 1
@@ -176,21 +217,30 @@ def test_one_learner_updates_from_two_distinct_n_step_trajectories(tmp_path, mon
                 global_learning_step=wrapper.learning_step,
             )
             collector.consume()
-        assert collector.done and collector.step == 2 and wrapper.learning_step == 4
+        # The third stream has one extra recorded interval after the primary ends.
+        while not collector.done:
+            collector.dispatch()
+            collector.consume()
         collector.finish_episode(2)
-        assert collector.episodes[0]["joint_transitions_per_second"] > 0
-        assert collector.episodes[0]["worker_wait_seconds"] >= 0
+        record = collector.report["episodes"][0]
+        counts = [2, 2, 3][:count]
+        total = sum(counts)
+        assert record["transitions_per_simulator"] == counts and wrapper.learning_step == total
+        assert record["joint_transitions_per_second"] > 0
+        assert record["worker_wait_seconds"] >= 0
     replay = learner.replay_buffer.get_state()
-    assert list(replay["rewards"][:, 0, 0]) == [1.5, 1, 15, 10]
-    # At both origins the first frame stack is padded. The second frame is
-    # drawn from the same world, even though decisions were interleaved.
+    expected = [1.5, 1, 15, 10, 30, 30, 20][:total]
+    np.testing.assert_array_equal(replay["rewards"][:, 0, 0], expected)
+    # Each observation stack and n-step target belongs to exactly one stream.
     states = replay["states"][0]
     np.testing.assert_array_equal(states[1], [2, 2, 1, 1])
-    np.testing.assert_array_equal(states[3], [11, 11, 10, 10])
-    assert learner.exploration_step == 4
+    if count >= 2:
+        np.testing.assert_array_equal(states[3], [11, 11, 10, 10])
+    if count == 3:
+        np.testing.assert_array_equal(states[-1], [22, 22, 21, 21])
+    assert learner.exploration_step == total
     assert any(not torch.equal(p, q) for p, q in zip(before, learner.actors[0].parameters()))
-    # Passive members contribute their own rewards and critic without an action penalty.
-    assert list(replay["rewards"][:, 1, 0]) == [0.75, 0.5, 7.5, 5.0]
+    np.testing.assert_array_equal(replay["rewards"][:, 1, 0], np.array(expected) / 2)
     metrics = learner.consume_latest_training_metrics()
     assert np.isfinite(metrics["MADDPG/average_actor_loss"])
     assert np.isfinite(metrics["MADDPG/critic_loss_agent_1"])
@@ -200,7 +250,7 @@ def test_one_learner_updates_from_two_distinct_n_step_trajectories(tmp_path, mon
     checkpoint = manager.save_final(learner, wrapper.learning_step)
     entry = json.loads((tmp_path / "checkpoints" / "index.json").read_text())["entries"][0]
     assert entry["replay_memory"] == learner.replay_memory_budget()
-    assert entry["replay_memory"]["transitions"] == 4
+    assert entry["replay_memory"]["transitions"] == total
     restored = build_execution_unit(cfg)
     restored.load_checkpoint(checkpoint)
     np.testing.assert_array_equal(restored.replay_buffer.get_state()["rewards"], replay["rewards"])

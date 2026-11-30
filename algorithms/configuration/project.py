@@ -91,7 +91,7 @@ class ProjectConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_cross_constraints(self) -> "ProjectConfig":
-        if self.training.simulators == 2:
+        if self.training.simulators > 1:
             stage = self.pipeline[0]
             if (
                 len(self.pipeline) != 1
@@ -102,17 +102,19 @@ class ProjectConfig(BaseModel):
                 or self.job.profile != "train"
                 or self.simulator.episodes <= int(self.simulator.deterministic_finish)
             ):
-                raise ValueError("training.simulators=2 requires one trainable static MADDPG stage")
+                raise ValueError(
+                    f"training.simulators > 1 requires one trainable static MADDPG stage; configured stage: {stage.algorithm}"
+                )
             if self.checkpointing.resume_mode == "episode":
                 raise ValueError(
-                    "Two simulators support checkpoint initialization with resume_mode=weights"
+                    "Multiple simulators support checkpoint initialization with resume_mode=weights"
                 )
             params = stage.exploration.params
             if params.get("warm_start_policy") or params.get(
                 "actor_behavior_cloning_teacher_policy"
             ):
                 raise ValueError(
-                    "Two simulators currently support MADDPG without an external teacher or base policy"
+                    "Multiple simulators currently support MADDPG without an external teacher or base policy"
                 )
         if self.tracking.action_audit is not None and (
             self.simulator.interface != "entity"

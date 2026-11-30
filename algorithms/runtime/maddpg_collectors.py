@@ -1,4 +1,4 @@
-"""One additional CPU simulator for a static, shared MADDPG learner."""
+"""Ordered CPU collectors for a fixed-layout MADDPG learner and one shared replay."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import traceback
+from contextlib import ExitStack
 from copy import deepcopy
 from multiprocessing.connection import wait
 from pathlib import Path
@@ -42,7 +43,7 @@ def _frame(wrapper, payload, *, reset=False):
             attach_model=False,
         )
         if wrapper._topology_changed_during_step:
-            raise ValueError("The second MADDPG simulator changed topology during collection")
+            raise ValueError("A MADDPG simulator changed topology during collection")
     else:
         rows = payload
     encoded = wrapper._model_observations(rows)
@@ -71,7 +72,10 @@ def _worker(connection, config, seed):
         config["tracking"].update(mlflow_enabled=False, metrics_enabled=False)
         with tempfile.TemporaryDirectory(prefix="maddpg-collector-") as directory:
             config["runtime"].update(job_dir=directory, log_dir=directory)
+            expected_inputs = config["runtime"].get("input_identity")
             env = create_environment(config, Path(directory))
+            if expected_inputs and config["runtime"].get("input_identity") != expected_inputs:
+                raise ValueError("MADDPG simulator inputs differ from the primary simulator")
             wrapper = SimulationController(
                 env, config=config, progress_path=str(Path(directory) / "progress.json")
             )
@@ -121,23 +125,22 @@ def _worker(connection, config, seed):
         connection.close()
 
 
-class SecondMADDPGCollector:
+class MADDPGWorker:
     """One bounded request in flight; only the parent writes the replay."""
 
-    def __init__(self, wrapper):
+    def __init__(self, wrapper, index, seed):
         from algorithms.runtime.randomness import RandomStreams, derived_seed
 
         self.wrapper = wrapper
         config = wrapper.config
-        first_seed = int(config["simulator"]["random_seed"])
-        self.seed = (first_seed + 1 + derived_seed(first_seed, "collector", 1) % 65535) % 65536
-        self.streams = RandomStreams(derived_seed(config["training"]["seed"], "collector", 1))
+        self.index = index
+        self.seed = seed
+        self.streams = RandomStreams(derived_seed(config["training"]["seed"], "collector", index))
         context = mp.get_context("spawn")
         self.connection, self._child = context.Pipe()
         self.process = context.Process(
             target=_worker, args=(self._child, deepcopy(config), self.seed), daemon=True
         )
-        self.episodes = []
         self.pending = False
         self.closed = False
 
@@ -175,41 +178,33 @@ class SecondMADDPGCollector:
     def _receive(self):
         ready = wait([self.connection, self.process.sentinel])
         if self.connection not in ready:
-            raise RuntimeError(f"MADDPG collector exited with code {self.process.exitcode}")
-        status, identity, data = self.connection.recv()
+            raise RuntimeError(
+                f"MADDPG collector {self.index} exited with code {self.process.exitcode}"
+            )
+        try:
+            status, identity, data = self.connection.recv()
+        except EOFError as error:
+            raise RuntimeError(f"MADDPG collector {self.index} closed its connection") from error
         if status != "ok":
-            raise RuntimeError(f"MADDPG collector failed:\n{data}")
+            raise RuntimeError(f"MADDPG collector {self.index} failed:\n{data}")
         if identity != (self.episode, self.step):
             raise RuntimeError("Received a transition from a different collector episode or step")
         return data
 
-    def reset(self, episode):
+    def start_reset(self, episode):
         self.episode, self.step, self.done = episode, 0, False
         wrapper = self.wrapper
         self.policy = wrapper.model.new_collection_view()
         self.policy.random_streams = self.streams
         self.connection.send(("reset", (episode, 0), wrapper._entity_model_observations_direct))
+
+    def finish_reset(self, expected_layout):
         layout, self.raw, self.encoded = self._receive()
-        if layout != _layout(wrapper):
+        if layout != expected_layout:
             raise ValueError(
                 "MADDPG collectors require matching named layouts, encoders and bounds"
             )
-        self.episodes.append(
-            {
-                "episode": episode,
-                "transitions": 0,
-                "layout_sha256": layout,
-                "worker_wait_seconds": 0.0,
-            }
-        )
-        self.started_at = perf_counter()
-
-    def finish_episode(self, primary_transitions):
-        record = self.episodes[-1]
-        record["primary_transitions"] = primary_transitions
-        record["collection_and_learning_seconds"] = perf_counter() - self.started_at
-        total = primary_transitions + record["transitions"]
-        record["joint_transitions_per_second"] = total / record["collection_and_learning_seconds"]
+        self.wait_seconds = 0.0
 
     def dispatch(self):
         if self.done:
@@ -234,7 +229,7 @@ class SecondMADDPGCollector:
 
         started = perf_counter()
         actions, rewards, raw, encoded, terminated, truncated = self._receive()
-        self.episodes[-1]["worker_wait_seconds"] += perf_counter() - started
+        self.wait_seconds += perf_counter() - started
         self.pending = False
         self.done = terminated or truncated
         self.policy.set_episode_context(
@@ -265,11 +260,100 @@ class SecondMADDPGCollector:
                 collector=self.policy,
             )
         self.step += 1
-        self.episodes[-1]["transitions"] = self.step
         self.raw, self.encoded = raw, encoded
         wrapper.checkpoint_manager.maybe_save(
             agent=learner,
             step=wrapper.learning_step,
             initial_exploration_done=wrapper.initial_exploration_done,
             update_step=wrapper.update_step,
+        )
+
+
+def simulator_seeds(simulator, count):
+    """Stable prefix of distinct seeds, including SoftCPS's random-window bound."""
+    from algorithms.runtime.randomness import derived_seed
+
+    if count == 1:
+        return [simulator.get("random_seed")]
+    first = int(simulator["random_seed"])
+    seeds = [first]
+    # Keep seeds compact as in the two-simulator implementation. CityLearn's
+    # random episode splitter multiplies the seed by (episode + 1).
+    available = 2**32
+    if simulator.get("random_episode_split"):
+        available = (available - 1) // (simulator["episodes"] + 1) + 1
+    if count > available:
+        raise ValueError("Too many simulators for distinct seeds with this episode budget")
+    used = {first}
+    for index in range(1, count):
+        domain = min(available, 65536 * (index // 65536 + 1))
+        seed = (first + 1 + derived_seed(first, "collector", index) % (domain - 1)) % domain
+        while seed in used:
+            seed = (seed + 1) % domain
+        used.add(seed)
+        seeds.append(seed)
+    return seeds
+
+
+class MADDPGCollectors:
+    """Fan out each step and ingest replies in simulator order on the single learner."""
+
+    def __init__(self, wrapper, count):
+        self.wrapper = wrapper
+        self.seeds = simulator_seeds(wrapper.config["simulator"], count)
+        self.workers = []
+        self.stack = ExitStack()
+        self.report = {"simulator_seeds": self.seeds, "episodes": []}
+
+    def __enter__(self):
+        try:
+            for index, seed in enumerate(self.seeds[1:], 1):
+                worker = MADDPGWorker(self.wrapper, index, seed)
+                self.workers.append(self.stack.enter_context(worker))
+        except BaseException:
+            self.stack.__exit__(*sys.exc_info())
+            raise
+        return self
+
+    def close(self):
+        self.stack.close()
+
+    def __exit__(self, kind, value, tb):
+        return self.stack.__exit__(kind, value, tb)
+
+    def reset(self, episode):
+        self.episode = episode
+        self.layout = _layout(self.wrapper) if self.workers else None
+        for worker in self.workers:
+            worker.start_reset(episode)
+        for worker in self.workers:
+            worker.finish_reset(self.layout)
+        self.started_at = perf_counter()
+
+    @property
+    def done(self):
+        return all(worker.done for worker in self.workers)
+
+    def dispatch(self):
+        for worker in self.workers:
+            worker.dispatch()
+
+    def consume(self):
+        for worker in self.workers:
+            worker.consume()
+
+    def finish_episode(self, primary_transitions):
+        counts = [primary_transitions, *(worker.step for worker in self.workers)]
+        duration = perf_counter() - self.started_at
+        self.report["episodes"].append(
+            {
+                "episode": self.episode,
+                "layout_sha256": self.layout,
+                "primary_transitions": primary_transitions,
+                "transitions": sum(counts[1:]),
+                "transitions_per_simulator": counts,
+                "worker_wait_seconds": sum(worker.wait_seconds for worker in self.workers),
+                "collection_and_learning_seconds": duration,
+                "joint_transitions_per_second": sum(counts) / duration,
+            }
         )

@@ -170,8 +170,9 @@ def run_episodes(
             if audit_view is not None
             else None
         )
-        paired_training = collector is not None and not episode_deterministic
-        if paired_training:
+        track_collectors = collector is not None and not episode_deterministic
+        parallel_training = track_collectors and bool(collector.workers)
+        if track_collectors:
             collector.reset(episode)
         terminated = False
         truncated = False
@@ -289,10 +290,10 @@ def run_episodes(
                     )
                 audit_record = audit.before(self, actions, time_step, period=period)
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
-            if paired_training:
+            if parallel_training:
                 collector.dispatch()
                 if should_profile_step:
-                    runtime_profile_metrics["Runtime/second_collector_dispatch_seconds"] = (
+                    runtime_profile_metrics["Runtime/extra_collectors_dispatch_seconds"] = (
                         time.perf_counter() - phase_start_time
                     )
                     phase_start_time = time.perf_counter()
@@ -628,7 +629,7 @@ def run_episodes(
                 phase_start_time = time.perf_counter() if should_profile_step else 0.0
                 self.checkpoint_manager.maybe_save(
                     agent=self.model,
-                    step=self.learning_step if paired_training else self.global_step,
+                    step=self.learning_step if parallel_training else self.global_step,
                     initial_exploration_done=self.initial_exploration_done,
                     update_step=self.update_step,
                 )
@@ -636,7 +637,7 @@ def run_episodes(
                     runtime_profile_metrics["Runtime/checkpoint_seconds"] = (
                         time.perf_counter() - phase_start_time
                     )
-                if paired_training:
+                if parallel_training:
                     phase_start_time = time.perf_counter() if should_profile_step else 0.0
                     collector.consume()
                     if terminated or truncated:
@@ -644,7 +645,7 @@ def run_episodes(
                             collector.dispatch()
                             collector.consume()
                     if should_profile_step:
-                        runtime_profile_metrics["Runtime/second_collector_update_seconds"] = (
+                        runtime_profile_metrics["Runtime/extra_collectors_update_seconds"] = (
                             time.perf_counter() - phase_start_time
                         )
                 self._write_phase_progress(
@@ -809,7 +810,7 @@ def run_episodes(
 
             time_step += 1
 
-        if paired_training:
+        if track_collectors:
             collector.finish_episode(time_step)
             if episode + 1 == episodes - int(bool(deterministic_finish)):
                 collector.close()
@@ -906,11 +907,11 @@ def run_episodes(
         self._next_episode = episode + 1
         if not episode_deterministic and episode + 1 == episodes - int(bool(deterministic_finish)):
             self._final_training_checkpoint = self.checkpoint_manager.save_final(
-                self.model, self.learning_step if paired_training else self.global_step
+                self.model, self.learning_step if parallel_training else self.global_step
             )
         self.checkpoint_manager.save_episode_end(
             self.model,
-            step=self.learning_step if paired_training else self.global_step,
+            step=self.learning_step if parallel_training else self.global_step,
             episode=episode,
             deterministic=episode_deterministic,
         )
