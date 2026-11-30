@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from algorithms.contracts import AgentCapabilities, AgentSpec
+from algorithms.contracts import AgentCapabilities, AgentSpec, LearningKind
 
 AGENT_SPECS = {
     "TransformerMADDPG": AgentSpec(
@@ -754,6 +754,52 @@ AGENT_SPECS = {
             dependencies=("training",),
         ),
     ),
+    "ConstructorPriceRule": AgentSpec(
+        name="ConstructorPriceRule",
+        implementation="algorithms.comparators.constructor:ConstructorPriceRule",
+        configuration="algorithms.configuration.comparators:ConstructorPriceStage",
+        environment_validator="algorithms.agents.environment_validation:validate_chapter7",
+        capabilities=AgentCapabilities(
+            learning="none",
+            observations="raw",
+            interfaces=("entity",),
+            dynamic_topology=True,
+            final_stage_only=True,
+            standalone_only=True,
+            single_controller=True,
+            single_building=False,
+            checkpoint_save=False,
+            checkpoint_load=False,
+            export_formats=("rule_based",),
+            input_signal="none",
+            output_signal="actions",
+            status="experimental",
+            dependencies=("training", "solver"),
+        ),
+    ),
+    "LocalMPC": AgentSpec(
+        name="LocalMPC",
+        implementation="algorithms.comparators.local_mpc:LocalMPC",
+        configuration="algorithms.configuration.comparators:LocalMPCStage",
+        environment_validator="algorithms.agents.environment_validation:validate_chapter7",
+        capabilities=AgentCapabilities(
+            learning="none",
+            observations="raw",
+            interfaces=("entity",),
+            dynamic_topology=True,
+            final_stage_only=True,
+            standalone_only=True,
+            single_controller=True,
+            single_building=False,
+            checkpoint_save=False,
+            checkpoint_load=False,
+            export_formats=("rule_based",),
+            input_signal="none",
+            output_signal="actions",
+            status="experimental",
+            dependencies=("training", "solver", "offline"),
+        ),
+    ),
     "MILP": AgentSpec(
         name="MILP",
         implementation="algorithms.agents.milp_policy:MILPPolicy",
@@ -873,3 +919,65 @@ AGENT_SPECS = {
 
 # Public name for the audited local baseline; historical IDs remain loadable.
 AGENT_SPECS["Smart"] = replace(AGENT_SPECS["RBCSmartLocalPolicy"], name="Smart")
+
+
+for _rule in ("ThesisLocalRBC", "ThesisCommunityRBC"):
+    AGENT_SPECS[_rule] = replace(
+        AGENT_SPECS["ConstructorPriceRule"],
+        name=_rule,
+        implementation="algorithms.comparators.rule_inputs:ThesisRBC",
+        configuration="algorithms.configuration.comparators:ThesisRuleStage",
+    )
+
+
+# Chapter 7 learning adaptations coexist with the legacy experiment recipes.
+_learning_comparators: tuple[tuple[str, str, str, LearningKind, bool], ...] = (
+    ("ThesisMAPPO", "hybrid:HybridComparator", "MAPPOStage", "rollout", False),
+    ("MAT", "hybrid:HybridComparator", "MATStage", "rollout", False),
+    ("ThesisMADDPG", "hybrid:FixedOffPolicyComparator", "MADDPGStage", "replay", True),
+    ("ThesisMATD3", "hybrid:FixedOffPolicyComparator", "MATD3Stage", "replay", True),
+    ("PaddedMAPPO", "hybrid:PaddedMAPPO", "PaddedStage", "rollout", True),
+    ("MAPPOLagrangian", "lagrangian:MAPPOLagrangian", "LagrangianStage", "rollout", True),
+    ("GNNDT", "gnn_dt:GNNDT", "GNNDTStage", "offline", True),
+    ("PASPO", "paspo:PASPO", "PASPOStage", "rollout", False),
+)
+for _name, _implementation, _schema, _learning, _dynamic in _learning_comparators:
+    AGENT_SPECS[_name] = AgentSpec(
+        name=_name,
+        implementation=f"algorithms.comparators.{_implementation}",
+        configuration=f"algorithms.configuration.comparators:{_schema}",
+        environment_validator="algorithms.agents.environment_validation:validate_chapter7",
+        capabilities=AgentCapabilities(
+            learning=_learning,
+            observations="raw",
+            interfaces=("entity",),
+            dynamic_topology=_dynamic,
+            final_stage_only=True,
+            standalone_only=True,
+            single_controller=True,
+            single_building=_name == "PASPO",
+            checkpoint_save=True,
+            checkpoint_load=True,
+            export_formats=("research_torch",),
+            status="experimental",
+            dependencies=("training", "solver", "offline"),
+        ),
+    )
+
+for _prepare_name, _parent, _prepare_schema in (
+    ("GNNDTCollect", "GNNDT", "GNNDTCollectStage"),
+    ("PASPOPrepare", "PASPO", "PASPOPrepareStage"),
+):
+    _source = AGENT_SPECS[_parent]
+    AGENT_SPECS[_prepare_name] = replace(
+        _source,
+        name=_prepare_name,
+        configuration=f"algorithms.configuration.comparators:{_prepare_schema}",
+        capabilities=replace(
+            _source.capabilities,
+            learning="none",
+            checkpoint_save=False,
+            checkpoint_load=False,
+            export_formats=("policy_description",),
+        ),
+    )

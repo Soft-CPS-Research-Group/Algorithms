@@ -16,13 +16,14 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from algorithms.oracles.citylearn_contract import UnsupportedEquipmentModel
 from algorithms.oracles.total_energy_milp import TotalEnergyProblem
 
 
 def constant_efficiency(name: str, attributes: Mapping[str, Any], *, battery: bool) -> float:
     if battery:
         if float(attributes.get("capacity_loss_coefficient", -1)) != 0:
-            raise ValueError(
+            raise UnsupportedEquipmentModel(
                 f"{name}: simulator_linear requires explicit zero capacity degradation."
             )
         curves = [attributes.get("power_efficiency_curve")]
@@ -34,7 +35,7 @@ def constant_efficiency(name: str, attributes: Mapping[str, Any], *, battery: bo
     for curve in curves:
         if curve is None:
             if battery:
-                raise ValueError(f"{name}: an explicit constant efficiency curve is required.")
+                raise UnsupportedEquipmentModel(f"{name}: an explicit constant efficiency curve is required.")
             values.append(float(attributes.get("efficiency", 1.0)))
             continue
         array = np.asarray(curve, dtype=float)
@@ -46,10 +47,10 @@ def constant_efficiency(name: str, attributes: Mapping[str, Any], *, battery: bo
             or np.any(np.diff(array[:, 0]) <= 0)
             or not np.all(array[:, 1] == array[0, 1])
         ):
-            raise ValueError(f"{name}: simulator_linear requires constant efficiency curves.")
+            raise UnsupportedEquipmentModel(f"{name}: simulator_linear requires constant efficiency curves.")
         values.append(float(array[0, 1]))
     if len(set(values)) != 1 or not 0 < values[0] <= 1:
-        raise ValueError(f"{name}: efficiency must be constant, symmetric and in (0, 1].")
+        raise UnsupportedEquipmentModel(f"{name}: efficiency must be constant, symmetric and in (0, 1].")
     return math.sqrt(values[0]) if battery else values[0]
 
 
@@ -66,10 +67,10 @@ def power_envelope(name: str, attributes: Mapping[str, Any], *, ac_factor: float
         or curve[-1, 0] != 1
         or np.any(curve[:, 1] < 0)
     ):
-        raise ValueError(f"{name}: an explicit power curve spanning SOC [0, 1] is required.")
+        raise UnsupportedEquipmentModel(f"{name}: an explicit power curve spanning SOC [0, 1] is required.")
     slopes = np.diff(curve[:, 1]) / np.diff(curve[:, 0])
     if np.any(np.diff(slopes) > 1e-10):
-        raise ValueError(f"{name}: simulator_linear requires a concave power/SOC curve.")
+        raise UnsupportedEquipmentModel(f"{name}: simulator_linear requires a concave power/SOC curve.")
     nominal = float(attributes["nominal_power"]) * ac_factor
     capacity = float(attributes["capacity"])
     return tuple(
@@ -93,7 +94,7 @@ def align_simulator_linear_problem(problem: TotalEnergyProblem, schema: Mapping[
             definition.get("type", "citylearn.energy_model.Battery")
             != "citylearn.energy_model.Battery"
         ):
-            raise ValueError("simulator_linear does not support custom battery transitions.")
+            raise UnsupportedEquipmentModel("simulator_linear does not support custom battery transitions.")
         attributes = definition["attributes"]
         efficiency = constant_efficiency(asset.building_id, attributes, battery=True)
         envelope = power_envelope(asset.building_id, attributes)
@@ -132,7 +133,7 @@ def align_simulator_linear_problem(problem: TotalEnergyProblem, schema: Mapping[
             )
             != "citylearn.energy_model.Battery"
         ):
-            raise ValueError("simulator_linear does not support custom EV battery transitions.")
+            raise UnsupportedEquipmentModel("simulator_linear does not support custom EV battery transitions.")
         charger_id = session.action_name.removeprefix("electric_vehicle_storage_")
         charger = schema["buildings"][session.building_id]["chargers"][charger_id]
         attributes = charger["attributes"]
@@ -140,15 +141,15 @@ def align_simulator_linear_problem(problem: TotalEnergyProblem, schema: Mapping[
             charger.get("type", "citylearn.electric_vehicle_charger.Charger")
             != "citylearn.electric_vehicle_charger.Charger"
         ):
-            raise ValueError("simulator_linear does not support custom charger transitions.")
+            raise UnsupportedEquipmentModel("simulator_linear does not support custom charger transitions.")
         if float(charger.get("noise_std", 0)) != 0:
-            raise ValueError("simulator_linear requires deterministic EV arrivals.")
+            raise UnsupportedEquipmentModel("simulator_linear requires deterministic EV arrivals.")
         if (
             float(battery.get("loss_coefficient", -1)) != 0
             or float(battery.get("depth_of_discharge", 0)) != 1
             or float(attributes.get("max_discharging_power", -1)) != 0
         ):
-            raise ValueError(
+            raise UnsupportedEquipmentModel(
                 "simulator_linear currently requires loss-free, charge-only EVs with zero reserve."
             )
         battery_eff = constant_efficiency(ev_id, battery, battery=True)

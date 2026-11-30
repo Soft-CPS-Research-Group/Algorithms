@@ -14,7 +14,7 @@ import numpy as np
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.agents.total_oracle_replay_policy import TotalOracleReplayPolicy
 from algorithms.configuration.milp import MILPStageConfig, WeeklyOracleHyperparameters
-from algorithms.oracles.citylearn_contract import complete_idle_series
+from algorithms.oracles.citylearn_contract import action_inventory, complete_idle_series
 from algorithms.oracles.perfect_foresight_milp import SemanticSchedule, SolveOptions
 from algorithms.oracles.rolling_energy import (
     BoundedDatasetForecast,
@@ -24,6 +24,7 @@ from algorithms.oracles.total_energy_milp import solve_total_energy_schedule
 
 
 class MILPPolicy(BaseAgent):
+    allow_programme_shortfall = False
     _use_raw_observations = True
     requires_final_pipeline_stage = True
 
@@ -34,16 +35,19 @@ class MILPPolicy(BaseAgent):
             hyperparameters=(config.get("algorithm") or {}).get("hyperparameters") or {},
         ).hyperparameters
         self.weekly = isinstance(self.settings, WeeklyOracleHyperparameters)
+        self.continuation_hours = self.settings.continuation_hours if self.weekly else 0
         simulator = config["simulator"]
         if (config.get("training") or {}).get("episodes", 0) != 0:
             raise ValueError("MILP requires zero training episodes and an evaluation job.")
         if simulator.get("simulation_end_time_step") is None:
             raise ValueError("MILP requires an explicit finite simulation window.")
-        self.forecast = BoundedDatasetForecast(
+        self.forecast = self._make_forecast(
             simulator["dataset_path"],
             simulator.get("building_ids"),
             physics=self.settings.physics,
             weekly=self.weekly,
+            continuation_hours=self.continuation_hours,
+            simulator_config=simulator,
         )
         self.start = int(simulator.get("simulation_start_time_step") or 0)
         self.end = int(simulator["simulation_end_time_step"])
@@ -51,6 +55,11 @@ class MILPPolicy(BaseAgent):
         if not math.isclose(steps, round(steps)):
             raise ValueError("MILP horizon must contain an integer number of time steps.")
         self.horizon_steps = int(round(steps))
+        self.continuation_steps = int(round(self.continuation_hours / self.forecast.timestep_hours))
+        week = (config.get("evaluation") or {}).get("comparison_week") or {}
+        scored_start = week.get("start_time_step", self.start)
+        if self.continuation_hours and self.end - scored_start != self.horizon_steps + self.continuation_steps:
+            raise ValueError("The thesis oracle requires one week and its 24-hour continuation in one episode")
         self.options = SolveOptions(
             time_limit_seconds=self.settings.time_limit_seconds,
             mip_relative_gap=self.settings.mip_relative_gap,
@@ -63,12 +72,11 @@ class MILPPolicy(BaseAgent):
         )
         if self.weekly:
             self.options = replace(self.options, throughput_tiebreaker_eur_per_kwh=0.0)
-        initial = self.forecast.problem(self.start, self.start + 1)
         idle = SemanticSchedule(
             problem_id="milp-mpc-attachment",
             horizon=1,
-            timestep_hours=initial.timestep_hours,
-            series=complete_idle_series([], initial.metadata["action_inventory"], 1),
+            timestep_hours=self.forecast.timestep_hours,
+            series=complete_idle_series([], self._initial_inventory(), 1),
             metadata={},
         )
         self.converter = TotalOracleReplayPolicy({}, schedule=idle)
@@ -76,10 +84,37 @@ class MILPPolicy(BaseAgent):
         self._step = 0
         self._episode = 0
         self._started = {}
+        self._resolved_at_boundary = set()
+        self._boundary_storage = {}
         self._rows = []
         self._decision_log = None
         self._plan_step = None
         self._planned_starts = {}
+
+    def _initial_inventory(self):
+        return action_inventory(self.forecast.schema, self._site_names())
+
+    def _artifact_sites(self):
+        return self.converter._building_names
+
+    def _make_forecast(self, *args, **kwargs):
+        return BoundedDatasetForecast(*args, **kwargs)
+
+    def _site_names(self):
+        return tuple(self.forecast.building_ids or [
+            name for name, building in self.forecast.schema["buildings"].items()
+            if building.get("include", True)
+        ])
+
+    def _build_problem(self, now, end, observations):
+        return self.forecast.problem(now, end, episode_end=self.end if self.weekly else None)
+
+    def _decision_end(self, now):
+        return min(self.end, now + self.horizon_steps + self.continuation_steps)
+
+    def _describe_forecast(self):
+        hours = 168 + self.continuation_hours if self.weekly else 24
+        return f"perfect_dataset_values_bounded_to_{hours}h"
 
     def prepare_training(self, output_dir, context=None):
         destination = Path(output_dir)
@@ -90,17 +125,10 @@ class MILPPolicy(BaseAgent):
         metadata = kwargs.get("metadata") or {}
         if metadata.get("interface") != "entity" or metadata.get("topology_mode") != "static":
             raise ValueError("MILP currently requires the static entity interface.")
-        if tuple(metadata.get("building_names") or ()) != tuple(
-            self.forecast.building_ids
-            or [
-                bid
-                for bid, b in self.forecast.schema["buildings"].items()
-                if b.get("include", True)
-            ]
-        ):
+        if tuple(metadata.get("building_names") or ()) != self._site_names():
             raise ValueError("MILP forecast and runtime building identities differ.")
         market = metadata.get("community_market") or {}
-        if not market.get("enabled") or float(market.get("grid_export_price") or 0) != 0:
+        if type(self) is MILPPolicy and (not market.get("enabled") or float(market.get("grid_export_price") or 0) != 0):
             raise ValueError(
                 "MILP community cost requires an enabled market and zero grid export price."
             )
@@ -117,12 +145,46 @@ class MILPPolicy(BaseAgent):
         self._step = 0
         self._episode = episode
         self._started.clear()
+        self._resolved_at_boundary.clear()
+        self._boundary_storage.clear()
         self._plan_step = None
         self._planned_starts.clear()
 
     def set_episode_context(self, *, episode_step=None, next_episode_step=None):
         if episode_step is not None:
             self._step = int(episode_step)
+
+    def accept_bau_boundary(self, storage_kwh, records, appliances):
+        """Carry executed starts across the handover, including a tail whose start window closed."""
+        from algorithms.oracles.citylearn_total_energy import _phase
+        from algorithms.oracles.total_energy_milp import DeferrableCycle
+
+        self._boundary_storage = dict(storage_kwh)
+        for row in records:
+            bid, aid = row["member_id"], row["appliance_id"]
+            cid = row["cycle_id"]
+            key = f"{bid}::{aid}::{cid}"
+            if row["state"] in {"completed", "missed", "cancelled"}:
+                self._resolved_at_boundary.add(key)
+            elif row["state"] == "running":
+                building = self.forecast.schema["buildings"][bid]
+                equipment = building["deferrable_appliances"][aid]
+                phase = _phase(
+                    (equipment.get("attributes") or {}).get("phase_connection"),
+                    default_split=(building.get("electrical_service") or {}).get(
+                        "default_split", "balanced"
+                    ),
+                )
+                cycle = DeferrableCycle(
+                    key,
+                    bid,
+                    f"deferrable_appliance_{aid}",
+                    0,
+                    0,
+                    tuple(appliances[(bid, aid, cid)]),
+                    phase_connection=phase,
+                )
+                self._started[key] = (int(row["start_time_step"]), cycle)
 
     def _value(self, observations, bid, namespace, asset, *features):
         group = self._owners[bid]
@@ -202,8 +264,18 @@ class MILPPolicy(BaseAgent):
                 return self._execute(observations, offset)
         begin = time.perf_counter()
         now = self.start + self._step
-        end = min(self.end, now + self.horizon_steps)
-        problem = self.forecast.problem(now, end, episode_end=self.end if self.weekly else None)
+        end = self._decision_end(now)
+        problem = self._build_problem(now, end, observations)
+        service_first = self.weekly or self.allow_programme_shortfall
+        if self._resolved_at_boundary or service_first:
+            problem = replace(
+                problem,
+                deferrable_cycles=tuple(
+                    replace(c, allow_service_shortfall=c.must_run) if service_first else c
+                    for c in problem.deferrable_cycles
+                    if c.cycle_id not in self._resolved_at_boundary
+                ),
+            )
         storage, ev = self._measured(problem, observations)
         problem, running = update_measured_problem(
             problem,
@@ -214,6 +286,21 @@ class MILPPolicy(BaseAgent):
             terminal_storage_soc=self.settings.terminal_storage_soc,
             numerical_margin=not self.weekly,
         )
+        if self.continuation_steps:
+            problem = replace(
+                problem,
+                stationary_storage=tuple(
+                    replace(
+                        asset,
+                        final_energy_min_kwh=max(
+                            asset.minimum_energy_kwh,
+                            self._boundary_storage.get(asset.building_id, asset.initial_energy_kwh),
+                        ),
+                    )
+                    for asset in problem.stationary_storage
+                ),
+                metadata={**problem.metadata, "scored_week_steps": self.horizon_steps},
+            )
         block = None
         if self.weekly and self._decision_log is not None:
             block = self._decision_log.parent / f"episode-{self._episode}" / f"week-{now}"
@@ -234,6 +321,9 @@ class MILPPolicy(BaseAgent):
             "solver": result.solver.to_dict(),
             "model_cost_eur": result.cost_eur,
             "model_ev_shortfall_kwh": result.minimum_total_ev_shortfall_kwh,
+            "realized_model_ev_shortfall_kwh": result.realized_total_ev_shortfall_kwh,
+            "model_programme_shortfall_kwh": result.realized_programme_shortfall_kwh,
+            "minimum_model_service_shortfall_kwh": result.minimum_service_shortfall_kwh,
             "problem_sha256": hashlib.sha256(problem.to_json().encode()).hexdigest(),
             "observed_storage_energy_kwh": {f"{b}/{a}": v[0] for (b, a), v in storage.items()},
             "observed_ev_energy_kwh": {f"{b}/{a}": v[0] for (b, a), v in ev.items()},
@@ -247,10 +337,19 @@ class MILPPolicy(BaseAgent):
             ),
             "service_phase_optimal": result.service_phase_optimal,
         }
+        if self.weekly and self._plan_step is None:
+            row["carried_running_programmes"] = {
+                cid: {"start": at, "profile": cycle.load_profile_kwh}
+                for cid, (at, cycle) in self._started.items()
+            }
         if result.schedule is None:
-            self._record({**row, "decision_seconds": time.perf_counter() - begin, "failed": True})
-            raise RuntimeError(f"MILP has no feasible plan at step {self._step}: {result.solver}")
+            return self._no_plan({**row, "decision_seconds": time.perf_counter() - begin, "failed": True})
         schedule = result.schedule
+        if self.continuation_steps:
+            prices = problem.price_eur_per_kwh[:self.horizon_steps]
+            grid = np.asarray(result.grid_import_kwh)[:, :self.horizon_steps]
+            row["model_cost_scored_week_eur"] = float(np.sum(grid * prices))
+            row["continuation_steps"] = self.continuation_steps
         running_keys = {
             (c.building_id, c.action_name)
             for c in problem.deferrable_cycles
@@ -290,6 +389,10 @@ class MILPPolicy(BaseAgent):
         self._record(row)
         return actions
 
+    def _no_plan(self, row):
+        self._record(row)
+        raise RuntimeError(f"MILP has no feasible plan at step {self._step}: {row['solver']}")
+
     def _execute(self, observations, offset):
         actions = self.converter.predict_at_step(observations, schedule_step=offset)
         for cycle in self._planned_starts.get(offset, ()):
@@ -319,9 +422,7 @@ class MILPPolicy(BaseAgent):
         destination.mkdir(parents=True, exist_ok=True)
         shared = {
             "policy_type": "weekly_community_oracle" if self.weekly else "milp_mpc",
-            "forecast": "perfect_dataset_values_bounded_to_168h"
-            if self.weekly
-            else "perfect_dataset_values_bounded_to_24h",
+            "forecast": self._describe_forecast(),
             "hyperparameters": self.settings.model_dump(),
             "schema_sha256": self.forecast.schema_sha256,
             "reoptimizes_every_step": not self.weekly,
@@ -330,7 +431,7 @@ class MILPPolicy(BaseAgent):
         }
         (destination / "milp_decisions.json").write_text(json.dumps(self._rows, indent=2) + "\n")
         artifacts = []
-        for i, bid in enumerate(self.converter._building_names):
+        for i, bid in enumerate(self._artifact_sites()):
             name = f"policy_agent_{i}.json"
             (destination / name).write_text(
                 json.dumps({**shared, "building_id": bid}, indent=2) + "\n"

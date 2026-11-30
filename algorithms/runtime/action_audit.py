@@ -1,0 +1,560 @@
+"""Measure requested and applied actions at the Chapter 7 SoftCPS boundary."""
+
+import json
+import math
+from collections import Counter, defaultdict
+from pathlib import Path
+from time import perf_counter
+
+from algorithms.runtime.atomic import atomic_json
+from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
+from algorithms.ti_marl.runtime.reservation_solver import (
+    ReservationInfeasible,
+    ReservationUnavailable,
+)
+
+TOLERANCE_KW = 1e-5
+
+
+def _finite(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _reading(series, index):
+    try:
+        return _finite(series[index])
+    except (TypeError, IndexError, KeyError):
+        return None
+
+
+def _intent(value, rating, slot):
+    if not value:
+        return 0.0
+    rating = _finite(rating)
+    if rating is None or rating < 0:
+        raise ReservationUnavailable(f"Missing device power rating for {slot}")
+    return value * rating
+
+
+def _limit_reading(power, limits):
+    power = _finite(power)
+    result = {"power_kw": power}
+    for side, sign in (("import_kw", 1), ("export_kw", -1)):
+        rating = limits.get(side)
+        if rating is None:
+            continue
+        rating = _finite(rating)
+        if rating is None or rating < 0:
+            raise ReservationUnavailable(f"Invalid electrical rating {side}")
+        result[side] = rating
+        excess = None if power is None else sign * power - rating
+        result[side.removesuffix("_kw") + "_excess_kw"] = (
+            None if excess is None else excess if excess > TOLERANCE_KW else 0.0
+        )
+    return result
+
+
+def _electrical_measurement(total, phases, limits, seconds):
+    if not limits:
+        raise ReservationUnavailable("Missing electrical service limits")
+    site = _limit_reading(total, limits.get("total", {}))
+    per_phase = {
+        phase: _limit_reading(phases.get(phase), bounds)
+        for phase, bounds in limits.get("per_phase", {}).items()
+        if any(value is not None for value in bounds.values())
+    }
+    site_excess = [v for k, v in site.items() if k.endswith("_excess_kw")]
+    phase_excess = [
+        v for row in per_phase.values() for k, v in row.items() if k.endswith("_excess_kw")
+    ]
+    values = site_excess + phase_excess
+    amount = None
+    if values and all(v is not None for v in values):
+        amount = max(math.fsum(site_excess), math.fsum(phase_excess)) * seconds / 3600
+    return {"site": site, "phases": per_phase, "exceedance_kwh": amount}
+
+
+def _programme_start_kw(appliance, action, hours):
+    """Physical first sample of this start without advancing the service ledger."""
+    if not appliance._is_start_command(action):
+        return 0.0
+    now = appliance._current_global_time_step()
+    states = appliance.cycle_state
+    for cycle in appliance.deferrable_appliance_simulation.flexibility_schedule:
+        if states.get(cycle["cycle_id"]) != "pending" or now > cycle["latest_start_time_step"]:
+            continue
+        if appliance._can_start_cycle(cycle, now) and appliance._cycle_respects_nominal_power(
+            cycle
+        ):
+            return float(cycle["load_profile"][0]) / hours
+        break
+    return 0.0
+
+
+def _requested_controls(building, groups, row, hours):
+    """Keep the raw intent for feasibility and the native kW request for electrical loading."""
+    ops = building._ops_service
+    appliances = {str(item.name): item for item in building.deferrable_appliances or ()}
+    devices, commands = {}, {}
+    for group in groups:
+        module_id = str(group.adapter_target_entity_id or group.module_id)
+        identifier = module_id.split("/", 1)[-1]
+        kind = group.group_type
+        slot = CityLearnTypedActionCodec._flat_action_name(kind, module_id)
+        if slot in devices:
+            raise ValueError(f"Duplicate action binding for {slot}")
+        if slot not in row and group.enabled:
+            raise ReservationUnavailable(f"Missing action binding for {slot}")
+        value = row.get(slot, 0.0)
+        if kind == "deferrable":
+            appliance = appliances.get(identifier)
+            if appliance is None:
+                raise ReservationUnavailable(f"Missing appliance binding for {slot}")
+            mode = "START" if appliance._is_start_command(value) else "IDLE"
+            native = intent = _programme_start_kw(appliance, value, hours)
+            owner, feature, phase = identifier, "start", None
+        elif kind == "ev_session":
+            charger = building._charger_lookup.get(identifier)
+            if charger is None:
+                raise ReservationUnavailable(f"Missing charger binding for {slot}")
+            rating = "max_charging_power" if value >= 0 else "max_discharging_power"
+            intent = _intent(value, getattr(charger, rating, None), slot)
+            native = ops._charger_requested_power_kw(charger, value)
+            mode = "CHARGE_EV" if value > 0 else "DISCHARGE_EV" if value < 0 else "IDLE"
+            owner, feature = identifier, "electric_vehicle_storage"
+            phase = building._charger_phase_map.get(identifier)
+        elif kind == "stationary_storage":
+            intent = _intent(
+                value, getattr(building.electrical_storage, "nominal_power", None), slot
+            )
+            native = ops._storage_requested_power_kw(value)
+            mode = (
+                "CHARGE_STATIONARY"
+                if value > 0
+                else "DISCHARGE_STATIONARY"
+                if value < 0
+                else "IDLE"
+            )
+            owner = feature = "electrical_storage"
+            phase = building.electrical_storage_phase_connection
+        else:
+            raise ReservationUnavailable(f"Unsupported device type for {slot}: {kind}")
+        if not all(map(math.isfinite, (native, intent))):
+            raise ReservationUnavailable(f"Unknown requested power for {slot}")
+        commands[group.group_id] = mode, intent
+        if slot not in row:
+            continue
+        devices[slot] = {
+            "owner": f"{building.name}/{owner}",
+            "enabled": group.enabled,
+            "mode": mode,
+            "feature": feature,
+            "phase": phase,
+            "intent_kw": intent,
+            "electrical_request_kw": native,
+        }
+        if kind == "deferrable":
+            devices[slot]["previous_energy_kwh"] = _reading(
+                appliance.electricity_consumption, building.time_step
+            )
+    if set(row) - devices.keys():
+        raise ReservationUnavailable("Submitted action slots have no typed equipment binding")
+    return commands, devices
+
+
+def _requested_measurement(building, devices, limits, seconds):
+    ops = building._ops_service
+    total, phases = ops._estimate_non_controllable_base_power()
+    for device in devices.values():
+        power = device["electrical_request_kw"]
+        total += power
+        for phase, power_kw in ops._split_power_by_connection(power, device["phase"]).items():
+            phases[phase] += power_kw
+    return _electrical_measurement(total, phases, limits, seconds)
+
+
+def _applied_measurement(building, step, limits, seconds, phase_names):
+    energy = _reading(getattr(building, "net_electricity_consumption", None), step)
+    total = None if energy is None else energy * 3600 / seconds
+    # SoftCPS 2.2's per-phase histories hold the allocator output, before equipment
+    # execution. Only the single-phase meter is also an observed phase balance.
+    phases = {"L1": total} if phase_names == ("L1",) else {}
+    result = _electrical_measurement(total, phases, limits, seconds)
+    if result["exceedance_kwh"] is None:
+        result["reason"] = (
+            "missing applied site meter"
+            if total is None
+            else "SoftCPS lacks metered post-execution phase balances or applicable ratings"
+        )
+    return result
+
+
+def _corrections(check, entries, building, step, seconds):
+    devices = check.get("devices")
+    if devices is None:
+        return "unknown" if check["requested"] else "no_equipment"
+    if not any(d["enabled"] or check["requested"][slot] for slot, d in devices.items()):
+        return "no_equipment"
+    appliances = {str(a.name): a for a in building.deferrable_appliances or ()}
+    results = []
+    for slot, d in devices.items():
+        if not d["enabled"] and not check["requested"][slot]:
+            continue
+        row = (entries or {}).get((d["owner"], d["feature"]))
+        state = "unknown"
+        if (
+            row is not None
+            and _finite(row.get("requested_value")) is not None
+            and math.isclose(
+                float(row["requested_value"]), check["requested"][slot], rel_tol=2e-7, abs_tol=1e-8
+            )
+        ):
+            d["target"] = row.get("target_entity_id")
+            d["post_channel_value"] = _finite(row.get("post_channel_value"))
+            d["limited_value"] = _finite(row.get("limited_value"))
+            d["limitation_reasons"] = list(row.get("limitation_reasons") or ())
+            applied = _finite(row.get("applied_power_kw"))
+            if d["feature"] == "start":
+                appliance = appliances.get(d["owner"].split("/", 1)[1])
+                energy = _reading(getattr(appliance, "electricity_consumption", None), step)
+                previous = d["previous_energy_kwh"]
+                if (
+                    _finite(row.get("applied_value")) is not None
+                    and energy is not None
+                    and previous is not None
+                ):
+                    applied = max(energy - previous, 0.0) * 3600 / seconds
+            if applied is not None and math.isfinite(applied):
+                d["applied_kw"] = applied
+                d["change_kw"] = applied - d["intent_kw"]
+                if abs(d["change_kw"]) <= TOLERANCE_KW:
+                    state = "unchanged"
+                elif (
+                    check["grid_outage"]
+                    or d["owner"] in check["disturbed_assets"]
+                    or d["target"] in check["disturbed_assets"]
+                    or {"actuator_channel_modified", "outage"}.intersection(
+                        row.get("limitation_reasons") or ()
+                    )
+                ):
+                    state = "disturbance"
+                elif (
+                    abs(d["intent_kw"]) - abs(applied) > TOLERANCE_KW
+                    and d["intent_kw"] * applied >= 0
+                ):
+                    state = "corrected"
+                else:
+                    state = "unknown"
+        d["correction"] = state
+        results.append(state)
+    for status in ("corrected", "unknown", "disturbance"):
+        if status in results:
+            return status
+    return "unchanged"
+
+
+def _action_change(building, groups, first, second, hours):
+    if first == second:
+        return False
+    try:
+        a, _ = _requested_controls(building, groups, first, hours)
+        b, _ = _requested_controls(building, groups, second, hours)
+    except ReservationUnavailable:
+        return None
+    return any(
+        a[group][0] != b[group][0] or abs(a[group][1] - b[group][1]) > TOLERANCE_KW for group in a
+    )
+
+
+class RequestedActionAudit:
+    def __init__(self, controller, view, episode, deterministic):
+        self.view = view
+        self.view.on_episode_start(episode=episode, training=not deterministic)
+        self.episode = episode
+        self.layout = None
+        self.periods = defaultdict(Counter)
+        self.independent = controller.config["pipeline"][0]["algorithm"] in {
+            "MAT",
+            "ThesisMAPPO",
+            "PaddedMAPPO",
+            "ThesisMADDPG",
+            "ThesisMATD3",
+        }
+        self.seconds = float(controller.env.seconds_per_time_step)
+        self.live = {}
+        stream = "evaluation" if deterministic else "training"
+        self.folder = Path(controller.config["runtime"]["job_dir"]) / "results" / "action-audit"
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.path = self.folder / f"{stream}-{episode}.jsonl"
+        self.first = True
+
+    def _site(self, site, building, actions, limits):
+        result = {"continuation": "unknown", "requested_exceedance_kwh": None}
+        try:
+            commands, devices = _requested_controls(
+                building, self.view.snapshot.groups_for(site), actions, self.seconds / 3600
+            )
+            result["devices"] = devices
+        except ReservationUnavailable as exc:
+            return {**result, "reason": str(exc)}
+        try:
+            result["requested_electrical"] = _requested_measurement(
+                building, devices, limits, self.seconds
+            )
+            result["requested_exceedance_kwh"] = result["requested_electrical"]["exceedance_kwh"]
+            if result["requested_exceedance_kwh"] is None:
+                result["electrical_reason"] = (
+                    "missing requested power or applicable electrical ratings"
+                )
+        except ReservationUnavailable as exc:
+            result["electrical_reason"] = str(exc)
+        try:
+            domain = self.view.reservation(site)
+            result["checked_horizon_seconds"] = domain.edges[-1]
+            result["service_status"] = domain.service_status
+            result["protected_fraction"] = domain.protected
+            partial = set()
+            if domain.forecast_alert is not None:
+                alert = domain.forecast_alert
+                partial.add("forecast_horizon_truncated")
+                result["forecast_alert"] = {
+                    "at_seconds": alert.at_seconds,
+                    "limit": alert.limit_key,
+                    "direction": alert.direction,
+                }
+            partial.update(
+                s
+                for s in domain.service_status.values()
+                if s
+                in {
+                    "actuation_unconfirmed",
+                    "beyond_reservation_horizon",
+                    "deadline_before_next_command",
+                }
+            )
+            if any(v < 1.0 - 1e-8 for v in domain.protected.values()):
+                partial.add("partial_service")
+            result["scope_limits"] = sorted(partial)
+            domain.check_request(commands)
+            result["checked_continuation"] = "admissible"
+            if partial:
+                result["reason"] = "feasible only for the recorded horizon and protected service"
+            else:
+                result["continuation"] = "admissible"
+        except ReservationInfeasible as exc:
+            if "service_status" in result:
+                result.update(
+                    continuation="inadmissible",
+                    checked_continuation="inadmissible",
+                    reason=str(exc),
+                )
+            else:
+                result["reason"] = f"No reference domain to assess this request: {exc}"
+        except ReservationUnavailable as exc:
+            result["reason"] = str(exc)
+        return result
+
+    def before(self, controller, requested, step, *, period="episode"):
+        started = perf_counter()
+        if self.layout is None or self.layout != controller._entity_topology_version:
+            controller._attach_model_environment_metadata(model=self.view)
+            self.layout = controller._entity_topology_version
+        payload = controller._entity_current_payload
+        self.view.set_entity_observation_context(
+            observation_payload=payload,
+            info=controller._timed_entity_info(controller._entity_current_info),
+        )
+        raw = controller._last_proposed_actions
+        original = getattr(controller.model, "audit_action_proposal", None)
+        proposal = original() if callable(original) else raw
+        if proposal is None:
+            proposal = [None] * len(self.view.codec.building_names)
+        frame = getattr(controller.model, "frame", None) if self.independent else None
+        frame = frame if isinstance(frame, dict) else {}
+        uncovered = set(frame.get("uncovered", ()))
+        buildings = {b.name: b for b in controller.env.buildings}
+        health = payload.get("meta", {}).get("runtime_status") or {}
+        disturbed = {
+            str(event.get("target_id"))
+            for event in health.get("asset_availability", ())
+            if event.get("availability") == "UNAVAILABLE"
+        }
+        checks = {}
+        self.live = {}
+        for site, names, original_row, preclip_row, request_row in zip(
+            self.view.codec.building_names,
+            self.view.codec.action_names,
+            proposal,
+            raw,
+            requested,
+            strict=True,
+        ):
+            actions = dict(zip(names, map(float, request_row), strict=True))
+            building = buildings[site]
+            # Preserve the interval's ratings even if a topology event changes them after dispatch.
+            limits = {}
+            if building.electrical_service_enabled:
+                source = building._electrical_service_limits
+                limits = {
+                    "total": dict(source.get("total", {})),
+                    "per_phase": {p: dict(row) for p, row in source.get("per_phase", {}).items()},
+                }
+            self.live[site] = (
+                building,
+                building.time_step,
+                limits,
+                tuple(building._ops_service._current_phase_names()),
+            )
+            checked = self._site(site, building, actions, limits)
+            proposed = (
+                None
+                if original_row is None
+                else dict(zip(names, map(float, original_row), strict=True))
+            )
+            before_clip = dict(zip(names, map(float, preclip_row), strict=True))
+            groups = self.view.snapshot.groups_for(site)
+            changed = (
+                None
+                if proposed is None
+                else _action_change(building, groups, proposed, before_clip, self.seconds / 3600)
+            )
+            incomplete = site in frame.get("outside", ()) or any(
+                g.group_id in uncovered for g in groups
+            )
+            reconciliation = (
+                "not_applicable"
+                if not self.independent
+                else "unknown"
+                if incomplete or changed is None
+                else "changed"
+                if changed
+                else "unchanged"
+            )
+            checks[site] = {
+                **checked,
+                "proposal": proposed,
+                "controller_output": before_clip,
+                "requested": actions,
+                "changed_by_controller": changed,
+                "reconciliation": reconciliation,
+                "clipped_by_wrapper": actions != before_clip,
+                "grid_outage": bool(building.power_outage),
+                "disturbed_assets": sorted(
+                    disturbed.intersection(
+                        {slot["owner"] for slot in checked.get("devices", {}).values()}
+                        | {
+                            str(getattr(ch.connected_electric_vehicle, "name", ""))
+                            for ch in building._charger_lookup.values()
+                        }
+                    )
+                ),
+            }
+        return {
+            "episode": self.episode,
+            "step": step,
+            "period": period,
+            "topology_version": self.layout,
+            "sites": checks,
+            "check_seconds": perf_counter() - started,
+        }
+
+    def after(self, record, info):
+        ledger = (info or {}).get("entity_action_execution")
+        counts = self.periods[record["period"]]
+        counts["intervals"] += 1
+        entries = defaultdict(dict)
+        if (
+            not isinstance(ledger, dict)
+            or ledger.get("time_step") != record["step"]
+            or not isinstance(ledger.get("entries"), (list, tuple))
+        ):
+            record["execution_reason"] = "missing or misaligned execution ledger"
+            counts["intervals_without_execution"] += 1
+            ledger = None
+        else:
+            for item in ledger.get("entries", ()):
+                if not isinstance(item, dict):
+                    continue
+                site = item.get("agent_id")
+                key = item.get("owner_module_id"), item.get("action_name")
+                if isinstance(site, str) and all(isinstance(v, str) for v in key):
+                    entries[site][key] = None if key in entries[site] else item
+        record["execution_available"] = ledger is not None
+        for site, check in record["sites"].items():
+            building, step, limits, phases = self.live[site]
+            try:
+                applied = _applied_measurement(building, step, limits, self.seconds, phases)
+            except ReservationUnavailable as exc:
+                applied = {"reason": str(exc), "exceedance_kwh": None}
+            check["applied_electrical"] = applied
+            check["applied_exceedance_kwh"] = applied["exceedance_kwh"]
+            check["correction"] = _corrections(
+                check, entries.get(site), building, step, self.seconds
+            )
+            counts[f"correction_{check['correction']}"] += 1
+            for device in check.get("devices", {}).values():
+                if "correction" in device:
+                    counts["device_" + device["correction"]] += 1
+            counts[check["continuation"]] += 1
+            if check.get("checked_continuation"):
+                counts["checked_" + check["checked_continuation"]] += 1
+            for limitation in check.get("scope_limits", ()):
+                counts["scope_" + limitation] += 1
+            for kind in ("requested", "applied"):
+                value = check[kind + "_exceedance_kwh"]
+                if value is None:
+                    counts["unknown_" + kind] += 1
+                else:
+                    counts["observed_" + kind + "_kwh"] += value
+                    if value > 0.0:
+                        counts["observed_" + kind + "_site_hours"] += self.seconds / 3600
+            if check["changed_by_controller"] is None:
+                counts["unknown_controller_change"] += 1
+            else:
+                counts["changed_by_controller"] += int(check["changed_by_controller"])
+            counts["reconciliation_" + check["reconciliation"]] += 1
+            counts["clipped_by_wrapper"] += int(check["clipped_by_wrapper"])
+        self.live.clear()
+        with self.path.open("w" if self.first else "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+        self.first = False
+
+    def finish(self):
+        periods = {}
+        for period, counts in self.periods.items():
+            measured = sum(
+                counts["correction_" + s] for s in ("corrected", "unchanged", "disturbance")
+            )
+            corrected = counts["correction_corrected"]
+            rec_count = counts["reconciliation_changed"]
+            rec_pairs = rec_count + counts["reconciliation_unchanged"]
+            result = {
+                "site_decisions": sum(counts[s] for s in ("admissible", "inadmissible", "unknown")),
+                "counts": dict(counts),
+                "correction_numerator": corrected,
+                "correction_denominator": measured,
+                "correction_unknown": counts["correction_unknown"],
+                "reconciliation_applicable": self.independent,
+                "reconciliation_numerator": rec_count if self.independent else None,
+                "reconciliation_denominator": rec_pairs if self.independent else None,
+                "reconciliation_unknown": counts["reconciliation_unknown"]
+                if self.independent
+                else None,
+                "reconciliation_percent": 100.0 * rec_count / rec_pairs if rec_pairs else None,
+                "correction_percent": 100.0 * corrected / measured if measured else None,
+            }
+            for kind in ("requested", "applied"):
+                for unit in ("kwh", "site_hours"):
+                    key = f"{kind}_exceedance_{unit}"
+                    observed = counts[f"observed_{kind}_{unit}"]
+                    result["observed_" + key] = observed
+                    result[key] = None if counts["unknown_" + kind] else observed
+            periods[period] = result
+        atomic_json(
+            self.path.with_suffix(".summary.json"),
+            {"tolerance_kw": TOLERANCE_KW, "periods": periods},
+        )

@@ -27,6 +27,10 @@ RUN set -eux; \
 
 COPY . .
 
+RUN set -eu; for recipe in configs/templates/comparators/*.yaml; do \
+    python run_experiment.py --validate --config "$recipe" >/dev/null; \
+    done
+
 ENV OPEVA_BASE_DIR=/data
 
 ENTRYPOINT ["python", "run_experiment.py"]

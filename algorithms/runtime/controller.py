@@ -680,8 +680,9 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             and not self._model_requires_raw_observation_context()
         )
 
-    def _attach_model_environment_metadata(self) -> None:
-        if self.model is None:
+    def _attach_model_environment_metadata(self, model=None) -> None:
+        model = self.model if model is None else model
+        if model is None:
             return
 
         building_names = self._resolve_building_names()
@@ -744,12 +745,20 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             ],
         }
 
-        attach = getattr(self.model, "attach_environment", None)
+        if metadata["topology_mode"] == "dynamic":
+            # Only changes already applied by the simulator are observable.
+            metadata["applied_topology_changes"] = tuple(
+                (event["id"], event["target_member_id"])
+                for event in (getattr(self.env, "topology_event_log", ()) or ())
+                if event.get("applied")
+            )
+
+        attach = getattr(model, "attach_environment", None)
         if callable(attach):
             from algorithms.runtime.randomness import call_hook
 
             call_hook(
-                self.model,
+                model,
                 "attach_environment",
                 stream="initialization",
                 observation_names=self.observation_names,
@@ -758,10 +767,10 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                 observation_space=self.observation_space,
                 metadata=metadata,
             )
-            if hasattr(self.model, "_export_references"):
+            if hasattr(model, "_export_references"):
                 from algorithms.export.references import begin_capture
 
-                begin_capture(self.model, self.config)
+                begin_capture(model, self.config)
 
     def _resolve_building_names(self) -> Optional[List[str]]:
         env = getattr(self, "env", None)

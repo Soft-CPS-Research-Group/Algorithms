@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,8 +16,8 @@ from algorithms.oracles import (
     TotalEnergyBoundedResult,
     TotalEnergyProblem,
     TotalEnergyResult,
-    solve_decomposed_individual_total_energy,
     solve_bounded_total_energy_oracle,
+    solve_decomposed_individual_total_energy,
     solve_total_energy_relaxation,
     solve_total_energy_schedule,
 )
@@ -144,6 +144,8 @@ def main() -> int:
                 result.conservative.lexicographic_shortfall_cap_by_building_kwh
             ),
             "service_phase_status": result.conservative.service_phase_status,
+            "minimum_service_shortfall_kwh": result.conservative.minimum_service_shortfall_kwh,
+            "realized_programme_shortfall_kwh": result.conservative.realized_programme_shortfall_kwh,
             "service_phase_optimal": result.conservative.service_phase_optimal,
         }
     else:
@@ -175,6 +177,8 @@ def main() -> int:
                 result.lexicographic_shortfall_cap_by_building_kwh
             ),
             "service_phase_status": result.service_phase_status,
+            "minimum_service_shortfall_kwh": result.minimum_service_shortfall_kwh,
+            "realized_programme_shortfall_kwh": result.realized_programme_shortfall_kwh,
             "service_phase_optimal": result.service_phase_optimal,
         }
     if decomposition is not None:

@@ -261,6 +261,13 @@ def test_lightweight_step_progress_avoids_duplicate_phase_write(tmp_path):
     )
 
     assert updates == []
+    wrapper.progress_phase_end_step = 1
+    wrapper.global_step = 2
+    wrapper._write_step_progress(
+        episode=0, step=1, episode_total=1, step_total=3, global_step_total=3,
+        rewards=[0.0], step_duration=0.1, normal_step_duration=0.1, update_duration=0.0,
+    )
+    assert len(updates) == 1
 
 
 def test_step_end_keeps_watchdog_armed_across_loop_boundary(tmp_path, monkeypatch):

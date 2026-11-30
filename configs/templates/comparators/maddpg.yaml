@@ -1,0 +1,57 @@
+# Development recipe. Set the eligible episode calendar and campaign budget before training or evaluation.
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: Chapter 7 comparators
+  run_name: maddpg
+job:
+  profile: train
+tracking:
+  action_audit:
+    typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
+    simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+  mlflow_enabled: false
+simulator:
+  dataset_name: core_30
+  dataset_path: ./datasets/rec_pt_2023_core_30_v2/evaluation/core_30_normal.json
+  interface: entity
+  topology_mode: static
+  central_agent: false
+  random_seed: 22
+  building_ids: null
+  reward_function: RewardFunction
+  community_market:
+    enabled: true
+    local_price_ratio_to_grid_import: 0.8
+    grid_export_price: 0
+  simulation_start_time_step: 0
+  simulation_end_time_step: 672
+  episode_time_steps: 673
+  export:
+    profile: final
+    mode: end
+    include_business_as_usual: false
+training:
+  # Eight training weeks give 5376 transitions, including the 5000-step warm-up.
+  episodes: 8
+  seed: 22
+  steps_between_training_updates: 4
+checkpointing:
+  checkpoint_on_episode_end: true
+  save_final: true
+evaluation:
+  episodes: 1
+pipeline:
+- algorithm: ThesisMADDPG
+  count: 1
+  hyperparameters:
+    typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
+    simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+    reference_sites: 30
+    actor_lr: 0.0003
+    critic_lr: 0.001
+outputs:
+  model_artifacts: both
+bundle:
+  require_deployable: false

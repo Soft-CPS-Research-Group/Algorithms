@@ -246,6 +246,12 @@ def validate_inputs(config, schema):
         "dataset_path",
         "schedule_path",
         "bc_oracle_schedule_path",
+        "issued_forecasts_path",
+        "samples_path",
+        "archive_path",
+        "validation_archive_path",
+        "training_tariffs_path",
+        "bau_result_path",
     }
 
     def agent_assets(value, label):
@@ -259,7 +265,13 @@ def validate_inputs(config, schema):
             for index, child in enumerate(value):
                 yield from agent_assets(child, f"{label}[{index}]")
 
-    for label, asset in agent_assets(config.get("pipeline", []), "pipeline"):
+    assets = list(agent_assets(config.get("pipeline", []), "pipeline"))
+    assets.extend(agent_assets(config.get("evaluation", {}), "evaluation"))
+    assets.extend(
+        agent_assets((config.get("tracking") or {}).get("action_audit"), "tracking.action_audit")
+    )
+    asset_records = {}
+    for label, asset in assets:
         if not asset.exists():
             raise FileNotFoundError(f"Missing agent input {label}: {asset}")
         files = (
@@ -268,14 +280,15 @@ def validate_inputs(config, schema):
             else [asset]
         )
         for path in files:
-            records.append(
-                {
+            if path not in asset_records:
+                asset_records[path] = {
                     "path": str(path),
                     "sha256": file_hash(path),
                     "bytes": path.stat().st_size,
-                    "references": [label],
                 }
-            )
+            # Keep the existing per-reference provenance and checkpoint digest
+            # while hashing a shared forecast archive only once.
+            records.append({**asset_records[path], "references": [label]})
     report = {
         "version": "algorithms.inputs.v1",
         "resolved_schema": schema,

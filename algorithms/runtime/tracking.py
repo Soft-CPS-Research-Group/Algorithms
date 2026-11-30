@@ -41,6 +41,8 @@ class OptionalMLflow:
             result = getattr(import_module("mlflow"), name)(*args, **kwargs)
             if self.policy is not None:
                 self.policy["remote_calls"] += 1
+                if name == "start_run":
+                    self.policy["owned_run_id"] = result.info.run_id
             return result
         except Exception as error:
             if self.policy is None or self.policy["failure_policy"] == "abort":
@@ -66,10 +68,13 @@ class OptionalMLflow:
             clean[str(key)] = numeric
         policy = self.policy
         if policy is not None:
+            started = time.perf_counter()
             record = json.dumps({"step": step, "metrics": clean}, allow_nan=False) + "\n"
             with policy["local_path"].open("a", encoding="utf-8") as handle:
                 handle.write(record)
             policy["local_bytes"] += len(record.encode())
+            policy["local_records"] += 1
+            policy["local_write_seconds"] += time.perf_counter() - started
             if not policy["enabled"] or policy["failed"]:
                 return
             boundary = step is None or any("Episode" in key or "Overall" in key for key in clean)
@@ -101,7 +106,7 @@ class OptionalMLflow:
         return self._artifact("log_artifacts", path, artifact_path, **kwargs)
 
     def __getattr__(self, name):
-        if self.policy is not None and name in {
+        if name in {
             "set_tracking_uri",
             "set_experiment",
             "start_run",
@@ -112,7 +117,10 @@ class OptionalMLflow:
         }:
 
             def call(*args, **kwargs):
-                if not self.policy["enabled"] or self.policy["failed"]:
+                # A caller may retain this method across independent job sessions.
+                if self.policy is not None and (
+                    not self.policy["enabled"] or self.policy["failed"]
+                ):
                     return None
                 return self._backend(name, *args, **kwargs)
 
@@ -155,6 +163,9 @@ def tracking_session(config, paths):
         "remote_calls": 0,
         "remote_seconds": 0.0,
         "local_bytes": 0,
+        "local_records": 0,
+        "local_write_seconds": 0.0,
+        "owned_run_id": None,
     }
     original_error = None
     try:
@@ -167,18 +178,22 @@ def tracking_session(config, paths):
         # A logging failure must not leave an active MLflow run attached to the
         # next job in this process. end_run pops its local context even on error.
         backend = sys.modules.get("mlflow")
-        if (
-            policy["enabled"]
-            and backend is not None
-            and callable(getattr(backend, "end_run", None))
-        ):
-            if backend.active_run() is not None:
-                try:
+        cleanup_error = None
+        if policy["owned_run_id"] is not None:
+            close_start = time.perf_counter()
+            try:
+                active = backend.active_run()
+                if active is not None and active.info.run_id == policy["owned_run_id"]:
                     backend.end_run(
                         status="FAILED" if original_error or policy["failed"] else "FINISHED"
                     )
-                except Exception as error:
-                    policy["cleanup_error"] = f"{type(error).__name__}: {error}"
+                    policy["remote_calls"] += 1
+            except Exception as error:
+                cleanup_error = error
+                policy["failed"] = True
+                policy["cleanup_error"] = f"{type(error).__name__}: {error}"
+            finally:
+                policy["remote_seconds"] += time.perf_counter() - close_start
         mlflow.policy = previous
         try:
             atomic_json(
@@ -188,6 +203,8 @@ def tracking_session(config, paths):
         except OSError:
             if original_error is None:
                 raise
+        if cleanup_error and original_error is None and policy["failure_policy"] == "abort":
+            raise cleanup_error
 
 
 def _resolve_tracking_uri(runtime: dict[str, Any], fallback_mlflow_dir: Path) -> str:

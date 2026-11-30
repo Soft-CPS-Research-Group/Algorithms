@@ -21,6 +21,7 @@ class WeeklyOracleHyperparameters(MILPHyperparameters):
     # Explicit opt-in keeps the per-step MPC's 24-hour cap intact.
     forecast: Literal["perfect_week"]
     horizon_hours: Literal[168] = 168
+    continuation_hours: Literal[0, 24] = 0
     physics: Literal["simulator_linear"] = "simulator_linear"
     time_limit_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     mip_relative_gap: float = Field(default=1e-6, ge=0, le=0.01, allow_inf_nan=False)

@@ -93,10 +93,17 @@ class _OperationalBaselinePolicy(RulePolicyBase):
     """Shared helpers for deterministic non-learning baselines."""
 
     uses_community_dispatch = False
+    defer_ev_on_reduction = True
 
     def __init__(self, config: Dict[str, Any]) -> None:
-        super().__init__(config)
         hyper = config.get("algorithm", {}).get("hyperparameters") or {}
+        self._charger_observations_only = bool(hyper.get("thesis_thresholds")) or (
+            getattr(self, "_uses_user_target", False)
+            and config.get("simulator", {}).get("interface") == "entity"
+        )
+        super().__init__(config)
+        self.thesis_thresholds = hyper.get("thesis_thresholds")
+        self._last_passive_kw: dict[str, float] = {}
         self.storage_min_soc: float = float(hyper.get("storage_min_soc", 0.20))
         self.storage_max_soc: float = float(hyper.get("storage_max_soc", 0.90))
         self.storage_target_soc: float = float(hyper.get("storage_target_soc", 0.50))
@@ -291,15 +298,24 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         del deterministic, context
         actions: List[List[float]] = []
         self._dispatch_budgets = {}
+        observations = [self._meter_row(row, idx) for idx, row in enumerate(observations)]
         self._shared_community_budget = None
         self._observed_storage_info = {}
 
+        if getattr(self, "thesis_thresholds", None) and self.uses_community_dispatch:
+            self.community_import_threshold_kw = (
+                len(observations) * self.thesis_thresholds["community_import_kw_per_member"]
+            )
         for agent_idx, raw_obs in enumerate(observations):
+            if getattr(self, "thesis_thresholds", None):
+                self._set_site_thresholds(agent_idx)
             obs_map = self._obs_index[agent_idx] if agent_idx < len(self._obs_index) else {}
             self._refresh_storage_info(agent_idx, np.asarray(raw_obs, dtype=float), obs_map)
             self._init_dispatch_budget(agent_idx, np.asarray(raw_obs, dtype=float), obs_map)
 
-        if self.uses_community_dispatch and observations:
+        # The thesis rule receives a published aggregate. Reconstructing it
+        # from private meters would bypass a missing community observation.
+        if self.uses_community_dispatch and observations and not self.thesis_thresholds:
             passive_nets = [
                 self._observed_passive_net_kw(np.asarray(obs, dtype=float), self._obs_index[idx])
                 for idx, obs in enumerate(observations)
@@ -313,6 +329,8 @@ class _OperationalBaselinePolicy(RulePolicyBase):
 
         try:
             for agent_idx, raw_obs in enumerate(observations):
+                if getattr(self, "thesis_thresholds", None):
+                    self._set_site_thresholds(agent_idx)
                 obs = np.asarray(raw_obs, dtype=float)
                 obs_map = self._obs_index[agent_idx] if agent_idx < len(self._obs_index) else {}
                 action_names = (
@@ -380,6 +398,13 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                             bounds,
                             str(action_name),
                         )
+                        if (
+                            self.defer_ev_on_reduction
+                            and getattr(self, "thesis_thresholds", None)
+                            and self._reduction_active(obs, obs_map)
+                        ):
+                            if not self._ev_service_is_urgent(ctx):
+                                normalised = 0.0
                         high = bounds[1]
                         value = normalised * high if high > 1.0 else normalised
                         value = self._apply_ev_dynamic_headroom_limit(
@@ -405,6 +430,16 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                         value = self._compute_deferrable_action(
                             agent_idx, obs, obs_map, str(action_name), bounds
                         )
+                        if getattr(self, "thesis_thresholds", None) and self._reduction_active(
+                            obs, obs_map
+                        ):
+                            prefix = self._resolve_deferrable_observation_prefix(
+                                str(action_name), obs_map
+                            )
+                            if prefix is not None and not self._deferrable_must_start_now(
+                                obs, obs_map, prefix
+                            ):
+                                value = 0.0
                         self._record_deferrable_dispatch(
                             agent_idx, obs, obs_map, str(action_name), value
                         )
@@ -420,6 +455,63 @@ class _OperationalBaselinePolicy(RulePolicyBase):
 
         self.actions = actions
         return actions
+
+    def on_episode_start(self, *, episode, training):
+        super().on_episode_start(episode=episode, training=training)
+        self._last_passive_kw.clear()
+
+    def _meter_row(self, raw, index):
+        row = np.where(np.isin(raw, (self._missing_observation_value, -9999.0)), np.nan, raw)
+        if not self._charger_observations_only:
+            return row
+        names = self._obs_index[index]
+        # Headroom and settled net power depend on the passive balance. A
+        # fault in a primitive can leave its pre-fault derivatives in the row.
+        if any(
+            name in names and not np.isfinite(row[names[name]])
+            for name in ("non_shiftable_load", "solar_generation")
+        ):
+            for name, column in names.items():
+                if "forecast" in name or "community" in name:
+                    continue
+                if (
+                    "headroom_kw" in name
+                    or "surplus_power_kw" in name
+                    or name
+                    in {
+                        "net_power_kw",
+                        "import_power_kw",
+                        "export_power_kw",
+                        "net_electricity_consumption",
+                    }
+                ):
+                    row[column] = np.nan
+        return row
+
+    def _set_site_thresholds(self, agent_idx):
+        site = self._agent_buildings[agent_idx]
+        service = (self._dataset_info or {}).get("electrical_service_info", {}).get(site)
+        if (
+            service is None
+            or not math.isfinite(service.total_import_kw)
+            or service.total_import_kw <= 0
+        ):
+            raise ValueError(f"Thesis RBC requires the declared contracted power for {site}")
+        ratios = self.thesis_thresholds
+        self.pv_surplus_threshold_kw = service.total_import_kw * ratios["pv_surplus"]
+        self.import_peak_threshold_kw = service.total_import_kw * ratios["local_import"]
+        self.low_headroom_threshold_kw = service.total_import_kw * ratios["low_headroom"]
+        self.community_surplus_threshold_kw = self.pv_surplus_threshold_kw
+
+    def _reduction_active(self, obs, obs_map):
+        return (
+            self._get_first_value(obs, obs_map, ["district__dr_active", "dr_active"], default=0)
+            > 0.5
+            and self._get_first_value(
+                obs, obs_map, ["district__dr_direction", "dr_direction"], default=0
+            )
+            < 0
+        )
 
     def _get_storage_info(self, agent_idx: int) -> Optional[StorageInfo]:
         return self._observed_storage_info.get(agent_idx) or super()._get_storage_info(agent_idx)
@@ -928,18 +1020,39 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         return 0.0
 
     def _get_headroom_kw(self, obs: np.ndarray, obs_map: Mapping[str, int]) -> float:
-        return self._get_first_value(
+        measured = self._get_first_value(
             obs,
             obs_map,
             [
                 "charging_building_headroom_kw",
                 "building_import_headroom_kw",
                 "phase_headroom_kw",
-                "district__community_building_headroom_kw",
-                "district__community_phase_headroom_kw",
-            ],
+            ]
+            + (
+                []
+                if getattr(self, "thesis_thresholds", None)
+                else [
+                    "district__community_building_headroom_kw",
+                    "district__community_phase_headroom_kw",
+                ]
+            ),
             default=float("inf"),
         )
+        return self._measured_or_declared_headroom(obs, obs_map, measured)
+
+    def _measured_or_declared_headroom(self, obs, obs_map, measured):
+        if not getattr(self, "thesis_thresholds", None):
+            return measured
+        # This lookup is the same dictionary attached to each raw observation row.
+        index = next(i for i, names in enumerate(self._obs_index) if names is obs_map)
+        site = self._agent_buildings[index]
+        passive = self._observed_passive_net_kw(obs, obs_map)
+        if passive is not None:
+            self._last_passive_kw[site] = passive
+        if math.isfinite(measured):
+            return measured
+        service = self._dataset_info["electrical_service_info"][site]
+        return max(0.0, service.total_import_kw - max(0.0, self._last_passive_kw.get(site, 0.0)))
 
     def _get_community_import_power(self, obs: np.ndarray, obs_map: Mapping[str, int]) -> float:
         import_power = self._get_first_value(
@@ -1278,7 +1391,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             building_name=building_name,
             feature="soc",
             generic_names=["electric_vehicle_soc", "connected_electric_vehicle_at_charger_soc"],
-            default=0.0,
+            default=float("nan") if self._charger_observations_only else 0.0,
         )
         required_soc = self._get_ev_value(
             obs,
@@ -1290,8 +1403,14 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                 "electric_vehicle_required_soc_departure",
                 "connected_electric_vehicle_at_charger_required_soc_departure",
             ],
-            default=current_soc,
+            default=float("nan") if self._charger_observations_only else current_soc,
         )
+        if self._charger_observations_only and not (
+            math.isfinite(current_soc) and math.isfinite(required_soc)
+        ):
+            # The SOC or the request is unknown. Keep this connector idle
+            # and let the other equipment at the site continue.
+            state, current_soc, required_soc = 0.0, 0.0, 0.0
         fallback_capacity = (
             self.default_capacity
             if charger_info is None
@@ -2001,6 +2120,8 @@ class NormalTargetPolicy(NormalPolicy):
     assuming unobserved charger/battery efficiencies. If that command is below
     the charger minimum, stop below the target instead of overshooting it.
     """
+
+    _uses_user_target = True
 
     def __init__(self, config: Dict[str, Any]) -> None:
         config = dict(config)
@@ -2721,7 +2842,7 @@ class RBCSmartLocalPolicy(_EconomicSmartPolicy):
         for name in exact_names:
             value = self._get_value(obs, obs_map, name, default=float("nan"))
             if math.isfinite(value):
-                return value
+                return self._measured_or_declared_headroom(obs, obs_map, value)
 
         matches = self._cached_observation_matches(
             obs_map,
@@ -2737,7 +2858,8 @@ class RBCSmartLocalPolicy(_EconomicSmartPolicy):
             value = self._get_value(obs, obs_map, name, default=float("nan"))
             if math.isfinite(value):
                 local_values.append(value)
-        return min(local_values) if local_values else float("inf")
+        measured = min(local_values, default=float("inf"))
+        return self._measured_or_declared_headroom(obs, obs_map, measured)
 
     def _forecast_community_surplus_kw(
         self,

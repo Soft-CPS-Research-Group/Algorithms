@@ -69,9 +69,9 @@ Use a unique job ID for each independent execution; resume by providing a checkp
 
 MLflow is an optional extra and is loaded only when tracking is requested. Local
 metrics and results remain available with `tracking.mlflow_enabled: false`.
-Stage 3 centralizes sampling/uploads and failure policy and records an isolated
-tracking benchmark in [the reliability contract](reliability.md). The production
-MLflow service remains removed; no automatic artifact expiration is introduced.
+For job progress in the worker UI, keep the default job log. For direct Docker
+output, select `tracking.log_destination: stderr`. The [tracking guide](reliability.md#tracking)
+describes sampling, destinations and the time spent writing metrics.
 
 ## Research tools and ownership
 

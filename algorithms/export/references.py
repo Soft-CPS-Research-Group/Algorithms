@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 from algorithms.export.portable import encode
+from algorithms.export.support import SPECIALISED_ADAPTERS
 
 
 def set_capture_step(unit, step):
@@ -32,6 +33,7 @@ def capture_input(unit, observations, context):
     if (
         not samples
         and getattr(getattr(unit, "capabilities", None), "learning", None) == "none"
+        and getattr(unit, "agent_name", None) not in SPECIALISED_ADAPTERS
         and not hasattr(unit, "agents")
     ):
         from algorithms.export.policy_json import policy_state

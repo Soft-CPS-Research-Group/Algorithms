@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any, Literal, Mapping, Optional, Sequence
 
 import numpy as np
@@ -110,6 +111,10 @@ def _phase_connection(value: str) -> str:
 
 
 def _validate_power_envelopes(asset: Any) -> None:
+    for key in ("first_charge_kw", "first_discharge_kw"):
+        value = getattr(asset, key)
+        if value is not None:
+            object.__setattr__(asset, key, _finite(key, value, minimum=0.0))
     for field_name in ("charge_power_envelope", "discharge_power_envelope"):
         envelope = tuple(tuple(float(x) for x in line) for line in getattr(asset, field_name))
         if any(len(line) != 2 or not all(math.isfinite(x) for x in line) for line in envelope):
@@ -141,6 +146,8 @@ class StorageAsset:
     charge_power_envelope: tuple[tuple[float, float], ...] = ()
     discharge_power_envelope: tuple[tuple[float, float], ...] = ()
     reserve_is_discharge_only: bool = False
+    first_charge_kw: Optional[float] = None
+    first_discharge_kw: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not str(self.building_id).strip() or not str(self.action_name).strip():
@@ -190,7 +197,9 @@ class StorageAsset:
         _validate_power_envelopes(self)
 
     def to_dict(self) -> dict[str, Any]:
-        return {field_name: getattr(self, field_name) for field_name in self.__dataclass_fields__}
+        # Preserve the serialized contract of offline problems without live caps.
+        return {key: value for key in self.__dataclass_fields__
+                if (value := getattr(self, key)) is not None}
 
 
 @dataclass(frozen=True)
@@ -218,6 +227,8 @@ class EVSession:
     charge_power_envelope: tuple[tuple[float, float], ...] = ()
     discharge_power_envelope: tuple[tuple[float, float], ...] = ()
     allow_charge_clipping: bool = False
+    first_charge_kw: Optional[float] = None
+    first_discharge_kw: Optional[float] = None
 
     def __post_init__(self) -> None:
         _validate_power_envelopes(self)
@@ -285,7 +296,9 @@ class EVSession:
         return self.end_time_step - self.start_time_step + 1
 
     def to_dict(self) -> dict[str, Any]:
-        return {field_name: getattr(self, field_name) for field_name in self.__dataclass_fields__}
+        # Preserve the serialized contract of offline problems without live caps.
+        return {key: value for key in self.__dataclass_fields__
+                if (value := getattr(self, key)) is not None}
 
 
 @dataclass(frozen=True)
@@ -300,6 +313,7 @@ class DeferrableCycle:
     load_profile_kwh: tuple[float, ...]
     must_run: bool = True
     phase_connection: str = "all_phases"
+    allow_service_shortfall: bool = False
 
     def __post_init__(self) -> None:
         if not str(self.cycle_id).strip():
@@ -322,6 +336,8 @@ class DeferrableCycle:
         object.__setattr__(self, "latest_start_time_step", latest)
         object.__setattr__(self, "load_profile_kwh", profile)
         object.__setattr__(self, "must_run", bool(self.must_run))
+        if self.allow_service_shortfall and not self.must_run:
+            raise ValueError("Only a required programme can incur a service shortfall.")
         object.__setattr__(self, "phase_connection", _phase_connection(self.phase_connection))
 
     def to_dict(self) -> dict[str, Any]:
@@ -330,6 +346,7 @@ class DeferrableCycle:
             if field_name == "load_profile_kwh"
             else getattr(self, field_name)
             for field_name in self.__dataclass_fields__
+            if field_name != "allow_service_shortfall" or self.allow_service_shortfall
         }
 
 
@@ -421,6 +438,7 @@ class TotalEnergyProblem:
     deferrable_cycles: tuple[DeferrableCycle, ...] = ()
     electrical_services: tuple[ElectricalService, ...] = ()
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    future_passive_error_kw: float = 0.0
 
     def __post_init__(self) -> None:
         if not str(self.problem_id).strip():
@@ -500,6 +518,10 @@ class TotalEnergyProblem:
         object.__setattr__(self, "deferrable_cycles", tuple(self.deferrable_cycles))
         object.__setattr__(self, "electrical_services", services)
         object.__setattr__(self, "metadata", dict(self.metadata))
+        object.__setattr__(
+            self, "future_passive_error_kw",
+            _finite("future_passive_error_kw", self.future_passive_error_kw, minimum=0.0),
+        )
 
     @property
     def horizon(self) -> int:
@@ -518,6 +540,7 @@ class TotalEnergyProblem:
             "deferrable_cycles": [item.to_dict() for item in self.deferrable_cycles],
             "electrical_services": [item.to_dict() for item in self.electrical_services],
             "metadata": dict(self.metadata),
+            **({"future_passive_error_kw": self.future_passive_error_kw} if self.future_passive_error_kw else {}),
         }
 
     @classmethod
@@ -572,6 +595,9 @@ class TotalEnergyResult:
     service_phase_status: Optional[str] = None
     service_phase_optimal: Optional[bool] = None
     service_phase_shortfall_incumbent_kwh: Optional[float] = None
+    minimum_service_shortfall_kwh: Optional[float] = None
+    realized_programme_shortfall_kwh: Optional[float] = None
+    programme_shortfall_by_cycle_kwh: Mapping[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -599,6 +625,9 @@ class TotalEnergyResult:
                 self.lexicographic_shortfall_cap_by_building_kwh
             ),
             "service_phase_status": self.service_phase_status,
+            "minimum_service_shortfall_kwh": self.minimum_service_shortfall_kwh,
+            "realized_programme_shortfall_kwh": self.realized_programme_shortfall_kwh,
+            "programme_shortfall_by_cycle_kwh": dict(self.programme_shortfall_by_cycle_kwh),
             "service_phase_optimal": self.service_phase_optimal,
             "service_phase_shortfall_incumbent_kwh": (self.service_phase_shortfall_incumbent_kwh),
         }
@@ -659,6 +688,7 @@ class _EVVars:
 class _CycleVars:
     starts: tuple[int, ...]
     variables: np.ndarray
+    shortfall: Optional[int]
 
 
 @dataclass(frozen=True)
@@ -712,7 +742,13 @@ class _Layout:
         cycles = []
         for cycle in problem.deferrable_cycles:
             starts = tuple(range(cycle.earliest_start_time_step, cycle.latest_start_time_step + 1))
-            cycles.append(_CycleVars(starts=starts, variables=block(len(starts))))
+            cycles.append(
+                _CycleVars(
+                    starts=starts,
+                    variables=block(len(starts)),
+                    shortfall=int(block(1)[0]) if cycle.allow_service_shortfall else None,
+                )
+            )
         grid_rows = len(problem.building_ids) if problem.settlement == "individual" else 1
         grid = block(grid_rows * problem.horizon).reshape(grid_rows, problem.horizon)
         return cls(
@@ -776,6 +812,8 @@ def _solve(
     integrality = np.zeros(layout.size, dtype=np.int32)
     ev_shortfall_variables: list[int] = []
     ev_shortfall_variables_by_building: dict[str, list[int]] = {}
+    programme_shortfall_variables: dict[str, int] = {}
+    service_variables_by_building: dict[str, list[int]] = {}
 
     row_indices: list[int] = []
     column_indices: list[int] = []
@@ -809,6 +847,10 @@ def _solve(
         discharge_limit = asset.max_discharge_kw * problem.timestep_hours
         upper_bounds[variables.charge] = charge_limit
         upper_bounds[variables.discharge] = discharge_limit
+        if asset.first_charge_kw is not None:
+            upper_bounds[variables.charge[0]] = min(charge_limit, asset.first_charge_kw * problem.timestep_hours)
+        if asset.first_discharge_kw is not None:
+            upper_bounds[variables.discharge[0]] = min(discharge_limit, asset.first_discharge_kw * problem.timestep_hours)
         upper_bounds[variables.soc] = asset.capacity_kwh
         if asset.reserve_is_discharge_only:
             # Valid strengthening: charging cannot lower energy and discharge
@@ -898,6 +940,10 @@ def _solve(
         min_discharge = session.min_discharge_kw * problem.timestep_hours
         upper_bounds[variables.charge] = charge_limit
         upper_bounds[variables.discharge] = discharge_limit
+        if session.first_charge_kw is not None:
+            upper_bounds[variables.charge[0]] = min(charge_limit, session.first_charge_kw * problem.timestep_hours)
+        if session.first_discharge_kw is not None:
+            upper_bounds[variables.discharge[0]] = min(discharge_limit, session.first_discharge_kw * problem.timestep_hours)
         upper_bounds[variables.soc] = session.capacity_kwh
         lower_bounds[variables.soc] = session.minimum_energy_kwh
         if session.max_discharge_kw == 0:
@@ -919,6 +965,9 @@ def _solve(
                 0.0,
             )
             ev_shortfall_variables.append(variables.shortfall)
+            service_variables_by_building.setdefault(session.building_id, []).append(
+                variables.shortfall
+            )
             ev_shortfall_variables_by_building.setdefault(session.building_id, []).append(
                 variables.shortfall
             )
@@ -1050,9 +1099,24 @@ def _solve(
             integrality[variables.variables] = 1
         add_row(
             [(variable, 1.0) for variable in variables.variables],
-            1.0 if cycle.must_run else 0.0,
+            1.0 if cycle.must_run and variables.shortfall is None else 0.0,
             1.0,
         )
+        if variables.shortfall is not None:
+            # A non-interruptible request is either fully started or missed.
+            # A committed tail remains a hard load in the physical model.
+            requested = math.fsum(cycle.load_profile_kwh)
+            upper_bounds[variables.shortfall] = requested
+            add_row(
+                [(variable, requested) for variable in variables.variables]
+                + [(variables.shortfall, 1.0)],
+                requested,
+                requested,
+            )
+            programme_shortfall_variables[cycle.cycle_id] = variables.shortfall
+            service_variables_by_building.setdefault(cycle.building_id, []).append(
+                variables.shortfall
+            )
         building = building_index[cycle.building_id]
         for start, variable in zip(variables.starts, variables.variables):
             for offset, energy in enumerate(cycle.load_profile_kwh[: horizon - start]):
@@ -1101,15 +1165,16 @@ def _solve(
                 (column, coefficient) for column, coefficient, _ in controls[(building, time_step)]
             ]
             base = float(problem.base_net_load_kwh[building, time_step])
+            reserve = problem.future_passive_error_kw * problem.timestep_hours if time_step else 0.0
             lower = (
                 -np.inf
                 if service.total_export_kw is None
-                else -service.total_export_kw * problem.timestep_hours - base
+                else -service.total_export_kw * problem.timestep_hours - base + reserve
             )
             upper = (
                 np.inf
                 if service.total_import_kw is None
-                else service.total_import_kw * problem.timestep_hours - base
+                else service.total_import_kw * problem.timestep_hours - base - reserve
             )
             if np.isfinite(lower) or np.isfinite(upper):
                 add_row(entries, lower, upper)
@@ -1121,17 +1186,18 @@ def _solve(
                     if fraction:
                         phase_entries.append((column, coefficient * fraction))
                 phase_base = base * base_fractions[phase]
+                phase_reserve = reserve * base_fractions[phase]
                 phase_export = service.phase_export_kw.get(phase)
                 phase_import = service.phase_import_kw.get(phase)
                 phase_lower = (
                     -np.inf
                     if phase_export is None
-                    else -phase_export * problem.timestep_hours - phase_base
+                    else -phase_export * problem.timestep_hours - phase_base + phase_reserve
                 )
                 phase_upper = (
                     np.inf
                     if phase_import is None
-                    else phase_import * problem.timestep_hours - phase_base
+                    else phase_import * problem.timestep_hours - phase_base - phase_reserve
                 )
                 if np.isfinite(phase_lower) or np.isfinite(phase_upper):
                     add_row(phase_entries, phase_lower, phase_upper)
@@ -1152,24 +1218,31 @@ def _solve(
         np.asarray(constraint_upper, dtype=np.float64),
     )
     solver_options = _solver_options(options)
+    deadline = None if options.time_limit_seconds is None else monotonic() + options.time_limit_seconds
     bounds = Bounds(lower_bounds, upper_bounds)
 
     def run_solver(
         solver_objective: np.ndarray,
         *,
         extra_constraint: Optional[LinearConstraint] = None,
+        service_first: bool = False,
     ) -> Any:
         constraints: Any = (
             base_constraints if extra_constraint is None else (base_constraints, extra_constraint)
         )
         # Reuse the bounded oracle's HiGHS adapter. SciPy 1.15.1 otherwise
         # spends minutes converting basis marginals that milp discards.
+        phase_options = dict(solver_options)
+        if deadline is not None:
+            phase_options["time_limit"] = max(0.0, deadline - monotonic())
+        if service_first:
+            phase_options["mip_rel_gap"] = 0.0
         return _milp_primal_only(
             c=solver_objective,
             integrality=integrality,
             bounds=bounds,
             constraints=constraints,
-            options=solver_options,
+            options=phase_options,
         )
 
     minimum_total_shortfall: Optional[float] = None
@@ -1179,22 +1252,37 @@ def _solve(
     service_phase_status: Optional[str] = None
     service_phase_optimal: Optional[bool] = None
     service_phase_shortfall_incumbent: Optional[float] = None
-    if ev_shortfall_variables:
+    economic_phase = True
+    continuous = not np.any(integrality)
+
+    def certified(raw_result):
+        if int(raw_result.status) != 0:
+            return False
+        value = _optional_finite(getattr(raw_result, "fun", None))
+        lower = _optional_finite(getattr(raw_result, "mip_dual_bound", None))
+        return value is not None and (
+            continuous
+            or _optional_finite(getattr(raw_result, "mip_gap", None)) == 0.0
+            or (lower is not None and math.isclose(value, lower, rel_tol=0.0, abs_tol=_TOLERANCE))
+        )
+
+    if service_variables_by_building:
         service_objective = np.zeros(layout.size, dtype=np.float64)
-        service_objective[ev_shortfall_variables] = 1.0
-        service_raw = run_solver(service_objective)
+        for indices in service_variables_by_building.values():
+            service_objective[indices] = 1.0
+        service_raw = run_solver(service_objective, service_first=True)
         service_status_code = int(service_raw.status)
         service_phase_status = _STATUS_NAMES.get(service_status_code, "unknown")
-        service_phase_optimal = service_status_code == 0
+        service_phase_optimal = certified(service_raw)
+        if service_status_code == 0 and not service_phase_optimal:
+            service_phase_status = "within_tolerance"
         service_solution = getattr(service_raw, "x", None)
         service_has_solution = service_solution is not None and np.all(
             np.isfinite(service_solution)
         )
         if service_has_solution:
             service_solution = np.asarray(service_solution, dtype=np.float64)
-            service_phase_shortfall_incumbent = float(
-                np.sum(service_solution[ev_shortfall_variables])
-            )
+            service_phase_shortfall_incumbent = float(np.dot(service_objective, service_solution))
         if service_has_solution and service_phase_optimal:
             minimum_total_shortfall = service_phase_shortfall_incumbent
             lexicographic_shortfall_tolerance = float(options.lexicographic_shortfall_tolerance_kwh)
@@ -1207,7 +1295,7 @@ def _solve(
             # building is therefore equivalent to the global lexicographic
             # cap when the tolerance is zero, while eliminating the large
             # cross-building shortfall degeneracy in the economic phase.
-            for building_id, variables in ev_shortfall_variables_by_building.items():
+            for building_id, variables in service_variables_by_building.items():
                 value = float(np.sum(service_solution[variables]))
                 minimum_shortfall_by_building[building_id] = 0.0 if value <= 1.0e-7 else value
 
@@ -1231,9 +1319,7 @@ def _solve(
             service_column_indices: list[int] = []
             service_coefficients: list[float] = []
             service_upper: list[float] = []
-            for row, (building_id, variables) in enumerate(
-                ev_shortfall_variables_by_building.items()
-            ):
+            for row, (building_id, variables) in enumerate(service_variables_by_building.items()):
                 service_row_indices.extend([row] * len(variables))
                 service_column_indices.extend(variables)
                 service_coefficients.extend([1.0] * len(variables))
@@ -1254,30 +1340,59 @@ def _solve(
                 np.asarray(service_upper, dtype=np.float64),
             )
             raw = run_solver(objective, extra_constraint=service_constraint)
+            if int(raw.status) == 1 and getattr(raw, "x", None) is None:
+                # The service optimum remains feasible when the shared budget expires.
+                raw.x = service_solution
         else:
             # An incumbent from an unfinished service solve is not a proven
             # lexicographic optimum.  Returning it with its non-optimal solver
             # status is honest and avoids a misleading "optimal" economic
             # solve under an uncertified service cap.
             raw = service_raw
+            economic_phase = False
     else:
         raw = run_solver(objective)
     status_code = int(raw.status)
     solution = getattr(raw, "x", None)
     has_solution = solution is not None and np.all(np.isfinite(solution))
-    objective_value = _optional_finite(getattr(raw, "fun", None))
-    dual_bound = _optional_finite(getattr(raw, "mip_dual_bound", None))
-    if status_code == 0 and dual_bound is None:
+    objective_value = _optional_finite(getattr(raw, "fun", None)) if economic_phase else None
+    dual_bound = _optional_finite(getattr(raw, "mip_dual_bound", None)) if economic_phase else None
+    gap = _optional_finite(getattr(raw, "mip_gap", None)) if economic_phase else None
+    # LP termination is a primal/dual optimum. For an integer incumbent the
+    # configured MIP gap can yield status zero with a strictly open bound.
+    converged = status_code == 0 and economic_phase and has_solution
+    exact = converged and certified(raw)
+    if exact and dual_bound is None:
         dual_bound = objective_value
+    status = _STATUS_NAMES.get(status_code, "unknown")
+    if status_code == 0 and not exact:
+        status = "within_tolerance"
     solver = SolverInfo(
-        status=_STATUS_NAMES.get(status_code, "unknown"),
+        status=status,
         status_code=status_code,
-        optimal=status_code == 0,
+        optimal=exact,
         has_solution=bool(has_solution),
         message=str(raw.message),
         solver_objective_eur=objective_value,
         dual_bound_eur=dual_bound,
-        mip_gap=_optional_finite(getattr(raw, "mip_gap", None)),
+        mip_gap=gap,
+    )
+    # A joint minimum may trade an EV deficit against a programme. An
+    # EV-only minimum is certified only when no such trade is possible.
+    minimum_ev_by_building = {
+        site: value
+        for site, value in minimum_shortfall_by_building.items()
+        if site in ev_shortfall_variables_by_building
+        and (
+            value == 0
+            or service_variables_by_building[site] == ev_shortfall_variables_by_building[site]
+        )
+    }
+    minimum_ev_shortfall = (
+        math.fsum(minimum_ev_by_building.values())
+        if ev_shortfall_variables_by_building
+        and minimum_ev_by_building.keys() == ev_shortfall_variables_by_building.keys()
+        else None
     )
     if not has_solution:
         return TotalEnergyResult(
@@ -1287,9 +1402,10 @@ def _solve(
             grid_import_kwh=None,
             building_net_load_kwh=None,
             schedule=None,
-            minimum_total_ev_shortfall_kwh=minimum_total_shortfall,
+            minimum_total_ev_shortfall_kwh=minimum_ev_shortfall,
+            minimum_service_shortfall_kwh=minimum_total_shortfall,
             lexicographic_shortfall_tolerance_kwh=(lexicographic_shortfall_tolerance),
-            minimum_ev_shortfall_by_building_kwh=minimum_shortfall_by_building,
+            minimum_ev_shortfall_by_building_kwh=minimum_ev_by_building,
             lexicographic_shortfall_cap_by_building_kwh=(shortfall_cap_by_building),
             service_phase_status=service_phase_status,
             service_phase_optimal=service_phase_optimal,
@@ -1297,6 +1413,11 @@ def _solve(
         )
 
     solution = np.asarray(solution, dtype=np.float64)
+    programme_shortfalls = {
+        key: max(0.0, float(solution[index]))
+        for key, index in programme_shortfall_variables.items()
+    }
+    programme_total = math.fsum(programme_shortfalls.values())
     realized_total_shortfall = (
         float(np.sum(solution[ev_shortfall_variables])) if ev_shortfall_variables else None
     )
@@ -1304,13 +1425,15 @@ def _solve(
         building_id: float(np.sum(solution[variables]))
         for building_id, variables in ev_shortfall_variables_by_building.items()
     }
-    grid = solution[layout.grid]
-    official_cost = float(np.sum(grid * problem.price_eur_per_kwh[None, :]))
     building_net = np.asarray(problem.base_net_load_kwh, dtype=np.float64).copy()
     for (building, time_step), entries in controls.items():
         building_net[building, time_step] += sum(
             solution[column] * coefficient for column, coefficient, _ in entries
         )
+
+    settled = building_net if problem.settlement == "individual" else building_net.sum(axis=0, keepdims=True)
+    grid = np.maximum(0.0, settled)
+    official_cost = float(np.sum(grid * problem.price_eur_per_kwh[None, :]))
 
     if relaxed:
         return TotalEnergyResult(
@@ -1322,10 +1445,13 @@ def _solve(
                 tuple(float(value) for value in row) for row in building_net
             ),
             schedule=None,
-            minimum_total_ev_shortfall_kwh=minimum_total_shortfall,
+            minimum_total_ev_shortfall_kwh=minimum_ev_shortfall,
+            minimum_service_shortfall_kwh=minimum_total_shortfall,
             realized_total_ev_shortfall_kwh=realized_total_shortfall,
+            realized_programme_shortfall_kwh=programme_total,
+            programme_shortfall_by_cycle_kwh=programme_shortfalls,
             lexicographic_shortfall_tolerance_kwh=(lexicographic_shortfall_tolerance),
-            minimum_ev_shortfall_by_building_kwh=minimum_shortfall_by_building,
+            minimum_ev_shortfall_by_building_kwh=minimum_ev_by_building,
             realized_ev_shortfall_by_building_kwh=(realized_shortfall_by_building),
             lexicographic_shortfall_cap_by_building_kwh=(shortfall_cap_by_building),
             service_phase_status=service_phase_status,
@@ -1442,10 +1568,12 @@ def _solve(
         metadata={
             "formulation": "total_energy_milp",
             "settlement": problem.settlement,
-            "minimum_total_ev_shortfall_kwh": minimum_total_shortfall,
+            "minimum_service_shortfall_kwh": minimum_total_shortfall,
+            "minimum_total_ev_shortfall_kwh": minimum_ev_shortfall,
+            "realized_programme_shortfall_kwh": programme_total,
             "realized_total_ev_shortfall_kwh": realized_total_shortfall,
             "lexicographic_shortfall_tolerance_kwh": (lexicographic_shortfall_tolerance),
-            "minimum_ev_shortfall_by_building_kwh": (minimum_shortfall_by_building),
+            "minimum_ev_shortfall_by_building_kwh": minimum_ev_by_building,
             "realized_ev_shortfall_by_building_kwh": (realized_shortfall_by_building),
             "lexicographic_shortfall_cap_by_building_kwh": (shortfall_cap_by_building),
             "service_phase_status": service_phase_status,
@@ -1473,10 +1601,13 @@ def _solve(
         selected_deferrable_starts=selected_starts,
         ev_final_energy_kwh=ev_final,
         ev_departure_shortfall_kwh=ev_shortfall,
-        minimum_total_ev_shortfall_kwh=minimum_total_shortfall,
+        minimum_total_ev_shortfall_kwh=minimum_ev_shortfall,
+        minimum_service_shortfall_kwh=minimum_total_shortfall,
         realized_total_ev_shortfall_kwh=realized_total_shortfall,
+        realized_programme_shortfall_kwh=programme_total,
+        programme_shortfall_by_cycle_kwh=programme_shortfalls,
         lexicographic_shortfall_tolerance_kwh=(lexicographic_shortfall_tolerance),
-        minimum_ev_shortfall_by_building_kwh=minimum_shortfall_by_building,
+        minimum_ev_shortfall_by_building_kwh=minimum_ev_by_building,
         realized_ev_shortfall_by_building_kwh=realized_shortfall_by_building,
         lexicographic_shortfall_cap_by_building_kwh=(shortfall_cap_by_building),
         service_phase_status=service_phase_status,
@@ -1523,8 +1654,8 @@ def solve_bounded_total_energy_oracle(
         and conservative.service_phase_optimal is not False
     )
     if valid:
-        lower_service = lower.minimum_total_ev_shortfall_kwh
-        upper_service = conservative.minimum_total_ev_shortfall_kwh
+        lower_service = lower.minimum_service_shortfall_kwh
+        upper_service = conservative.minimum_service_shortfall_kwh
         if lower_service is None and upper_service is None:
             pass
         elif lower_service is None or upper_service is None:

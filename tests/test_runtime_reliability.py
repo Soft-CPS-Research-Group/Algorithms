@@ -247,6 +247,31 @@ def test_tracking_policy_samples_all_producers_and_retains_local_evidence(tmp_pa
     assert summary["remote_calls"] == 1
 
 
+def test_tracking_session_closes_its_failed_run_only(tmp_path, monkeypatch):
+    import sys
+
+    owned = SimpleNamespace(info=SimpleNamespace(run_id="owned"))
+    closed = []
+    backend = SimpleNamespace(
+        start_run=lambda: owned,
+        active_run=lambda: owned,
+        end_run=lambda *, status: closed.append(status),
+    )
+    monkeypatch.setitem(sys.modules, "mlflow", backend)
+    paths = _prepare_paths(tmp_path, "failed-tracking")
+    settings = {"tracking": {"mlflow_enabled": True}}
+    start_run = mlflow.start_run
+    with tracking_session({"tracking": {"mlflow_enabled": False}}, paths):
+        assert start_run() is None
+    with pytest.raises(ValueError, match="job failure"), tracking_session(settings, paths):
+        start_run()
+        raise ValueError("job failure")
+    assert closed == ["FAILED"]
+    with tracking_session(settings, paths):
+        pass
+    assert closed == ["FAILED"]
+
+
 def test_tracking_failure_falls_back_locally_or_aborts(tmp_path, monkeypatch):
     import sys
 

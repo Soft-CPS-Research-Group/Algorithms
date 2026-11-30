@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from algorithms.oracles.citylearn_total_energy import (
+    _connected_intervals,
     build_citylearn_total_energy_problem,
 )
 from algorithms.oracles.total_energy_milp import DeferrableCycle, TotalEnergyProblem
@@ -25,14 +26,18 @@ class BoundedDatasetForecast:
     """Perfect foresight restricted at the data boundary, not after optimization."""
 
     def __init__(
-        self, schema_path: str | Path, building_ids=None, *, physics="conservative", weekly=False
+        self, schema_path: str | Path, building_ids=None, *, physics="conservative", weekly=False,
+        continuation_hours=0, simulator_config=None,
     ):
         self.weekly = weekly
+        self.continuation_hours = continuation_hours
         self.physics = physics
         self.schema_path = Path(schema_path).resolve()
         payload = self.schema_path.read_bytes()
         self.schema_sha256 = hashlib.sha256(payload).hexdigest()
-        self.schema = json.loads(payload)
+        from algorithms.runtime.simulator import _apply_simulation_schema_overlays
+
+        self.schema = _apply_simulation_schema_overlays(json.loads(payload), simulator_config)
         self.building_ids = building_ids
         self.timestep_hours = float(self.schema["seconds_per_time_step"]) / 3600.0
         self._cache: dict[Path, pd.DataFrame] = {}
@@ -54,7 +59,7 @@ class BoundedDatasetForecast:
     def problem(
         self, start: int, end: int, *, episode_end: int | None = None
     ) -> TotalEnergyProblem:
-        limit = 168 if self.weekly else 24
+        limit = (168 + self.continuation_hours) if self.weekly else 24
         if start < 0 or end <= start or (end - start) * self.timestep_hours > limit + 1e-9:
             raise ValueError(f"A forecast must cover a positive window of at most {limit} hours.")
         if episode_end is not None and (not self.weekly or episode_end < end):
@@ -90,6 +95,7 @@ class BoundedDatasetForecast:
 
         built = build_citylearn_total_energy_problem(
             schema_path=self.schema_path,
+            effective_schema=self.schema,
             start_time_step=0,
             end_time_step=end - start,
             settlement="community",
@@ -102,8 +108,15 @@ class BoundedDatasetForecast:
         if self.weekly and built.diagnostics.runtime_drift_initial_soc_ev_session_ids:
             raise ValueError("Weekly oracle requires known arrival SOC for future EV sessions.")
         sessions = []
+        continuing_sessions = []
         for session in problem.ev_sessions:
-            frame = visible[self._charger_files[(session.building_id, session.action_name)]]
+            filename = self._charger_files[(session.building_id, session.action_name)]
+            frame = visible[filename]
+            if self.weekly and start > 0 and session.start_time_step == 0:
+                source = self._cache[(Path(built.diagnostics.dataset_root) / filename).resolve()]
+                cut = source.iloc[start - 1 : start + 1]
+                if any(a == 0 and b == 2 for a, b, _ in _connected_intervals(cut)):
+                    continuing_sessions.append(session.session_id)
             # A right-censored connection has no invented departure. Its
             # announced user target is nevertheless the horizon reserve; this
             # prevents endless deferral and borrowing charge beyond the job.
@@ -132,6 +145,7 @@ class BoundedDatasetForecast:
                 **problem.metadata,
                 "source_start_time_step": start,
                 "source_end_time_step_exclusive": end,
+                "continuing_ev_sessions_at_boundary": continuing_sessions,
                 "forecast": f"perfect_dataset_values_bounded_to_{limit}h",
                 "global_optimum_claim": False,
             },
@@ -205,6 +219,7 @@ def update_measured_problem(
                 latest_start_time_step=0,
                 load_profile_kwh=tail,
                 must_run=True,
+                allow_service_shortfall=False,
             )
         )
         running_actions.add(cycle_id)
@@ -220,6 +235,6 @@ def update_measured_problem(
             "measured_state": True,
             "stationary_model": "measured initial energy, declared physics profile, fixed terminal SOC reserve",
             "numerical_service_margin_kwh": (1e-4 if margin else 0.0),
-            "community_observations_used": True,
+            "community_observations_used": problem.settlement == "community",
         },
     ), running_actions

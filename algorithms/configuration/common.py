@@ -84,7 +84,21 @@ class RuntimeConfig(BaseModel):
     )
 
 
+class ActionAuditConfig(BaseModel):
+    """Typed observation, forecast and service contract used by the Chapter 7 action check."""
+
+    typed_interfaces_dir: str
+    simulator_bindings_path: str
+    issued_forecasts_path: str | None = None
+    reservation_error_kw: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    metered_export_reserve: bool = False
+    ev_service_tolerance_ratio: float = Field(default=0.05, ge=0, le=1)
+    reserve_programmes_in_certified_window: bool = True
+    reservation_budget_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+
+
 class TrackingConfig(BaseModel):
+    action_audit: Optional[ActionAuditConfig] = None
     metrics_enabled: bool = True
     mlflow_enabled: bool = Field(default=False, description="If false, skips MLflow tracking")
     tags: Dict[str, Any] = Field(
@@ -92,6 +106,8 @@ class TrackingConfig(BaseModel):
         description="Optional run labels preserved in resolved configs and artifacts.",
     )
     log_level: str = Field(default="INFO", description="Loguru log level")
+    log_destination: Literal["job_file", "stderr"] = "job_file"
+    log_progress_interval_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     log_frequency: int = Field(default=1, ge=1, description="Log metrics every N environment steps")
     mlflow_step_sample_interval: int = Field(
         default=10,
@@ -522,9 +538,19 @@ class SimulatorConfig(BaseModel):
         return self
 
 
+class ComparisonWeekConfig(BaseModel):
+    """Fixed 15-minute seasonal panel, on the dataset clock."""
+
+    model_config = ConfigDict(extra="forbid")
+    start_time_step: int = Field(ge=0)
+    training_tariffs_path: str = Field(min_length=1)
+    bau_result_path: Optional[str] = Field(default=None, min_length=1)
+
+
 class EvaluationConfig(BaseModel):
     episodes: int = Field(default=1, ge=0, le=1)
     policy: Literal["final"] = "final"
+    comparison_week: Optional[ComparisonWeekConfig] = None
 
 
 class TrainingConfig(BaseModel):

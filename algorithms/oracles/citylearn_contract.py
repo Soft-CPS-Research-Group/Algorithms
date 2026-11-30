@@ -3,6 +3,10 @@
 from typing import Any, Mapping
 
 
+class UnsupportedEquipmentModel(ValueError):
+    """The declared equipment cannot be represented by the selected physical model."""
+
+
 def action_inventory(schema: Mapping[str, Any], building_ids) -> list[dict[str, str]]:
     """Keep idle devices explicit even when a window contains no service event."""
     inventory = []

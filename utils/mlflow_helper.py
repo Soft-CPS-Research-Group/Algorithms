@@ -121,7 +121,6 @@ def start_mlflow_run(config):
 
         mlflow_enabled = tracking_cfg.get("mlflow_enabled", False)
         if not mlflow_enabled:
-            logger.warning("1.4: MLflow is disabled in the configuration.")
             return
 
         # Get MLflow tracking URI

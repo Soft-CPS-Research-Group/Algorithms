@@ -1,0 +1,88 @@
+"""Configuration and packaging contracts. These checks do not construct a controller."""
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from algorithms.catalogue import AGENT_SPECS
+from algorithms.configuration.project import validate_config
+from algorithms.export.validation import FORMATS
+
+RECIPES = Path(__file__).resolve().parents[1] / "configs/templates/comparators"
+
+
+def recipe(name):
+    return yaml.safe_load((RECIPES / f"{name}.yaml").read_text())
+
+
+@pytest.mark.parametrize("path", sorted(RECIPES.glob("*.yaml")), ids=lambda path: path.stem)
+def test_recipe_round_trip_and_output_contract(path):
+    config = validate_config(recipe(path.stem))
+    assert validate_config(config.to_dict()).to_dict() == config.to_dict()
+    (stage,) = config.pipeline
+    # The shared finalizer converts the internal rule_based description to a bundle artifact.
+    formats = AGENT_SPECS[stage.algorithm].capabilities.export_formats
+    assert all(fmt in FORMATS or fmt == "rule_based" for fmt in formats)
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "value"),
+    [
+        ("mappo", "replay_capacity", 10000),
+        ("maddpg", "target_std", 0.2),
+        ("mat", "hidden_size", 9),
+        ("matd3", "replay_capacity", 1),
+        ("paspo", "samples_path", None),
+    ],
+)
+def test_invalid_stage_setting_is_rejected(name, field, value):
+    config = recipe(name)
+    config["pipeline"][0]["hyperparameters"][field] = value
+    with pytest.raises(ValueError):
+        validate_config(config)
+
+
+@pytest.mark.parametrize("name", ["mappo", "local-mpc", "weekly-oracle", "gnn-dt", "paspo"])
+def test_research_adapter_requires_its_runtime(name):
+    config = recipe(name)
+    config["bundle"]["require_deployable"] = True
+    with pytest.raises(ValueError, match="deployable|adapter"):
+        validate_config(config)
+
+
+@pytest.mark.parametrize("name", ["gnn-dt", "paspo"])
+def test_evaluation_cannot_run_preparation(name):
+    config = recipe(name)
+    config["job"]["profile"] = "evaluate"
+    config["training"]["episodes"] = 0
+    config["checkpointing"] = {"resume_training": True, "checkpoint_local_path": "weights.pth"}
+    with pytest.raises(ValueError, match="phase=evaluate"):
+        validate_config(config)
+    config["pipeline"][0]["hyperparameters"]["phase"] = "evaluate"
+    validate_config(config)
+
+
+@pytest.mark.parametrize("name", ["maddpg", "matd3"])
+def test_changed_inventory_panel_requires_a_fixed_trained_policy(name):
+    config = recipe(name)
+    config["simulator"]["topology_mode"] = "dynamic"
+    with pytest.raises(ValueError, match="trained fixed-layout"):
+        validate_config(config)
+    config["job"]["profile"] = "evaluate"
+    config["training"]["episodes"] = 0
+    config["checkpointing"] = {"resume_training": True, "checkpoint_local_path": "weights.pth"}
+    validate_config(config)
+
+
+def test_ideal_teacher_and_weekly_oracle_share_solve_and_continuation_defaults():
+    config = recipe("gnn-dt-collect")
+    hp = config["pipeline"][0]["hyperparameters"]
+    hp.update(archive_teacher="ideal_optimisation", teacher_solver={})
+    with pytest.raises(ValueError, match="24-hour continuation"):
+        validate_config(config)
+    config["simulator"].update(simulation_end_time_step=768, episode_time_steps=769)
+    hp["eligible_end_exclusive"] = 768
+    teacher = validate_config(config).pipeline[0].hyperparameters.teacher_solver
+    oracle = validate_config(recipe("weekly-oracle")).pipeline[0].hyperparameters
+    assert teacher.model_dump() == oracle.model_dump()
