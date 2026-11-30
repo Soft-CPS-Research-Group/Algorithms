@@ -260,3 +260,16 @@ def test_site_telemetry_replays_original_commands(tmp_path):
             assert cmd["value"] == pytest.approx(trained["value"], abs=1e-5)
     with pytest.raises(ValueError, match="different installation"):
         site.decide({**frames[0], "site_id": "different"})
+
+
+def test_replay_checks_equipment_source_for_bound_observation(tmp_path):
+    path, frames, _ = make_sequence(tmp_path)
+    manifest = json.loads(path.read_text())
+    manifest["bindings"]["observation_sources"] = {"battery_1.storage_state.soc": "ess-01"}
+    policy = BoundSitePolicy(path.parent, manifest)
+    reading = frames[0]["observations"]["ems.soc"]
+    reading["source_entity_id"] = "another-battery"
+    with pytest.raises(ValueError, match="Unexpected equipment"):
+        policy.decide(frames[0])
+    reading["source_entity_id"] = "ess-01"
+    assert policy.decide(frames[0])

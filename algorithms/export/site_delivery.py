@@ -128,6 +128,7 @@ def prepare(
     device="cpu",
     action_conversions=None,
     typed_bindings=None,
+    equipment_by_action=None,
 ):
     from algorithms.export.consumer import verify_bundle
     from algorithms.export.verification import onnx_session
@@ -140,7 +141,7 @@ def prepare(
     if typed_bindings is not None:
         from algorithms.ti_marl.runtime.site_delivery import prepare_typed
 
-        if action_conversions:
+        if action_conversions or equipment_by_action is not None:
             raise ValueError("Typed commands already carry physical units")
         return prepare_typed(root, destination, source, building, site_id, device, typed_bindings)
     if source.get("contract") != "algorithms.bundle.v2" or not source["deployment"]["eligible"]:
@@ -237,6 +238,13 @@ def prepare(
         }
         if set(conversions) - set(actions):
             raise ValueError("An output conversion refers to an unknown trained action")
+        if equipment_by_action is not None and (
+            not isinstance(equipment_by_action, dict)
+            or set(equipment_by_action) != set(actions)
+            or not all(isinstance(v, str) and v.strip() for v in equipment_by_action.values())
+            or len(set(equipment_by_action.values())) != len(actions)
+        ):
+            raise ValueError("Each action needs one distinct destination equipment ID")
         physical_bounds = {
             key: [
                 float(v) * conversions[name]["positive_scale" if v >= 0 else "negative_scale"]
@@ -252,6 +260,11 @@ def prepare(
                 "site_id": site_id,
                 "training_building": building,
                 "action_conversions": conversions,
+                **(
+                    {"equipment_by_action": equipment_by_action}
+                    if equipment_by_action is not None
+                    else {}
+                ),
                 "model_action_bounds": bound,
                 "source_manifest_sha256": hashlib.sha256(source_path.read_bytes()).hexdigest(),
             },
@@ -304,6 +317,9 @@ def main():
         help="JSON mapping from action names to units and signed scale factors",
     )
     parser.add_argument("--typed-bindings", type=Path, help="TI-MARL installation channel mappings")
+    parser.add_argument(
+        "--equipment-by-action", type=Path, help="Flat action to installation asset IDs"
+    )
     args = parser.parse_args()
     print(
         prepare(
@@ -312,6 +328,9 @@ def main():
             args.building,
             args.site_id,
             device=args.device,
+            equipment_by_action=read_json(args.equipment_by_action)
+            if args.equipment_by_action
+            else None,
             typed_bindings=read_json(args.typed_bindings) if args.typed_bindings else None,
             action_conversions=read_json(args.action_conversions)
             if args.action_conversions

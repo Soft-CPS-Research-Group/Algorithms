@@ -20,6 +20,7 @@ def test_prepare_selected_site(tmp_path, fixture, backend):
         tmp_path / "delivery",
         "SyntheticBuilding",
         "house",
+        equipment_by_action={"action": "battery-id"},
         action_conversions={
             "action": {
                 "source_unit": "fraction",
@@ -30,6 +31,7 @@ def test_prepare_selected_site(tmp_path, fixture, backend):
         },
     )
     manifest = json.loads(path.read_text())
+    assert manifest["metadata"]["equipment_by_action"] == {"action": "battery-id"}
     assert manifest["agent"]["format"] == backend
     assert manifest["environment"]["action_bounds"] == [{"low": [-2], "high": [3]}]
     assert manifest["metadata"]["site_id"] == "house"

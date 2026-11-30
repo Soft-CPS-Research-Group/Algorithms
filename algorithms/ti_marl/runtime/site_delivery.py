@@ -28,6 +28,7 @@ class SiteBindings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     actuators: dict[str, str]
     observations: dict[str, str] = Field(default_factory=dict)
+    observation_sources: dict[str, str] = Field(default_factory=dict)
     forecasts: dict[str, str] = Field(default_factory=lambda: {key: key for key in CHANNELS})
     pv_lag_steps: int | None = Field(default=None, ge=0)
 
@@ -40,6 +41,10 @@ class SiteBindings(BaseModel):
                 k.strip() and v.strip() for k, v in mapping.items()
             ):
                 raise ValueError("Installation channel identifiers must be unique and nonempty")
+        if any(
+            not key.strip() or not value.strip() for key, value in self.observation_sources.items()
+        ):
+            raise ValueError("Observation source identifiers must be nonempty")
         return self
 
 
@@ -167,7 +172,7 @@ class BoundSitePolicy:
                 if key in self.inputs:
                     raise ValueError("Duplicate installation meter")
                 self.inputs[key] = obs
-        if self.bindings.observations.keys() - paths:
+        if (self.bindings.observations.keys() | self.bindings.observation_sources.keys()) - paths:
             raise ValueError("Unknown trained observation mapping")
         self.outputs = {a.actuator_id: a.source_entity_type for a in interface.actuators}
         if self.outputs.keys() != self.bindings.actuators.keys():
@@ -200,6 +205,9 @@ class BoundSitePolicy:
         samples = []
         for name, reading in message["observations"].items():
             obs = self.inputs[name]
+            source = self.bindings.observation_sources.get(obs.path)
+            if source and reading.get("source_entity_id") != source:
+                raise ValueError(f"Unexpected equipment for installation reading: {name}")
             if reading["unit"] != obs.unit or reading["timestamp_seconds"] > clock:
                 raise ValueError(f"Invalid unit or future meter reading: {name}")
             if set(reading) - {
