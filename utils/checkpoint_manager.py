@@ -96,6 +96,9 @@ class CheckpointManager:
                      "agent": type(agent).__name__, "agents": runtime.get("agents", []) if runtime else [], "files": files,
                      "resume_capability": runtime.get("resume_capability", "weights") if runtime else "weights",
                      "boundary": runtime.get("boundary") if runtime else None}
+            replay_budget = getattr(agent, "last_checkpoint_replay_memory", None)
+            if replay_budget is not None:
+                entry["replay_memory"] = replay_budget
             index_path = root / "index.json"
             index = json.loads(index_path.read_text()) if index_path.exists() else {
                 "version": INDEX_VERSION, "entries": [], "best": None}

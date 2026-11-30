@@ -41,6 +41,12 @@ def validate_environment_layout(config: Mapping[str, Any], wrapper: Any) -> list
                 "capabilities": asdict(cap),
             }
         )
+        if name == "MADDPG":
+            from algorithms.utils.replay_memory import budget_for_stage
+
+            reports[-1]["replay_memory"] = budget_for_stage(
+                stage, reports[-1]["observation_dimensions"], action_dims, wrapper.action_names
+            )
     return reports
 
 

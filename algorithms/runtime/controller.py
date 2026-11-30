@@ -1085,6 +1085,17 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         """Run the common loop with this simulator/agent adapter."""
         from algorithms.runtime.loop import run_episodes
 
+        if self.config.get("training", {}).get("simulators", 1) == 2 and not deterministic:
+            from algorithms.runtime.maddpg_collectors import SecondMADDPGCollector
+
+            with SecondMADDPGCollector(self) as collector:
+                self.collector_report = {
+                    "simulator_seeds": [self.config["simulator"]["random_seed"], collector.seed],
+                    "episodes": collector.episodes,
+                }
+                return run_episodes(
+                    self, episodes, deterministic, deterministic_finish, collector=collector
+                )
         return run_episodes(self, episodes, deterministic, deterministic_finish)
 
     def _timed_entity_info(self, info):

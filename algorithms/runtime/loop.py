@@ -19,7 +19,12 @@ if TYPE_CHECKING:
 
 
 def run_episodes(
-    self: "SimulationController", episodes=None, deterministic=None, deterministic_finish=None
+    self: "SimulationController",
+    episodes=None,
+    deterministic=None,
+    deterministic_finish=None,
+    *,
+    collector=None,
 ):
     """
     Train agent with MLflow logging for rewards (per step and per agent), PyTorch GPU memory usage, and system usage.
@@ -165,6 +170,9 @@ def run_episodes(
             if audit_view is not None
             else None
         )
+        paired_training = collector is not None and not episode_deterministic
+        if paired_training:
+            collector.reset(episode)
         terminated = False
         truncated = False
         time_step = comparison.start if comparison else 0
@@ -281,6 +289,13 @@ def run_episodes(
                     )
                 audit_record = audit.before(self, actions, time_step, period=period)
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
+            if paired_training:
+                collector.dispatch()
+                if should_profile_step:
+                    runtime_profile_metrics["Runtime/second_collector_dispatch_seconds"] = (
+                        time.perf_counter() - phase_start_time
+                    )
+                    phase_start_time = time.perf_counter()
             simulator_step = self.simulator.step(env_actions)
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
@@ -613,7 +628,7 @@ def run_episodes(
                 phase_start_time = time.perf_counter() if should_profile_step else 0.0
                 self.checkpoint_manager.maybe_save(
                     agent=self.model,
-                    step=self.global_step,
+                    step=self.learning_step if paired_training else self.global_step,
                     initial_exploration_done=self.initial_exploration_done,
                     update_step=self.update_step,
                 )
@@ -621,6 +636,17 @@ def run_episodes(
                     runtime_profile_metrics["Runtime/checkpoint_seconds"] = (
                         time.perf_counter() - phase_start_time
                     )
+                if paired_training:
+                    phase_start_time = time.perf_counter() if should_profile_step else 0.0
+                    collector.consume()
+                    if terminated or truncated:
+                        while not collector.done:
+                            collector.dispatch()
+                            collector.consume()
+                    if should_profile_step:
+                        runtime_profile_metrics["Runtime/second_collector_update_seconds"] = (
+                            time.perf_counter() - phase_start_time
+                        )
                 self._write_phase_progress(
                     phase="checkpoint_end",
                     episode=episode,
@@ -783,6 +809,10 @@ def run_episodes(
 
             time_step += 1
 
+        if paired_training:
+            collector.finish_episode(time_step)
+            if episode + 1 == episodes - int(bool(deterministic_finish)):
+                collector.close()
         if audit:
             audit.finish()
         if comparison:
@@ -876,11 +906,11 @@ def run_episodes(
         self._next_episode = episode + 1
         if not episode_deterministic and episode + 1 == episodes - int(bool(deterministic_finish)):
             self._final_training_checkpoint = self.checkpoint_manager.save_final(
-                self.model, self.global_step
+                self.model, self.learning_step if paired_training else self.global_step
             )
         self.checkpoint_manager.save_episode_end(
             self.model,
-            step=self.global_step,
+            step=self.learning_step if paired_training else self.global_step,
             episode=episode,
             deterministic=episode_deterministic,
         )

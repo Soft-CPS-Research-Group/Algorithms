@@ -557,6 +557,7 @@ class EvaluationConfig(BaseModel):
 
 
 class TrainingConfig(BaseModel):
+    simulators: Literal[1, 2] = 1
     episodes: Optional[int] = Field(default=None, ge=0)
     seed: int = Field(default=22, ge=0, le=4294967295)
     determinism: Literal["seeded", "strict"] = "seeded"

@@ -71,21 +71,47 @@ their research CLIs. Frozen/evaluation jobs must not request offline optimizatio
 
 ## Training with several simulators
 
-Each job currently owns one simulator. A community step contains the joint actions
-and rewards of its buildings. Launching several jobs creates independent learners.
+Fixed-layout MADDPG can train from two CPU simulators in one job. Set
+`training.simulators: 2` in the MADDPG config. Omitting the key or setting it to
+`1` uses the ordinary single-simulator loop. Both simulators use the same
+dataset and named interface with different seeds. Each has its own exploration
+stream, observation history and n-step queue. A single learner owns the live
+actors, critics, optimizer and CPU replay. The second process can step while the
+primary simulator or learner is working. There is at most one action outstanding
+per simulator.
 
-A first shared-learner implementation could use fixed-layout MADDPG with two
-CPU collectors. Each collector would own its simulator, random generator and
-episode state. Send complete community transitions through a bounded queue and
-record the collector, episode, step, layout and policy version. Keep updates per
-transition fixed when comparing throughput. Budget replay memory for both
-observations and next observations, plus the temporary copy at checkpoint time.
+`training.episodes` counts episodes **per simulator**. At a fixed episode length,
+four training episodes with two simulators supply as many joint transitions as
+eight with one. Both streams advance the same learning and periodic checkpoint
+counters. When configured, the final deterministic evaluation and its KPI exports
+run once on the primary simulator. See `results/result.json` under
+`training_collectors` for the two seeds, transition counts, joint transitions per second and time
+spent waiting for the second process. Throughput covers both streams from reset
+completion to the last transition, including learning and periodic checkpoints.
+The two-simulator option supports a single trainable MADDPG stage and checkpoint initialization
+in weights mode. Exact continuation of both simulator trajectories and external
+teacher or base policies require additional support.
 
-Transformer MATD3 would also need a separate action history and n-step queue per
-collector. For PPO and TI-MARL, collect each rollout under one policy version
-and compute returns separately for each collector, episode and member. Resuming
-a shared learner would require the collector states and queue alongside the
-learner checkpoint. Offline BC, IQL and CQL can already fit recorded datasets.
+Other algorithms retain their usual runner. Extending PPO or TI-MARL would
+require rollout buffers tied to each policy version and returns computed per
+trajectory. Transformer MATD3 would need independent action histories.
+
+### Budgeting CPU memory for a checkpoint
+
+Run `algorithms-job --config job.yaml --dry-run` to see
+`stages[].replay_memory` for the configured encoder, action layout, frame stack
+and capacity. Each replay row represents one joint community decision. A
+full checkpoint writes occupied rows directly from the CPU replay. Collection
+and optimization wait for this synchronous write. A second simulator fills the
+same capacity faster when it produces additional transitions.
+
+`full_replay_bytes` estimates the dense replay arrays at capacity.
+`active_checkpoint_payload_bytes` counts occupied replay data written to disk.
+The checkpoint index records the actual occupancy and array budget at save time.
+A distinct cloning target adds one float per action. Allow separate RAM for the
+simulators, networks, optimizer, minibatches, serializer and OS file cache.
+Loading a full checkpoint also needs room for the incoming replay while the
+destination buffer is populated.
 
 ## Verification before registration
 

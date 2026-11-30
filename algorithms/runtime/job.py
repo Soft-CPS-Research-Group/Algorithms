@@ -461,6 +461,13 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
             runtime["loaded_checkpoint"] = str(checkpoint_path)
         _write_resolved_config(config, resolved_config_path)
 
+        if algorithm_name == "MADDPG" and callable(getattr(agent, "replay_memory_budget", None)):
+            budget = agent.replay_memory_budget()
+            logger.info(
+                "MADDPG CPU replay at capacity: {:.3f} GiB ({} bytes per joint transition)",
+                budget["full_replay_bytes"] / 2**30,
+                budget["bytes_per_transition"],
+            )
         logger.info("Starting episode loop")
         wrapper.learn(
             episodes=int(simulator_cfg.get("episodes", 1) or 1),

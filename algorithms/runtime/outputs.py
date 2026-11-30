@@ -129,6 +129,11 @@ def finalize_outputs(
         },
     }
 
+    if hasattr(wrapper, "collector_report"):
+        result_payload["training_collectors"] = {
+            **wrapper.collector_report,
+            "joint_training_transitions": wrapper.learning_step,
+        }
     result_path = path_info["result_path"]
     # Preserve completed training and KPI evidence if bundle production fails.
     atomic_json(result_path, result_payload)

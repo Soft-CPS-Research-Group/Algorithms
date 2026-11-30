@@ -18,6 +18,7 @@ from torch.nn.utils import clip_grad_norm_
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.constants import DEFAULT_ONNX_OPSET
 from algorithms.utils.networks import build_actor_network, build_critic_network
+from algorithms.utils.replay_memory import DEFAULT_COMMUNITY_FEATURES, replay_memory_budget
 from algorithms.utils.replay_buffer import (
     MultiAgentReplayBuffer,
     PrioritizedReplayBuffer,
@@ -224,18 +225,7 @@ class MADDPG(BaseAgent):
             str(value)
             for value in (
                 exploration_cfg.get("actor_community_context_features")
-                or (
-                    "community_net_power",
-                    "community_import_power",
-                    "community_export_power",
-                    "community_pv_power",
-                    "community_ev_power",
-                    "community_bess_power",
-                    "community_headroom",
-                    "community_export_headroom",
-                    "ev_departure_pressure",
-                    "storage_soc_mean",
-                )
+                or DEFAULT_COMMUNITY_FEATURES
             )
         )
         # Community-blind ("solo") actor: zero out community aggregate features in
@@ -1673,6 +1663,19 @@ class MADDPG(BaseAgent):
     def _actor_auxiliary_target_dim() -> int:
         return 3
 
+    def new_collection_view(self):
+        """Share live actor parameters and replay, with independent temporal state."""
+        from copy import copy
+
+        view = copy(self)
+        view._actor_observation_history = [
+            deque(maxlen=history.maxlen) for history in self._actor_observation_history
+        ]
+        view._n_step_queue = deque()
+        view._last_augmented_policy_observations = None
+        view._last_actor_core_observations = None
+        return view
+
     def update(
         self,
         observations: List[torch.Tensor],
@@ -1686,11 +1689,15 @@ class MADDPG(BaseAgent):
         global_learning_step: int,
         update_step: bool,
         initial_exploration_done: bool,
+        collector=None,
     ) -> None:
         logger.debug("Starting update phase.")
         update_start_time = time.time()
         update_perf_start_time = time.perf_counter()
-        observations, next_observations = self._prepare_transition_actor_observations(
+        # The learner owns normalization, optimization and the replay. A second
+        # collector supplies its own decision history and pending n-step returns.
+        source = self if collector is None else collector
+        observations, next_observations = source._prepare_transition_actor_observations(
             observations,
             next_observations,
             done=bool(terminated or truncated),
@@ -1707,13 +1714,13 @@ class MADDPG(BaseAgent):
             )
 
         phase_start_time = time.perf_counter() if should_log_runtime_profile else 0.0
-        behavior_actions = self._transition_behavior_actions(actions)
-        next_behavior_actions = self._transition_next_behavior_actions(behavior_actions)
-        cloning_actions = self._transition_cloning_actions(
+        behavior_actions = source._transition_behavior_actions(actions)
+        next_behavior_actions = source._transition_next_behavior_actions(behavior_actions)
+        cloning_actions = source._transition_cloning_actions(
             actions,
             base_actions=behavior_actions,
         )
-        stored_cloning_actions = self._distinct_cloning_actions_for_replay(
+        stored_cloning_actions = source._distinct_cloning_actions_for_replay(
             cloning_actions,
             behavior_actions,
         )
@@ -1723,14 +1730,16 @@ class MADDPG(BaseAgent):
             )
 
         phase_start_time = time.perf_counter() if should_log_runtime_profile else 0.0
-        priority_boost = self._transition_observation_event_priority_boost()
+        priority_boost = source._transition_observation_event_priority_boost()
         if should_log_runtime_profile:
             runtime_profile_metrics["MADDPG/runtime_priority_boost_seconds"] = (
                 time.perf_counter() - phase_start_time
             )
 
         phase_start_time = time.perf_counter() if should_log_runtime_profile else 0.0
-        self._store_replay_transition(
+        if collector is not None:
+            source._replay_push_count = self._replay_push_count
+        source._store_replay_transition(
             observations=observations,
             actions=actions,
             rewards=rewards,
@@ -1741,6 +1750,8 @@ class MADDPG(BaseAgent):
             cloning_actions=stored_cloning_actions,
             priority_boost=priority_boost,
         )
+        if collector is not None:
+            self._replay_push_count = source._replay_push_count
         if should_log_runtime_profile:
             runtime_profile_metrics["MADDPG/runtime_replay_push_seconds"] = (
                 time.perf_counter() - phase_start_time
@@ -4171,6 +4182,10 @@ class MADDPG(BaseAgent):
         base_action: Optional[torch.Tensor] = None,
         state: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if scaled_action.shape[-1] == 0:
+            # Passive sites still feed the centralized critics and any auxiliary head.
+            # There is no action to penalize, and a mean over zero channels is NaN.
+            return (scaled_action.new_zeros(()),) * 7
         normalized_action = self._normalize_scaled_action_tensor(agent_idx, scaled_action)
         action_l2 = normalized_action.pow(2).mean()
         threshold = float(getattr(self, "actor_action_saturation_threshold", 0.85))
@@ -4368,7 +4383,7 @@ class MADDPG(BaseAgent):
         scaled_action: torch.Tensor,
         base_action: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        if base_action is None:
+        if base_action is None or scaled_action.shape[-1] == 0:
             return scaled_action.new_tensor(0.0)
         base_action = base_action.to(dtype=scaled_action.dtype, device=scaled_action.device)
         if base_action.shape != scaled_action.shape:
@@ -5032,6 +5047,16 @@ class MADDPG(BaseAgent):
                 param.requires_grad = not freeze_critic
         logger.info("Freezing actors={}, Freezing critics={}", freeze_actor, freeze_critic)
 
+    def replay_memory_budget(self):
+        replay = self.replay_buffer
+        events = getattr(replay, "_behavior_action_positive_events", None)
+        return replay_memory_budget(
+            self.observation_dimension, self.action_dimension, replay.capacity, len(replay),
+            weighted=isinstance(replay, RewardWeightedMultiAgentReplayBuffer),
+            cloning=getattr(replay, "_cloning_actions", None) is not None,
+            event_columns=events.shape[1] if events is not None else 0,
+        )
+
     def save_checkpoint(self, output_dir: str, step: int) -> str:
         checkpoint: Dict[str, Any] = {}
         for i in range(self.num_agents):
@@ -5044,7 +5069,11 @@ class MADDPG(BaseAgent):
             checkpoint[f"actor_optimizer_state_dict_{i}"] = self.actor_optimizers[i].state_dict()
             checkpoint[f"critic_optimizer_state_dict_{i}"] = self.critic_optimizers[i].state_dict()
 
-        if hasattr(self.replay_buffer, "get_state"):
+        if isinstance(self.replay_buffer, MultiAgentReplayBuffer):
+            # This job's only writer runs synchronously. torch.save streams each
+            # active CPU tensor to disk before another transition can enter replay.
+            checkpoint["replay_buffer"] = self.replay_buffer.get_state(tensor_views=True)
+        elif hasattr(self.replay_buffer, "get_state"):
             checkpoint["replay_buffer"] = self.replay_buffer.get_state()
 
         checkpoint["exploration_state"] = {
@@ -5070,6 +5099,8 @@ class MADDPG(BaseAgent):
         latest_path = output_dir_path / latest_name
         torch.save(checkpoint, latest_path)
 
+        if isinstance(self.replay_buffer, MultiAgentReplayBuffer):
+            self.last_checkpoint_replay_memory = self.replay_memory_budget()
         logger.info("Checkpoint saved at step {} -> {}", step, latest_path)
         return str(latest_path)
 
@@ -5078,7 +5109,7 @@ class MADDPG(BaseAgent):
         if not checkpoint_file.exists():
             raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_file}")
 
-        checkpoint = torch.load(checkpoint_file, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(checkpoint_file, map_location="cpu", weights_only=False)
         for i in range(self.num_agents):
             self.actors[i].load_state_dict(checkpoint[f"actor_state_dict_{i}"])
             self.critics[i].load_state_dict(checkpoint[f"critic_state_dict_{i}"])
