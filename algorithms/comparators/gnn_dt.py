@@ -16,10 +16,8 @@ from torch.nn import functional as F
 from algorithms.agents.baseline_policies import NormalTargetPolicy, RBCSmartLocalPolicy
 from algorithms.agents.milp_policy import MILPPolicy
 from algorithms.comparators.constructor import MODES
-from algorithms.comparators.hybrid_layout import outlook_vector
 from algorithms.comparators.interface import (
     ComparatorInterface,
-    policy_meter_values,
     preparation_artifact,
 )
 from algorithms.comparators.rule_inputs import ChargerRule, RuleInputs
@@ -29,16 +27,24 @@ from algorithms.ti_marl.learning.operating_reward import operating_reward
 from algorithms.ti_marl.runtime.charging_view import (
     CHARGER_FIELDS,
     EV_FIELDS,
+    PANEL_FORECAST_SIZE,
+    PANEL_METER_SIZE,
     SITE_FIELDS,
     charger_capability_values,
+    forecast_vector,
+    meter_records,
+    meter_vector,
 )
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
 TEACHERS = {"bau", "local_rbc", "ideal_optimisation"}
-GRAPH_SCHEMA = "charging-graph-v2"
+GRAPH_SCHEMA = "charging-graph-v3"
 NODE_TYPES = 4  # Site, charger, connected EV and shared charging group.
-FEATURES = NODE_TYPES + 2 * max(map(len, (SITE_FIELDS, CHARGER_FIELDS, EV_FIELDS))) + 3 * 96 * 2
+FEATURES = (
+    NODE_TYPES + PANEL_METER_SIZE * max(map(len, (SITE_FIELDS, CHARGER_FIELDS, EV_FIELDS)))
+    + PANEL_FORECAST_SIZE
+)
 
 
 @dataclass
@@ -345,43 +351,33 @@ class GNNDT(ComparatorInterface):
             )
 
     def _graph(self, site, curve):
-        values = policy_meter_values(self.snapshot, site)
+        values = meter_records(self.snapshot, site)
         features, edges, keys, active = [], [], {}, []
-        shared = {
-            part.observation_id: part.values[0]
-            for part in self.snapshot.parts_for(site)
-            if part.scope == "community"
-            and part.policy_input
-            and part.valid
-            and len(part.values) == 1
-        }
         limits = [
             limit
             for limit in self.snapshot.constraints
             if limit.owner_agent_id == site and limit.active
         ]
 
-        def add(kind, readings, fields, forecast=None):
+        def add(kind, readings, fields):
             item = np.zeros(FEATURES, dtype=np.float32)
             item[kind] = 1
             for i, field in enumerate(fields):
-                value = readings.get(field)
-                if value is not None and math.isfinite(value):
-                    offset = NODE_TYPES + 2 * i
-                    item[offset : offset + 2] = np.arcsinh(value), 1.0
-            if forecast is not None:
-                item[-576:] = outlook_vector(forecast)
+                offset = NODE_TYPES + PANEL_METER_SIZE * i
+                item[offset : offset + PANEL_METER_SIZE] = meter_vector(readings.get(field))
+            if kind == 0:
+                item[-PANEL_FORECAST_SIZE:] = forecast_vector(self.snapshot, site, curve)
             features.append(item)
             active.append(False)
             return len(features) - 1
 
-        site_readings = {**values.get("self", {}), **shared}
+        site_readings = {**values.get("self", {}), **values.get("community", {})}
         for limit in limits:
             if limit.constraint_type == "charging_headroom_kw":
                 site_readings["site_import_rating_kw"] = limit.nameplate_kw
             elif limit.constraint_type == "export_headroom_kw":
                 site_readings["site_export_rating_kw"] = limit.nameplate_kw
-        add(0, site_readings, SITE_FIELDS, curve)
+        add(0, site_readings, SITE_FIELDS)
         charger_nodes = {}
         for group in self.snapshot.groups_for(site):
             if group.group_type != "ev_session":
@@ -391,11 +387,12 @@ class GNNDT(ComparatorInterface):
             charger = add(1, reading, CHARGER_FIELDS)
             charger_nodes[group.group_id] = charger
             edges.append((0, charger))
-            if reading.get("connected_state", 0) > 0.5:
+            connection = reading.get("connected_state")
+            if connection is not None and connection.valid and connection.values[0] > 0.5:
                 ev = add(2, reading, EV_FIELDS)
                 edges.append((charger, ev))
                 port = next((p for p in group.ports if p.mode == "CHARGE_EV"), None)
-                if port is not None and port.valid:
+                if group.enabled and port is not None and port.valid:
                     active[ev] = True
                     label = self.codec._flat_action_name(
                         "ev_session", group.adapter_target_entity_id or group.module_id

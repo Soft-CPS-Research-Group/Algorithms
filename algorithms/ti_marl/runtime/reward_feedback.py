@@ -9,10 +9,18 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 import numpy as np
 
 _MISSING = object()
+
+
+@dataclass(frozen=True)
+class _PendingEVService:
+    due_step: int
+    requested_kwh: float
+    protected_kwh: float
 
 
 def merge_reward_evidence(reported, measured):
@@ -117,6 +125,18 @@ def _identifier(audit, schedule, field, step):
     return audit._normal_ev_id(value) if value is not None else None
 
 
+def _service_due_step(step, countdown):
+    if countdown is not None and math.isfinite(countdown) and countdown >= 0:
+        return step + max(0, math.ceil(countdown - 1e-6) - 1)
+
+
+def _service_identity(session, due_step, target):
+    if session is not None:
+        return session
+    if due_step is not None and target is not None and math.isfinite(target) and 0 <= target <= 1:
+        return due_step, round(target, 6)
+
+
 def _scheduled_departure(audit, schedule, step, countdown, session_id, ev_id):
     """Use the native session boundary and a legacy countdown reset when identifiable."""
     states = schedule.electric_vehicle_charger_state
@@ -175,6 +195,8 @@ class SoftCPSRewardFeedback:
         self._programmes = {}
         self._resolved_programmes = set()
         self._ev_recognised = {}
+        self._ev_pending = {}
+        self._closed_ev_pending = set()
         self._previous_step = None
         self._previous_terms = {}
 
@@ -208,6 +230,8 @@ class SoftCPSRewardFeedback:
             self._programmes.clear()
             self._resolved_programmes.clear()
             self._ev_recognised.clear()
+            self._ev_pending.clear()
+            self._closed_ev_pending.clear()
         elif self._previous_step != step - 1:
             raise ValueError("Operating reward missed a physical transition")
 
@@ -261,6 +285,8 @@ class SoftCPSRewardFeedback:
             return {}
         due, tolerance_band, excess = 0.0, 0.0, 0.0
         recognised = self._ev_recognised.copy()
+        pending = self._ev_pending.copy()
+        closed = self._closed_ev_pending.copy()
         dynamic = env.topology_mode == "dynamic"
         if dynamic:
             topology = env._topology_service
@@ -282,7 +308,7 @@ class SoftCPSRewardFeedback:
                 for name, port in topology.active_chargers_at(step + 1, site).items()
             }
             next_connections = {
-                id(port.connected_electric_vehicle): port
+                port.connected_electric_vehicle.name: port
                 for port in next_ports.values()
                 if port.connected_electric_vehicle is not None
             }
@@ -353,18 +379,23 @@ class SoftCPSRewardFeedback:
                 remaining_steps = _interval_value(schedule, "electric_vehicle_departure_time", step)
                 countdown = float(remaining_steps) if remaining_steps is not None else math.nan
                 departing = _scheduled_departure(audit, schedule, step, countdown, sid, current_ev)
-                if departing is None:
-                    return {}
                 if dynamic:
                     # A topology handover preserves a car's ongoing service.
                     # A disappearing charger alone does not certify withdrawal
                     # of the request or a departure with the current charge.
-                    key = (id(ev), sid)
+                    due_step = _service_due_step(step, countdown)
+                    key = (ev.name, _service_identity(sid, due_step, target))
+                    if key[1] is None:
+                        return {}
+                    if key in closed:
+                        continue
+                    pending.pop(key, None)  # The same service is observable again.
                     if (
                         next_ports.get((building.name, charger.charger_id)) is not charger
                         or ev.name not in next_vehicle_ids
                     ):
-                        successor = next_connections.get(id(ev))
+                        successor = next_connections.get(ev.name)
+                        transferred = False
                         if successor is not None:
                             next_session = _identifier(
                                 audit,
@@ -372,19 +403,36 @@ class SoftCPSRewardFeedback:
                                 "electric_vehicle_session_id",
                                 step + 1,
                             )
-                            if sid is not None and next_session is not None:
-                                departing = sid != next_session
-                            elif successor is not charger:
-                                # Two adjacent legacy sessions and a cross-port
-                                # transfer can look identical without an ID.
+                            next_due = _service_due_step(step + 1, _interval_value(
+                                successor.charger_simulation, "electric_vehicle_departure_time", step + 1,
+                            ))
+                            next_raw_target = _interval_value(
+                                successor.charger_simulation, "electric_vehicle_required_soc_departure", step + 1,
+                            )
+                            next_target = (
+                                audit._normalize_soc_target(next_raw_target) if next_raw_target is not None else None
+                            )
+                            next_identity = _service_identity(next_session, next_due, next_target)
+                            transferred = key[1] == next_identity
+                        if transferred:
+                            departing = False
+                        elif requested_kwh > 0 and (departing is not True or due_step is not None and due_step > step):
+                            if due_step is None:
                                 return {}
-                        elif not departing and requested_kwh > 0:
-                            return {}
+                            # The connector went away, rather than the
+                            # commitment. Keep its last measured shortfall
+                            # until a handover or the declared due interval.
+                            pending[key] = _PendingEVService(
+                                due_step, requested_kwh, protected_kwh,
+                            )
+                            continue
                         else:
                             # Recorded departure, or a fully served departing asset.
                             departing = True
                 else:
                     key = (building.name, charger.charger_id, sid)
+                if departing is None:
+                    return {}
                 previous = recognised.get(key, 0.0)
                 if departing:
                     irrevocable = protected_kwh
@@ -414,6 +462,14 @@ class SoftCPSRewardFeedback:
                     irrevocable = max(0.0, protected_kwh - optimistic_kwh)
                     recognised[key] = max(previous, irrevocable)
                 due += max(0.0, irrevocable - previous)
+        for key, service in tuple(pending.items()):
+            if step >= service.due_step:
+                due += max(0.0, service.protected_kwh - recognised.pop(key, 0.0))
+                tolerance_band += service.requested_kwh - service.protected_kwh
+                del pending[key]
+                closed.add(key)
+        self._ev_pending = pending
+        self._closed_ev_pending = closed
         self._ev_recognised = recognised
         terms = {"ev_deficit_kwh": due, "ev_tolerance_kwh": tolerance_band}
         if self.measure_ev_excess:

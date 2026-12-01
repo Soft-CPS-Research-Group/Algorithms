@@ -100,11 +100,18 @@ def _requested_controls(building, groups, row, hours, *, allow_unbound_zeros=Fal
     ops = building._ops_service
     appliances = {str(item.name): item for item in building.deferrable_appliances or ()}
     devices, commands = {}, {}
+    retired_slots = set()
     for group in groups:
         module_id = str(group.adapter_target_entity_id or group.module_id)
         identifier = module_id.split("/", 1)[-1]
         kind = group.group_type
         slot = CityLearnTypedActionCodec._flat_action_name(kind, module_id)
+        if getattr(group, "retired_pending_service", False):
+            if row.get(slot, 0.0) != 0.0:
+                raise ReservationUnavailable(f"Retired charger has no action slot {slot}")
+            commands[group.group_id] = "IDLE", 0.0
+            retired_slots.add(slot)
+            continue
         if slot in devices:
             raise ValueError(f"Duplicate action binding for {slot}")
         if slot not in row and group.enabled:
@@ -161,7 +168,7 @@ def _requested_controls(building, groups, row, hours, *, allow_unbound_zeros=Fal
             devices[slot]["previous_energy_kwh"] = _reading(
                 appliance.electricity_consumption, building.time_step
             )
-    unbound = set(row) - devices.keys()
+    unbound = set(row) - devices.keys() - retired_slots
     if unbound and (not allow_unbound_zeros or any(row[slot] for slot in unbound)):
         raise ReservationUnavailable("Submitted action slots have no typed equipment binding")
     return commands, devices
@@ -365,6 +372,7 @@ class RequestedActionAudit:
                 in {
                     "actuation_unconfirmed",
                     "service_state_unavailable",
+                    "retired_charger_pending",
                     "beyond_reservation_horizon",
                     "deadline_before_next_command",
                 }

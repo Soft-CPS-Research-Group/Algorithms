@@ -44,6 +44,8 @@ class SiteOutlook:
     passive_export_error_kw: tuple[float | None, ...] = ()
     historical_export_upper_kw: tuple[float | None, ...] = ()
     programme_meter_bounds: tuple[tuple[float, ...], ...] = ()
+    policy_values: tuple[tuple[float, ...], ...] | None = None
+    policy_quality: tuple[tuple[int, ...], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,32 @@ def samples_for(snapshot, site):
         for part in snapshot.parts_for(site)
         if part.valid and len(part.values) == 1 and math.isfinite(part.values[0])
     }
+
+
+def forecast_source_parts(snapshot, site, *, policy_only):
+    for part in snapshot.parts_for(site):
+        if (part.owner_agent_id != site or part.use in {"trace_only", "excluded"}
+                or (policy_only and not part.policy_input)):
+            continue
+        native = _NATIVE_POINT.fullmatch(part.observation_id)
+        tariff = part.observation_id == "electricity_pricing" or (native is not None and native[1] == "price")
+        if part.scope == "community" and part.sensor_type == "community_aggregate_service" and tariff:
+            yield part
+        elif part.scope == "local" and part.sensor_type == "building_meter" and part.source_entity_id == site and (
+            tariff or native is not None or part.observation_id in {"non_shiftable_load", "pv_power_kw"}
+        ):
+            yield part
+
+
+def forecast_source_slot(name, now):
+    current = ("electricity_pricing", "non_shiftable_load", "pv_power_kw")
+    if name in current:
+        return current.index(name), -1
+    match = _NATIVE_POINT.fullmatch(name)
+    if match is not None:
+        delay = int(match[2]) * (60 if match[3] == "m" else 3600)
+        slot = math.floor((now + delay) / BLOCK_SECONDS) - math.floor(now / BLOCK_SECONDS)
+        return (0 if match[1] == "price" else 2), slot
 
 
 class IssuedForecastArchive:
@@ -132,6 +160,7 @@ class ForecastInputs:
             raise ValueError("step_seconds must be positive")
         self.step_seconds = step_seconds
         self.history = {}
+        self.policy_history = {}
         self.feedback = defaultdict(PhysicalForecastFeedback)
         self.adaptive_reservation_error = (
             metered_export_reserve if adaptive_reservation_error is None else adaptive_reservation_error
@@ -146,6 +175,35 @@ class ForecastInputs:
         self.programme_feedback = defaultdict(ProgrammeMeterEnvelope)
         self.last_timestamp = None
 
+    def _causal_points(self, site, obs, history, block, now, new_instant):
+        size = HORIZON + int(now % BLOCK_SECONDS != 0)
+        current_bin = history.setdefault(block, {})
+        load = obs.get("non_shiftable_load")
+        load_kw = None if load is None else load * 3600 / self.step_seconds
+        if new_instant and load_kw is not None:
+            total, count = current_bin.get(site, (0.0, 0))
+            current_bin[site] = (total + load_kw, count + 1)
+        values = np.zeros((3, size))
+        quality = np.zeros((3, size), dtype=np.int8)
+        for channel, current in enumerate(
+            (obs.get("electricity_pricing"), load_kw, obs.get("pv_power_kw"))
+        ):
+            if current is not None:
+                values[channel].fill(current)
+                quality[channel].fill(PERSISTENCE)
+        for slot in range(1, size):
+            historical = history.get(block + slot - HORIZON, {}).get(site)
+            if historical and slot < HORIZON:
+                values[1, slot] = historical[0] / historical[1]
+                quality[1, slot] = ESTIMATED
+        for name, point in obs.items():
+            location = forecast_source_slot(name, now)
+            if location is not None and 0 <= location[1] < size:
+                channel, slot = location
+                values[channel, slot] = point
+                quality[channel, slot] = ESTIMATED
+        return values, quality
+
     def snapshot(
         self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0
     ) -> OperatingSnapshot:
@@ -154,50 +212,33 @@ class ForecastInputs:
             raise ValueError("Forecast clock went backwards within an episode")
         new_instant = now != self.last_timestamp
         self.last_timestamp = now
-        if block - HORIZON - 1 in self.history:
-            del self.history[block - HORIZON - 1]
-        # Following a gap, drop any other expired measurements.
-        if len(self.history) > HORIZON + 1:
-            self.history = {b: h for b, h in self.history.items() if b >= block - HORIZON}
-        current_bin = self.history.setdefault(block, {})
         # A sub-quarter-hour decision sees two partial delivery blocks at the
         # edges of its rolling day. Keep both of them for the physical solver.
-        slot_count = HORIZON + int(now % BLOCK_SECONDS != 0)
+        for history in (self.history, self.policy_history):
+            for expired in tuple(b for b in history if b < block - HORIZON):
+                del history[expired]
         outlooks = []
         for site in base.agent_ids:
-            obs = samples_for(base, site)
-            load = obs.get("non_shiftable_load")
-            load_kw = None if load is None else load * 3600 / self.step_seconds
-            if new_instant and load_kw is not None:
-                total, count = current_bin.get(site, (0.0, 0))
-                current_bin[site] = (total + load_kw, count + 1)
-            values = np.zeros((3, slot_count))
-            quality = np.zeros((3, slot_count), dtype=np.int8)
-            for channel, current in enumerate(
-                (obs.get("electricity_pricing"), load_kw, obs.get("pv_power_kw"))
-            ):
-                if current is not None:
-                    values[channel].fill(current)
-                    quality[channel].fill(PERSISTENCE)
-            for slot in range(slot_count):
-                historical = self.history.get(block + slot - HORIZON, {}).get(site)
-                if historical and slot and block + slot - HORIZON < block:
-                    values[1, slot] = historical[0] / historical[1]
-                    quality[1, slot] = ESTIMATED
-            for name, point in obs.items():
-                match = _NATIVE_POINT.fullmatch(name)
-                if match is None:
-                    continue
-                seconds = int(match[2]) * (60 if match[3] == "m" else 3600)
-                slot = math.floor((now + seconds) / BLOCK_SECONDS) - block
-                if 0 <= slot < slot_count:
-                    channel = 0 if match[1] == "price" else 2
-                    values[channel, slot] = point
-                    quality[channel, slot] = ESTIMATED
+            sources = forecast_source_parts(base, site, policy_only=False)
+            observed, admitted = {}, {}
+            for part in sources:
+                if part.valid and len(part.values) == 1 and math.isfinite(part.values[0]):
+                    observed[part.observation_id] = float(part.values[0])
+                    if part.policy_input:
+                        admitted[part.observation_id] = float(part.values[0])
+            values, quality = self._causal_points(
+                site, observed, self.history, block, now, new_instant,
+            )
+            policy_values, policy_quality = self._causal_points(
+                site, admitted, self.policy_history, block, now, new_instant,
+            )
             record = issued.get(site)
             issue = receipt = error = None
             if record is not None:
+                if record.get("site", site) != site:
+                    raise ValueError(f"Forecast delivery for {site} identifies a different site")
                 self._overlay(record, now, block, values, quality)
+                self._overlay(record, now, block, policy_values, policy_quality)
                 if float(record["received_at_seconds"]) <= now:
                     issue = float(record["issued_at_seconds"])
                     receipt = float(record["received_at_seconds"])
@@ -228,6 +269,7 @@ class ForecastInputs:
                 for p in base.parts_for(site)
                 if p.owner_agent_id == site
                 and p.sensor_id == "self"
+                and p.use != "trace_only"
                 and p.observation_id in {"non_shiftable_load", "pv_power_kw"}
                 and p.valid
                 and not p.estimated
@@ -306,6 +348,8 @@ class ForecastInputs:
                     export_errors,
                     historical_upper,
                     programme_bounds,
+                    policy_values=tuple(map(tuple, policy_values.tolist())),
+                    policy_quality=tuple(map(tuple, policy_quality.tolist())),
                 )
             )
         attrs = {f.name: getattr(base, f.name) for f in fields(InterfaceSnapshot)}

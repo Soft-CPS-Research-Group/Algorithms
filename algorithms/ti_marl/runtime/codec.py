@@ -69,7 +69,7 @@ class CityLearnTypedActionCodec:
             if bundle is not None:
                 for decision in bundle.decisions:
                     group = groups.get(decision.group_id)
-                    if group is None:
+                    if group is None or group.retired_pending_service:
                         continue
                     action_name = self._flat_action_name(
                         group.group_type,

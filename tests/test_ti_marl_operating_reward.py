@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 from algorithms.ti_marl.learning.operating_reward import (
@@ -180,6 +181,94 @@ def test_native_evidence_is_preserved_and_conflicts_are_visible():
     }
     with pytest.raises(ValueError, match="dr_cost_eur"):
         merge_reward_evidence(reported, {"dr_cost_eur": 2.0})
+
+
+@pytest.mark.parametrize("session_id", ["s", None])
+@pytest.mark.parametrize("handover", [
+    "none", "same_after_gap", "different_after_gap", "same_immediate",
+    "vacant_source", "different_target",
+])
+def test_removed_charger_defers_ev_shortfall_until_due(session_id, handover):
+    from types import SimpleNamespace as Record
+
+    from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
+
+    schedule = Record(
+        electric_vehicle_charger_state=[1, 1, 1, 3, 0],
+        electric_vehicle_session_id=[session_id] * 3 + [None, None],
+        electric_vehicle_id=["ev", "ev", "ev", None, None],
+        electric_vehicle_required_soc_departure=[0.8] * 5,
+        electric_vehicle_departure_time=[3, 2, 1, 0, 0],
+    )
+    vehicle = Record(name="ev", battery=Record(
+        capacity=40.0, nominal_power=40.0, soc=[0.5, 0.5, 0.8], gross_energy_charge=[0.0] * 3,
+        round_trip_efficiency=1.0,
+    ))
+    original = Record(
+        charger_id="original", charger_simulation=schedule, past_connected_evs=[vehicle],
+        connected_electric_vehicle=vehicle,
+    )
+    next_schedule = Record(**vars(schedule))
+    if handover == "vacant_source":
+        original.charger_simulation = Record(**vars(schedule))
+        original.charger_simulation.electric_vehicle_charger_state = [1, 0, 0, 0, 0]
+    if handover == "different_target":
+        next_schedule.electric_vehicle_session_id = [None, None, "t" if session_id else None, None, None]
+        next_schedule.electric_vehicle_required_soc_departure = [0.55] * 5
+    if handover == "different_after_gap":
+        next_schedule.electric_vehicle_session_id = [None, None, "t" if session_id else None, "t" if session_id else None, None]
+        next_schedule.electric_vehicle_charger_state = [0, 0, 1, 1, 0]
+        next_schedule.electric_vehicle_id = [None, None, "ev", "ev", None]
+        next_schedule.electric_vehicle_departure_time = [0, 0, 2, 1, 0]
+    receives_immediately = handover == "same_immediate"
+    vehicle.battery.soc.append(0.8)
+    vehicle.battery.gross_energy_charge.append(0.0)
+    successor = Record(
+        charger_id="successor", charger_simulation=next_schedule,
+        past_connected_evs=[None, vehicle if receives_immediately else None, vehicle, vehicle],
+        connected_electric_vehicle=vehicle,
+    )
+    ports = [
+        {"original": original},
+        {"successor": successor} if receives_immediately else {},
+        {"successor": successor} if handover != "none" else {},
+        {"successor": successor} if handover == "different_after_gap" else {},
+        {},
+    ]
+    topology = Record(
+        active_member_ids_at=lambda step: ("A",),
+        active_chargers_at=lambda step, site: ports[step],
+        active_ev_ids_at=lambda step: ("ev",),
+        active_storage_at=lambda step, site: None,
+        active_deferrable_appliances_at=lambda step, site: {},
+        member_pool={"A": Record(name="A")},
+    )
+    env = Record(
+        topology_mode="dynamic", seconds_per_time_step=900, _topology_service=topology,
+        _community_market_settlement_history=[[{"settled_cost_eur": 0.0}]] * 4,
+        _demand_response_service=Record(enabled=False),
+        _kpi_service=Record(
+            _normal_ev_id=str, _normalize_soc_target=float,
+            _ev_departure_service_tolerance=lambda: 0.05,
+            _service_energy=lambda *_: (np.zeros((1, 4)), np.zeros((1, 4))),
+        ),
+    )
+    feedback = SoftCPSRewardFeedback(measure_ev_excess=True)
+    evidence = []
+    for step in range(4):
+        env.time_step = step + 1
+        info = {"thesis_reward_terms": {"proposal_exceedance_kwh": 0.0}}
+        measured = feedback.transition_info(env, step, info)
+        assert feedback.transition_info(env, step, info) == measured
+        result = operating_reward(measured, reference_sites=1)
+        assert result.missing_terms == ()
+        evidence.append(measured["thesis_reward_terms"])
+    protected, tolerance = (
+        (10.0, 2.0) if handover in {"none", "different_after_gap", "different_target"} else (0.0, 0.0)
+    )
+    assert [row["ev_deficit_kwh"] for row in evidence] == pytest.approx([0.0, 0.0, protected, 0.0])
+    assert [row["ev_tolerance_kwh"] for row in evidence] == pytest.approx([0.0, 0.0, tolerance, 0.0])
+    assert [row["ev_excess_kwh"] for row in evidence] == [0.0] * 4
 
 
 def test_reward_uses_the_reconciled_request_or_the_wrapper_audit(monkeypatch):

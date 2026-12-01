@@ -263,7 +263,8 @@ def test_generator_reuses_a_returning_charger_and_keeps_a_clones_wiring():
             {"operation": "remove_asset", "target_member_id": source, "target_asset_type": "charger", "target_asset_id": "charger_1"},
             {"operation": "add_asset", "target_member_id": source, "target_asset_type": "charger", "target_asset_id": "charger_1"},
             {"operation": "add_asset", "target_member_id": receiving, "target_asset_type": "charger",
-             "target_asset_id": "wallbox", "source_member_id": source, "source_asset_id": "charger_1"},
+             "target_asset_id": "wallbox", "source_member_id": source, "source_asset_id": "charger_1",
+             "overrides": {"max_charging_power": 11.0}},
         ],
     }
     specs, payload = entity_specs(sites), entity_payload(sites)
@@ -273,6 +274,8 @@ def test_generator_reuses_a_returning_charger_and_keeps_a_clones_wiring():
     assert set(bindings["agents"][source]["actuators"]) == {"battery_1", "charger_1", "deferrable_1"}
     assert bindings["agents"][receiving]["actuators"]["charger_1"]["entity_id"] == f"{receiving}/wallbox"
     assert interfaces[receiving]["actuators"]["charger_1"]["phase_weights"] == {"L1": 0.0, "L2": 1.0, "L3": 0.0}
+    action = interfaces[receiving]["actuators"]["charger_1"]["actions"]["charge"]
+    assert action["parameter"]["bounds"] == [0.0, 11.0]
 
 
 def test_phase_limit_aliases_are_canonical_in_generated_and_authored_interfaces(tmp_path):

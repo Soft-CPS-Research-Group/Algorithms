@@ -175,6 +175,8 @@ class ObservationPart:
     criticality: str = "operational"
     age_seconds: float = 0.0
     normalisation: str = "signed_log1p"
+    quality: QualityState = QualityState.NOMINAL
+    fault_modes: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -211,6 +213,8 @@ class ActionGroupInstance:
     phase_weights: Tuple[Tuple[str, float], ...] = ()
     output_unconfirmed: bool = False
     related_entity_ids: Optional[Tuple[str, ...]] = None
+    retired_pending_service: bool = False
+    pending_service_kwh: Optional[float] = None
 
 
 @dataclass(frozen=True)

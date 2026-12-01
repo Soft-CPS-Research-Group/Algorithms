@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Collection, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -63,6 +64,27 @@ from algorithms.ti_marl.runtime.contracts import (
 COMPILER_VERSION = "tic_v5"
 
 
+@dataclass(frozen=True)
+class _ChargerCommitment:
+    group: ActionGroupInstance
+    vehicle_id: str | None
+    session_id: str | None
+    deadline: float | None
+    target_soc: float | None
+    requested_kwh: float | None
+
+    @property
+    def identity(self):
+        return _ev_service_identity(self.vehicle_id, self.session_id, self.deadline, self.target_soc)
+
+
+def _ev_service_identity(vehicle, session, deadline, target):
+    if vehicle is not None and session is not None:
+        return vehicle, session
+    if vehicle is not None and deadline is not None and target is not None:
+        return vehicle, round(deadline), round(target, 6)
+
+
 class TypedInterfaceCompiler:
     """Compile stable typed frames into policy snapshots and safe action ports."""
 
@@ -97,6 +119,7 @@ class TypedInterfaceCompiler:
         self.seconds_per_time_step = 1.0
         self._mismatch_counts: Dict[Tuple[str, str], int] = {}
         self._unconfirmed_outputs: Dict[str, int] = {}
+        self._charger_commitments: dict[str, _ChargerCommitment] = {}
         self._structure_key: Optional[Tuple[Any, ...]] = None
         self._observation_plan: Tuple[
             Tuple[str, str, str, ObservationDefinition], ...
@@ -220,6 +243,7 @@ class TypedInterfaceCompiler:
             "mismatch_counts": deepcopy(self._mismatch_counts),
             "unconfirmed_outputs": self._unconfirmed_outputs.copy(),
             "observed_bindings": self.adapter.observed_bindings.copy(),
+            "charger_commitments": self._charger_commitments.copy(),
         }
 
     def restore_state(self, payload: Mapping[str, Any]) -> None:
@@ -231,6 +255,7 @@ class TypedInterfaceCompiler:
             )
         self.health_deriver.restore_state(payload.get("health", {}))
         self.adapter.observed_bindings = set(payload.get("observed_bindings", ()))
+        self._charger_commitments = dict(payload.get("charger_commitments", {}))
         self._unconfirmed_outputs = dict(payload.get("unconfirmed_outputs", {}))
         self._mismatch_counts = {
             tuple(key) if not isinstance(key, tuple) else key: int(value)
@@ -244,12 +269,14 @@ class TypedInterfaceCompiler:
             "mismatch_counts": deepcopy(self._mismatch_counts),
             "unconfirmed_outputs": self._unconfirmed_outputs.copy(),
             "observed_bindings": self.adapter.observed_bindings.copy(),
+            "charger_commitments": self._charger_commitments.copy(),
         }
 
     def reset_runtime_state(self, *, new_environment: bool = False) -> None:
         self.health_deriver.reset()
         self._mismatch_counts.clear()
         self._unconfirmed_outputs.clear()
+        self._charger_commitments.clear()
         if new_environment:
             self._structure_key = None
             self.adapter.observed_bindings.clear()
@@ -257,6 +284,7 @@ class TypedInterfaceCompiler:
     def load_checkpoint_state(self, payload: Mapping[str, Any]) -> None:
         self.health_deriver.restore_state(payload.get("health", {}))
         self.adapter.observed_bindings = set(payload.get("observed_bindings", ()))
+        self._charger_commitments = dict(payload.get("charger_commitments", {}))
         self._unconfirmed_outputs = dict(payload.get("unconfirmed_outputs", {}))
         self._mismatch_counts = {
             tuple(key) if not isinstance(key, tuple) else key: int(value)
@@ -322,6 +350,7 @@ class TypedInterfaceCompiler:
             health_by_subject,
         )
         constraints = self._constraints(frame, samples, groups, parts)
+        groups = self._keep_pending_chargers(frame, groups, parts)
         modules = self._modules(frame.entities)
         execution = tuple(canonical_value(asdict(item)) for item in frame.execution_feedback)
         return InterfaceSnapshot(
@@ -361,6 +390,105 @@ class TypedInterfaceCompiler:
             execution_feedback=execution,
             topology_events=frame.topology_events,
         )
+
+    def _keep_pending_chargers(self, frame, groups, parts):
+        """A missing connector carries its open service without an executable port."""
+        now = frame.timestamp_seconds
+        chargers = tuple(group for group in groups if group.group_type == "ev_session")
+        commitments = self._charger_commitments
+        if not (chargers or commitments):
+            return groups
+        connected = {
+            entity.entity_id: (entity.connected_ev_id, entity.connected_ev_session_id)
+            for entity in frame.entities
+            if entity.active and entity.entity_type == "charger"
+        }
+        measured = {
+            (part.owner_agent_id, part.sensor_id, part.observation_id): part.values[0]
+            for part in parts
+            if part.valid and part.health == HealthState.HEALTHY and not part.estimated
+            and part.age_seconds == 0.0 and len(part.values) == 1 and np.isfinite(part.values[0])
+        }
+        live = {group.group_id for group in groups}
+        sites = set(frame.active_agent_ids)
+        prior_by_session = {
+            entry.identity: entry for entry in commitments.values()
+            if entry.identity is not None
+        }
+        continued = set()
+        for group in chargers:
+            key = group.owner_agent_id, group.module_id
+            present = measured.get((*key, "connected_state"))
+            previous = commitments.get(group.group_id)
+            vehicle, session = connected.get(group.adapter_target_entity_id or group.module_id, (None, None))
+            hours = measured.get((*key, "hours_until_departure"))
+            observed_deadline = now + hours * 3600.0 if hours is not None and hours >= 0 else None
+            target = measured.get((*key, "connected_ev_required_soc_departure"))
+            if target is not None and not 0 <= target <= 1:
+                target = None
+            identity = _ev_service_identity(vehicle, session, observed_deadline, target)
+            source = prior_by_session.get(identity)
+            same_port = (
+                previous is not None
+                and (vehicle is None or vehicle == previous.vehicle_id)
+                and (session is None or session == previous.session_id)
+                and (identity is None or previous.identity is None or identity == previous.identity)
+            )
+            if source is None and same_port:
+                source = previous
+            if (present is None and source is None) or (present is not None and present <= 0.5):
+                continue
+            if previous is not None and source is not previous and (
+                previous.deadline is None or now < previous.deadline - 0.01
+            ):
+                # The physical slot belongs to a new session. Keep the old
+                # obligation as a distinct, non-executable group at its site.
+                suffix = sha256(repr((
+                    previous.vehicle_id, previous.session_id, previous.deadline, previous.target_soc,
+                )).encode()).hexdigest()[:16]
+                alias = f"{group.group_id}:pending:{suffix}"
+                commitments[alias] = replace(previous, group=replace(
+                    previous.group, group_id=alias, module_id=f"{group.module_id}:pending:{suffix}",
+                    adapter_target_entity_id=None,
+                ))
+                del commitments[group.group_id]
+            deadline = observed_deadline if observed_deadline is not None else (source.deadline if source else None)
+            soc = measured.get((*key, "connected_ev_soc"))
+            capacity = measured.get((*key, "connected_ev_battery_capacity_kwh"))
+            requested = source.requested_kwh if source else None
+            if identity is not None:
+                continued.add(identity)
+            if target is not None and soc is not None and 0 <= soc <= 1:
+                if target <= soc:
+                    commitments.pop(group.group_id, None)
+                    continue
+                if capacity is not None and capacity > 0:
+                    requested = (target - soc) * capacity
+            if deadline is None and requested is None and source is None:
+                continue
+            commitments[group.group_id] = _ChargerCommitment(
+                group, vehicle if vehicle is not None or source is None else source.vehicle_id,
+                session if session is not None or source is None else source.session_id, deadline,
+                target if target is not None or source is None else source.target_soc, requested,
+            )
+        retired = []
+        for key, commitment in tuple(commitments.items()):
+            if commitment.deadline is not None and now >= commitment.deadline - 0.01:
+                del commitments[key]
+                continue
+            if key in live:
+                continue
+            if commitment.identity in continued:
+                del commitments[key]
+                continue
+            group = commitment.group
+            if group.owner_agent_id in sites:
+                retired.append(replace(
+                    group, ports=tuple(port for port in group.ports if port.mode == "IDLE"),
+                    enabled=False, forced_mode=None, forced_fraction=None, output_unconfirmed=False,
+                    retired_pending_service=True, pending_service_kwh=commitment.requested_kwh,
+                ))
+        return (*groups, *retired)
 
     @staticmethod
     def _entities(items: Sequence[TypedRuntimeEntity]) -> Tuple[EntityInstance, ...]:
@@ -446,6 +574,11 @@ class TypedInterfaceCompiler:
     ) -> Tuple[Tuple[ObservationPart, ...], Mapping[Tuple[str, str], HealthState]]:
         parts = []
         path_health: Dict[Tuple[str, str], HealthState] = {}
+        actuator_sources = {
+            (agent, actuator.actuator_id): entity_id
+            for agent, actuator, entity_id in self._action_plan
+        }
+        district_sources = [entity.entity_id for entity in frame.entities if entity.entity_type == "district"]
         for agent_id, sensor_id, sensor_scope, definition in self._observation_plan:
             sample_id = (
                 f"{agent_id}:{sensor_id}:{definition.channel_id}:"
@@ -453,7 +586,21 @@ class TypedInterfaceCompiler:
             )
             sample = samples.get(sample_id)
             validity_reasons = self._sample_validation(definition, sample)
-            state = self._health_for_observation(
+            source = sample.source_entity_id if sample is not None else None
+            if source is None:
+                sensor = next(
+                    item for item in self.interface_registry.for_agent(agent_id).sensors
+                    if item.sensor_id == sensor_id
+                )
+                source = sensor.source_entity_id or self.simulator_bindings.sensor_entity_id(agent_id, sensor_id)
+                if source is None:
+                    if definition.sensor_type == "building_meter":
+                        source = agent_id
+                    elif sensor_scope == "community" and len(district_sources) == 1:
+                        source = district_sources[0]
+                    else:
+                        source = actuator_sources.get((agent_id, sensor_id))
+            state, faults = self._health_for_observation(
                 (
                     definition.source_feature
                     if sample is None or sample.source_feature is None
@@ -461,9 +608,9 @@ class TypedInterfaceCompiler:
                 ),
                 definition.channel_id,
                 sensor_scope,
-                None if sample is None else sample.source_entity_id,
+                source,
                 evidence_by_target,
-                communication_evidence,
+                tuple(item for item in communication_evidence if item.agent_id in (None, agent_id)),
                 health_by_subject,
                 sample,
             )
@@ -475,15 +622,19 @@ class TypedInterfaceCompiler:
             path_health[(agent_id, definition.path)] = state
             missing = sample is None or bool(validity_reasons)
             values = (0.0,) if missing else tuple(sample.value)
+            quality_order = (QualityState.NOMINAL, QualityState.UNKNOWN, QualityState.IMPAIRED, QualityState.INVALID)
+            quality = max(
+                [QualityState.UNKNOWN if sample is None else sample.quality, *(row.quality for row in faults)],
+                key=quality_order.index,
+            )
+            modes = {row.fault_mode for row in faults if row.fault_mode}
+            if sample is not None and sample.fault_mode:
+                modes.update(sample.fault_mode.split("+"))
             parts.append(
                 ObservationPart(
                     part_id=f"{agent_id}:{definition.path}",
                     owner_agent_id=agent_id,
-                    source_entity_id=(
-                        sensor_id
-                        if sample is None or sample.source_entity_id is None
-                        else sample.source_entity_id
-                    ),
+                    source_entity_id=source or sensor_id,
                     semantic_type=definition.semantic_type,
                     feature_names=(definition.observation_id,),
                     values=values,
@@ -505,8 +656,12 @@ class TypedInterfaceCompiler:
                     use=definition.use,
                     policy_input=definition.policy_input,
                     criticality=definition.criticality,
-                    age_seconds=0.0 if sample is None else sample.age_seconds,
+                    age_seconds=max(
+                        [0.0 if sample is None else sample.age_seconds, *(row.age_seconds or 0.0 for row in faults)],
+                    ),
                     normalisation=definition.normalisation,
+                    quality=quality,
+                    fault_modes=tuple(sorted(modes)),
                 )
             )
         return tuple(sorted(parts, key=lambda item: item.part_id)), path_health
@@ -595,8 +750,9 @@ class TypedInterfaceCompiler:
         communication_evidence: Sequence[FaultEvidence],
         assessments: Mapping[str, HealthAssessment],
         sample: Optional[TypedObservationSample],
-    ) -> HealthState:
+    ) -> tuple[HealthState, list[FaultEvidence]]:
         states = []
+        matched = []
         candidates = list(evidence_by_target.get(str(source_entity_id), ()))
         candidates.extend(evidence_by_target.get("*", ()))
         if scope == "community":
@@ -615,6 +771,7 @@ class TypedInterfaceCompiler:
             else:
                 evidence_match = entity_match and feature_match
             if community_match or evidence_match:
+                matched.append(item)
                 assessment = assessments.get(HealthDeriver.subject_id(item))
                 if assessment is not None:
                     states.append(assessment.state)
@@ -628,7 +785,7 @@ class TypedInterfaceCompiler:
             states.append(HealthState.DEGRADED)
         else:
             states.append(HealthState.HEALTHY)
-        return max(states, key=lambda state: HEALTH_SEVERITY[state])
+        return max(states, key=lambda state: HEALTH_SEVERITY[state]), matched
 
     def _action_groups(
         self,
@@ -661,15 +818,33 @@ class TypedInterfaceCompiler:
                     continue
                 runtime_bound = self._runtime_bound(values, mode)
                 rated_power = max(float(action.upper_bound), 0.0)
+                charger_direction = {
+                    "CHARGE_EV": "charging",
+                    "DISCHARGE_EV": "discharging",
+                }.get(mode)
+                rating_mismatch = charger_direction is not None and any(
+                    feature in values and not np.isclose(values[feature], declared, atol=1e-6, rtol=1e-6)
+                    for feature, declared in (
+                        (f"max_{charger_direction}_power_kw", rated_power),
+                        (f"min_{charger_direction}_power_kw", action.lower_bound),
+                    )
+                )
+                if rating_mismatch:
+                    # The normalised SoftCPS command is relative to the live
+                    # charger rating. A stale declaration cannot authorise it.
+                    runtime_bound = 0.0
                 minimum_bound = (
                     float(np.clip(action.lower_bound / rated_power, 0.0, 1.0))
                     if rated_power > 1.0e-9
                     else 0.0
                 )
-                valid = (
-                    runtime_bound > 0.0
-                    and runtime_bound + 1.0e-9 >= minimum_bound
-                )
+                reason = None
+                if rating_mismatch:
+                    reason = "charger_rating_mismatch"
+                elif runtime_bound <= 0.0:
+                    reason = "unknown_or_zero_runtime_bound"
+                elif runtime_bound + 1.0e-9 < minimum_bound:
+                    reason = "runtime_bound_below_typed_minimum"
                 ports.append(
                     ActionPortInstance(
                         port_id=f"{agent_id}:{actuator.actuator_id}:{mode}",
@@ -678,16 +853,8 @@ class TypedInterfaceCompiler:
                         action_name=action.action_id,
                         lower_bound=minimum_bound,
                         upper_bound=runtime_bound,
-                        valid=valid,
-                        invalid_reasons=(
-                            ()
-                            if valid
-                            else (
-                                "runtime_bound_below_typed_minimum"
-                                if runtime_bound > 0.0
-                                else "unknown_or_zero_runtime_bound",
-                            )
-                        ),
+                        valid=reason is None,
+                        invalid_reasons=() if reason is None else (reason,),
                         contracted_by=("runtime_capability",) if runtime_bound < 1.0 else (),
                     )
                 )

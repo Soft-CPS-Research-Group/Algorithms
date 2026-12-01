@@ -151,6 +151,8 @@ class OperatingControl:
         now = (start + snapshot.time_step) * self.forecasts.step_seconds
         records = self.archive.at(now) if self.archive else {}
         for site, record in payload.get("meta", {}).get("ti_marl_forecasts", {}).items():
+            if record.get("site") != site:
+                raise ValueError(f"Forecast delivery does not identify its assigned site {site}")
             if record["received_at_seconds"] <= now and (
                 site not in records
                 or record["issued_at_seconds"] >= records[site]["issued_at_seconds"]

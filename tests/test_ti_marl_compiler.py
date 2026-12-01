@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
+import yaml
 
+from algorithms.runtime.simulator import SimulatorAdapter
 from algorithms.ti_marl.compiler import TypedInterfaceCompiler
 from algorithms.ti_marl.compiler.closure import validate_dependency_graph
-from algorithms.ti_marl.contracts.enums import EventDomain, HealthState
+from algorithms.ti_marl.contracts.enums import EventDomain, HealthState, QualityState
+from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
+from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
+from algorithms.ti_marl.runtime.commands import TypedCommandBuilder
 from tests.ti_marl_fixtures import (
     entity_payload,
     entity_specs,
     stuck_sensor_status,
+    typed_interface_payload,
     write_typed_interfaces,
 )
 
@@ -40,12 +49,133 @@ def test_stuck_cause_is_preserved_and_crosses_degraded_to_stale(tmp_path):
         item for item in early.health if item.subject_id.startswith("SENSOR_CHANNEL:building:Building_1:net_power_kw")
     )
     assert early_health.state == HealthState.DEGRADED
+    meter = next(part for part in early.parts_for("Building_1") if part.observation_id == "net_power_kw")
+    assert meter.quality == QualityState.IMPAIRED
+    assert meter.age_seconds == 900
+    assert meter.fault_modes == ("stuck",)
 
     late = tic.compile(
         entity_payload(time_step=8, runtime_status=stuck_sensor_status(duration=8, age=8))
     )
     late_health = next(item for item in late.health if item.subject_id == early_health.subject_id)
     assert late_health.state == HealthState.STALE
+
+
+@pytest.mark.parametrize("successor_session", [None, "other", "same", "other_at_same_port"])
+def test_removed_charger_preserves_open_commitment_without_an_executable_port(tmp_path, successor_session):
+    site = "Building_1"
+    interfaces = write_typed_interfaces(tmp_path / "interfaces")
+    declaration = typed_interface_payload(site)
+    fields = {
+        "connected_ev_required_soc_departure": ("fraction", 0.8),
+        "connected_ev_battery_capacity_kwh": ("kWh", 40.0),
+        "hours_until_departure": ("h", 0.75),
+    }
+    channel = declaration["sensors"]["charger_1"]["channels"]["ev_state"]["observations"]
+    channel.update({name: {"unit": unit, "policy_input": True} for name, (unit, _) in fields.items()})
+    (interfaces / f"{site}.yaml").write_text(yaml.safe_dump(declaration))
+    specs = entity_specs()
+    payload = entity_payload()
+    specs["tables"]["charger"]["features"].extend(fields)
+    payload["tables"]["charger"] = np.column_stack(
+        (payload["tables"]["charger"], [[value for _, value in fields.values()]])
+    )
+    def new_compiler():
+        tic = TypedInterfaceCompiler(contract_version="ti_marl_v1", typed_interfaces_dir=interfaces)
+        tic.attach_entity_specs(specs, seconds_per_time_step=900)
+        return tic
+
+    tic = new_compiler()
+    native_charger = SimpleNamespace(
+        connected_electric_vehicle=object(),
+        charger_simulation=SimpleNamespace(electric_vehicle_session_id=["same"]),
+    )
+    env = SimpleNamespace(
+        topology_mode="dynamic",
+        _topology_service=SimpleNamespace(
+            active_member_ids_at=lambda _step: (site,),
+            active_chargers_at=lambda _step, _site: {"charger_1": native_charger},
+        ),
+    )
+    payload = SimulatorAdapter(env)._with_connected_sessions(payload)
+    active = tic.compile(payload)
+    group = next(group for group in active.groups_for(site) if group.group_type == "ev_session")
+    assert group.enabled
+    observed = {part.observation_id: part for part in active.parts_for(site) if part.sensor_id == "charger_1"}
+    for name in fields:
+        assert name in observed
+        assert observed[name].valid, observed[name]
+    frame = tic.adapter.to_frame(payload)
+    original = next(item for item in frame.entities if item.entity_type == "charger")
+    assert original.connected_ev_session_id == "same"
+    removed = replace(
+        frame, sequence=1, timestamp_seconds=900, topology_version=1,
+        entities=tuple(item for item in frame.entities if item.entity_type != "charger"),
+        samples=tuple(item for item in frame.samples if item.sensor_id != "charger_1"),
+    )
+    snapshot = tic.compile_frame(removed)
+    retired = next(item for item in snapshot.groups_for(site) if item.group_id == group.group_id)
+    assert retired.retired_pending_service
+    assert retired.pending_service_kwh == pytest.approx((0.8 - 0.4) * 40)
+    assert not retired.enabled
+    assert [port.mode for port in retired.ports] == ["IDLE"]
+    bundle = LocalActionBundle(site, (ActionDecision(group.group_id, "CHARGE_EV", 1.0, 0),))
+    assert TypedCommandBuilder().build(snapshot, (bundle,)) == ()
+    codec = CityLearnTypedActionCodec()
+    codec.attach(
+        building_names=(site,), action_names=(("electrical_storage",),),
+        action_space=(SimpleNamespace(low=(-1.0,), high=(1.0,)),),
+    )
+    assert codec.encode(snapshot, (bundle,)) == [[0.0]]
+    assert all(group.group_id not in limit.member_group_ids for limit in snapshot.constraints)
+
+    restarted = new_compiler()
+    restarted.load_checkpoint_state(tic.checkpoint_state())
+    middle_frame = replace(removed, sequence=2, timestamp_seconds=1800)
+    if successor_session is None:
+        middle = restarted.compile_frame(middle_frame).groups_for(site)
+    elif successor_session == "other_at_same_port":
+        replacement = replace(original, connected_ev_session_id="other")
+        restored = replace(
+            frame, sequence=2, timestamp_seconds=1800, topology_version=2,
+            entities=tuple(replacement if item == original else item for item in frame.entities),
+        )
+        middle_snapshot = restarted.compile_frame(restored)
+        middle = middle_snapshot.groups_for(site)
+        pending = [item for item in middle if item.retired_pending_service]
+        assert len(pending) == 1
+        assert pending[0].group_id != group.group_id
+        assert pending[0].pending_service_kwh == retired.pending_service_kwh
+        assert TypedCommandBuilder().build(
+            middle_snapshot, (LocalActionBundle(site, (ActionDecision(pending[0].group_id, "CHARGE_EV", 1.0, 0),)),)
+        ) == ()
+        both = restarted.compile_frame(replace(removed, sequence=2, timestamp_seconds=1801)).groups_for(site)
+        assert sorted(item.pending_service_kwh for item in both if item.retired_pending_service) == pytest.approx([16, 16])
+    else:
+        next_group = replace(
+            group, group_id=f"{site}:charger_2", module_id="charger_2",
+            adapter_target_entity_id=f"{site}/charger_2",
+        )
+        successor = replace(original, entity_id=next_group.adapter_target_entity_id, connected_ev_session_id=successor_session)
+        middle = restarted._keep_pending_chargers(
+            replace(middle_frame, entities=(*middle_frame.entities, successor)), (next_group,), (),
+        )
+        if successor_session == "same":
+            # Identity alone is sufficient to move the last measured obligation.
+            second_removal = restarted._keep_pending_chargers(
+                replace(removed, sequence=2, timestamp_seconds=1801), (), (),
+            )
+            (retired_successor,) = second_removal
+            assert retired_successor.group_id == next_group.group_id
+            assert retired_successor.pending_service_kwh == retired.pending_service_kwh
+    assert (group.group_id in {item.group_id for item in middle}) == (successor_session != "same")
+    due = restarted.compile_frame(replace(removed, sequence=3, timestamp_seconds=2700))
+    if successor_session != "other_at_same_port":
+        assert group.group_id not in {item.group_id for item in due.groups_for(site)}
+    else:
+        assert {item.group_id for item in due.groups_for(site) if item.retired_pending_service} == {group.group_id}
+    tic.reset_runtime_state()
+    assert group.group_id not in {item.group_id for item in tic.compile_frame(removed).groups_for(site)}
 
 
 def test_connection_availability_actuator_and_community_loss_have_distinct_closure(tmp_path):
@@ -122,6 +252,27 @@ def test_connection_availability_actuator_and_community_loss_have_distinct_closu
     assert not storage_2.enabled
     assert any(part.valid for part in snapshot.parts_for("Building_1") if part.semantic_type != "community_signal")
     assert all(not part.valid for part in snapshot.parts_for("Building_1") if part.semantic_type == "community_signal")
+
+
+@pytest.mark.parametrize(("feature", "live"), [("max_charging_power_kw", 11.0), ("min_charging_power_kw", 3.0)])
+def test_stale_charger_rating_cannot_emit_a_normalized_command(tmp_path, feature, live):
+    specs = entity_specs()
+    payload = entity_payload()
+    features = specs["tables"]["charger"]["features"]
+    if feature in features:
+        payload["tables"]["charger"][0, features.index(feature)] = live
+    else:
+        features.append(feature)
+        payload["tables"]["charger"] = np.column_stack((payload["tables"]["charger"], [live]))
+    tic = compiler(tmp_path, specs)
+    snapshot = tic.compile(payload)
+    group = next(group for group in snapshot.groups_for("Building_1") if group.group_type == "ev_session")
+    port = next(port for port in group.ports if port.mode == "CHARGE_EV")
+    assert not port.valid and port.upper_bound == 0.0
+    assert "charger_rating_mismatch" in port.invalid_reasons
+    bundle = LocalActionBundle("Building_1", (ActionDecision(group.group_id, "CHARGE_EV", 1.0, 0),))
+    (command,) = TypedCommandBuilder().build(snapshot, (bundle,))
+    assert command.value == 0.0
 
 
 def test_recovery_hysteresis_prevents_instant_healthy_transition(tmp_path):

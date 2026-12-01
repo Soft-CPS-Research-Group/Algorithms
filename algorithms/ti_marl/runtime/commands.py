@@ -20,7 +20,7 @@ class TypedCommandBuilder:
         for bundle in bundles:
             for decision in bundle.decisions:
                 group = groups.get(decision.group_id)
-                if group is None:
+                if group is None or group.retired_pending_service:
                     continue
                 port = next(
                     (item for item in group.ports if item.mode == decision.mode),

@@ -33,6 +33,11 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
     limits = [c for c in snapshot.constraints if c.owner_agent_id == site and c.active]
     changes, proposed = {}, {}
     for key, group in groups.items():
+        if getattr(group, "retired_pending_service", False):
+            if decisions[key].mode != "IDLE":
+                return None
+            changes[key] = proposed[key] = 0.0
+            continue
         if getattr(group, "output_unconfirmed", False):
             # A reservation uses worst-case watts here; an exact physical
             # reward requires downstream measurement of what happened.

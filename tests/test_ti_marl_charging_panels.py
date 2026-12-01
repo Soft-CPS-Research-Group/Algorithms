@@ -1,6 +1,7 @@
 """Synthetic Chapter 7 comparisons through the public controller and PPO."""
 
 from dataclasses import fields, replace
+from math import asinh, log1p
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,17 +11,27 @@ import torch
 import yaml
 from gymnasium.spaces import Box
 
+from algorithms.comparators.gnn_dt import GNNDT, NODE_TYPES
 from algorithms.comparators.paspo import PASPO
 from algorithms.ti_marl.agent import TIMARL
-from algorithms.ti_marl.contracts.enums import HealthState
+from algorithms.ti_marl.contracts.enums import HealthState, QualityState
 from algorithms.ti_marl.contracts.models import InterfaceSnapshot, LocalConstraint
 from algorithms.ti_marl.learning.prefix_ppo import PrefixStep
-from algorithms.ti_marl.runtime.charging_view import charging_policy_view
+from algorithms.ti_marl.runtime.charging_view import (
+    CHARGER_FIELDS,
+    FAULT_MODES,
+    FORECAST_SOURCE_SIZE,
+    FORECAST_SOURCE_SLOTS,
+    PANEL_FORECAST_SIZE,
+    PANEL_METER_SIZE,
+    charging_policy_view,
+)
 from algorithms.ti_marl.runtime.fixed_allocation import (
+    SLOT_METERS,
     fixed_allocation_domain,
     fixed_allocation_view,
 )
-from algorithms.ti_marl.runtime.forecasts import OperatingSnapshot, SiteOutlook
+from algorithms.ti_marl.runtime.forecasts import ForecastInputs, OperatingSnapshot, SiteOutlook
 from algorithms.ti_marl.runtime.reservation import SiteReservation
 from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
 from tests.test_ti_marl_policy_runtime import agent_config, compile_snapshot
@@ -283,35 +294,139 @@ def test_fixed_idle_battery_cannot_offer_discharge_in_the_continuation(charging_
             assert domain.witness[column] == 0.0
 
 
-def test_restricted_views_offer_only_shared_measurements_and_forecast_presence(charging_site):
+def test_restricted_panels_preserve_shared_meter_and_forecast_metadata(charging_site):
     curve = SiteOutlook(
         SITE,
         ((0.2,) * 97, (2.0,) * 97, (3.0,) * 97),
         ((2,) * 97, (1,) * 97, (0,) + (3,) * 96),
+        issued_at_seconds=0,
+        received_at_seconds=900,
+    )
+    native = replace(
+        charging_site.observation_parts[0], part_id="native-forecast", observation_id="forecast_pv_next_1h",
+        sensor_id="self", sensor_type="building_meter", source_entity_id=SITE,
+        age_seconds=900, fault_modes=("delay",), health=HealthState.DEGRADED, quality=QualityState.IMPAIRED,
     )
     snapshot = replace(
         charging_site,
         outlooks=(curve,),
-        observation_parts=tuple(
-            replace(part, health=HealthState.STALE, estimated=True, age_seconds=1800)
+        clock_seconds=1800,
+        observation_parts=(native, replace(
+            native, part_id="hidden-forecast", use="trace_only", fault_modes=("bias",),
+        ), *(
+            replace(
+                part, health=HealthState.STALE, estimated=True, age_seconds=1800,
+                quality=QualityState.IMPAIRED, fault_modes=("stuck", "noise"),
+            )
             for part in charging_site.observation_parts
-        ),
+        )),
     )
     charger_view = charging_policy_view(snapshot)
     assert all(group.group_type == "ev_session" for group in charger_view.groups_for(SITE))
-    assert {part.sensor_id for part in charger_view.parts_for(SITE)} == {"charger_1", "charger_2"}
     for view in (charger_view, fixed_allocation_view(snapshot)):
-        assert view.outlooks[0].quality == ((1,) * 96, (1,) * 96, (0,) + (1,) * 95)
+        assert view.outlooks[0].quality == ((2,) * 96, (1,) * 96, (0,) + (3,) * 95)
         assert view.outlooks[0].values[2][0] == 0.0
         assert all(len(row) == 96 for row in view.outlooks[0].values)
-        assert all(
-            part.observation_id != "charge_efficiency_at_max_ratio" for part in view.parts_for(SITE)
+        parts = {(part.sensor_id, part.observation_id): part for part in view.parts_for(SITE)}
+        assert ("charger_1", "charge_efficiency_at_max_ratio") not in parts
+        meter = parts["charger_1", "connected_state"]
+        assert (meter.health, meter.quality, meter.estimated, meter.age_seconds) == (
+            HealthState.STALE, QualityState.IMPAIRED, True, 1800,
         )
-        assert all(
-            part.health == HealthState.HEALTHY and not part.estimated and part.age_seconds == 0
-            for part in view.parts_for(SITE)
+        assert meter.fault_modes == ("stuck", "noise")
+        for field in ("quality_impaired", "fault_stuck", "fault_noise"):
+            assert parts["charger_1", f"connected_state__{field}"].values == (1.0,)
+        issue = parts["self", "panel_forecast_issued_at_seconds_age"]
+        assert issue.valid and issue.values == pytest.approx((log1p(1800),))
+        assert parts["self", "panel_forecast_fault_delay"].values == (1.0,)
+        assert parts["self", "panel_forecast_fault_bias"].values == (0.0,)
+        assert parts["self", "panel_forecast_source_2_4_quality"].values == (
+            1 + tuple(QualityState).index(QualityState.IMPAIRED),
         )
+
+    graph, _ = GNNDT._graph(SimpleNamespace(
+        snapshot=snapshot, remaining_target=0.0,
+        codec=SimpleNamespace(_flat_action_name=lambda _kind, target: target),
+    ), SITE, curve)
+    graph_reading = NODE_TYPES + PANEL_METER_SIZE * CHARGER_FIELDS.index("connected_state")
+    group = next(group for group in snapshot.groups_for(SITE) if group.module_id == "charger_1")
+    fixed = PASPO._view(SimpleNamespace(slots=(group.group_id,), modes={group.group_id: "CHARGE_EV"}), snapshot, SITE)
+    fixed_reading = SLOT_METERS.index("connected_state") * PANEL_METER_SIZE
+    expected = [
+        asinh(1.0), 1.0, 1.0, log1p(1800),
+        *(float(state == HealthState.STALE) for state in HealthState),
+        *(float(state == QualityState.IMPAIRED) for state in QualityState),
+        *(float(mode in {"stuck", "noise"}) for mode in FAULT_MODES),
+    ]
+    assert graph.features[1, graph_reading:graph_reading + PANEL_METER_SIZE].tolist() == pytest.approx(expected)
+    assert fixed[fixed_reading:fixed_reading + PANEL_METER_SIZE].tolist() == pytest.approx(expected)
+    assert torch.equal(fixed[-PANEL_FORECAST_SIZE:], graph.features[0, -PANEL_FORECAST_SIZE:])
+    assert fixed[-PANEL_FORECAST_SIZE + 288].item() == 2  # Forecast quality.
+    pv_reading = 576 + FORECAST_SOURCE_SLOTS.index((2, 4)) * FORECAST_SOURCE_SIZE
+    expected_quality = 1 + tuple(QualityState).index(QualityState.IMPAIRED)
+    assert fixed[pv_reading + 5 - PANEL_FORECAST_SIZE].item() == expected_quality
+    assert fixed[-len(FAULT_MODES) + FAULT_MODES.index("delay")].item() == 1
     assert len(snapshot.outlooks[0].values[0]) == 97
+
+
+def test_charging_panels_exclude_unassigned_and_trace_only_forecasts(charging_site):
+    template = replace(
+        charging_site.observation_parts[0], part_id="native-forecast", observation_id="forecast_pv_next_1h",
+        sensor_id="self", sensor_type="building_meter", source_entity_id=SITE,
+        values=(77.0,), age_seconds=900, fault_modes=("delay",),
+    )
+    hidden = (
+        replace(template, part_id="trace", use="trace_only", values=(888.0,), fault_modes=("bias",)),
+        replace(template, part_id="charger", sensor_type="bidirectional_ev_charger", values=(999.0,)),
+        replace(template, part_id="safety", policy_input=False, values=(777.0,)),
+        replace(template, part_id="other-site", source_entity_id="other", values=(888.0,)),
+    )
+    tariff = replace(
+        template, part_id="tariff", scope="community", sensor_type="community_aggregate_service",
+        source_entity_id="district_0", sensor_id="community", observation_id="electricity_pricing",
+        values=(0.24,),
+    )
+    next_tariff = replace(tariff, part_id="next-tariff", observation_id="forecast_price_next_1h", values=(0.46,))
+    district_pv = replace(tariff, part_id="district-pv", observation_id=template.observation_id, values=(991.0,))
+    snapshot = replace(
+        charging_site, observation_parts=(*charging_site.observation_parts, template, *hidden, tariff, next_tariff, district_pv),
+    )
+    fed = ForecastInputs(900).snapshot(snapshot, {}, 1800)
+    for view in (charging_policy_view(fed), fixed_allocation_view(fed)):
+        assert view.outlooks[0].values[2][4] == 77.0
+        assert view.outlooks[0].values[0][0] == 0.24
+        assert view.outlooks[0].values[0][4] == 0.46
+        parts = {part.observation_id: part for part in view.parts_for(SITE)}
+        assert parts["panel_forecast_native_source_age"].values == pytest.approx((log1p(900),))
+        assert parts["panel_forecast_fault_bias"].values == (0.0,)
+    with pytest.raises(ValueError, match="different site"):
+        ForecastInputs(900).snapshot(snapshot, {SITE: {"site": "other"}}, 1800)
+
+
+def test_charger_policy_derives_headroom_from_the_observed_meter(charging_site):
+    reading = replace(
+        charging_site.observation_parts[0], part_id="net-meter", observation_id="net_power_kw",
+        sensor_id="self", sensor_type="building_meter", values=(3.0,),
+    )
+    headroom = replace(reading, part_id="headroom", observation_id="charging_building_headroom_kw", values=(99.0,))
+    rating = LocalConstraint(f"{SITE}:charging_headroom_kw", SITE, "charging_headroom_kw", nameplate_kw=9.0)
+    snapshot = replace(charging_site, constraints=(rating,))
+    for valid, expected in ((True, 6.0), (False, 0.0)):
+        current = replace(snapshot, observation_parts=(replace(
+            reading, valid=valid, health=HealthState.HEALTHY if valid else HealthState.MISSING,
+        ), headroom))
+        view = charging_policy_view(current)
+        input_part = next(part for part in view.parts_for(SITE) if part.part_id == "headroom")
+        assert input_part.valid == valid
+        assert input_part.values == (expected,)
+        fixed_limits = fixed_allocation_view(current).constraints
+        assert bool(fixed_limits) == valid
+        if valid:
+            assert {limit.upper_bound for limit in fixed_limits} == {expected}
+        group = current.groups_for(SITE)[0]
+        vector = PASPO._view(SimpleNamespace(slots=(group.group_id,), modes={group.group_id: "CHARGE_EV"}), current, SITE)
+        offset = len(SLOT_METERS) * PANEL_METER_SIZE
+        assert vector[offset:offset + 2].tolist() == pytest.approx((asinh(expected), float(valid)))
 
 
 def test_fixed_allocation_policy_observes_only_the_binding_cap_per_slot(charging_site):

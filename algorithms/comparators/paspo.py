@@ -13,11 +13,9 @@ from torch.nn import functional as F
 
 from algorithms.agents.baseline_policies import NormalTargetPolicy
 from algorithms.comparators.constructor import MODES
-from algorithms.comparators.hybrid_layout import outlook_vector
 from algorithms.comparators.hybrid_networks import mlp
 from algorithms.comparators.interface import (
     ComparatorInterface,
-    policy_meter_values,
     preparation_artifact,
 )
 from algorithms.configuration.comparators import PASPOSettings
@@ -25,12 +23,20 @@ from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.runtime.atomic import atomic_json
 from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
 from algorithms.ti_marl.learning.operating_reward import operating_reward
+from algorithms.ti_marl.runtime.charging_view import (
+    PANEL_FORECAST_SIZE,
+    PANEL_METER_SIZE,
+    PANEL_OBSERVATION_SCHEMA,
+    forecast_vector,
+    meter_records,
+    meter_vector,
+)
 from algorithms.ti_marl.runtime.fixed_allocation import (
     FIXED_MODES,
     SLOT_LIMITS,
     SLOT_METERS,
     fixed_allocation_domain,
-    slot_limit,
+    slot_limit_reading,
 )
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
 from algorithms.ti_marl.runtime.reservation_solver import (
@@ -124,7 +130,9 @@ def debias_samples(model, ordered, rng, budget):
 class AllocationPolicy(nn.Module):
     def __init__(self, slots):
         super().__init__()
-        inputs = 576 + slots * (2 * (len(SLOT_METERS) + len(SLOT_LIMITS)) + len(FIXED_MODES) + 2)
+        inputs = PANEL_FORECAST_SIZE + slots * (
+            PANEL_METER_SIZE * (len(SLOT_METERS) + len(SLOT_LIMITS)) + len(FIXED_MODES) + 2
+        )
         self.encoder = mlp(inputs, 128, 128)
         self.heads = nn.ModuleList(mlp(128 + 2 * slots + 2, 128, 2) for _ in range(slots))
         self.critic = mlp(inputs, 128, 1)
@@ -290,21 +298,21 @@ class PASPO(ComparatorInterface):
         )
 
     def _view(self, snapshot, site):
-        obs = policy_meter_values(snapshot, site)
+        obs = meter_records(snapshot, site)
         groups = {g.group_id: g for g in snapshot.groups_for(site)}
         values = []
         for key in self.slots:
             group = groups[key]
             row = obs.get(group.module_id, {})
             for field in SLOT_METERS:
-                values.extend((np.arcsinh(row.get(field, 0.0)), float(field in row)))
+                values.extend(meter_vector(row.get(field)))
             for kind in SLOT_LIMITS:
-                bound = slot_limit(snapshot, site, key, kind)
-                values.extend((np.arcsinh(bound) if bound is not None else 0.0, float(bound is not None)))
+                reading = slot_limit_reading(snapshot, site, key, kind, obs.get("self", {}))
+                values.extend(meter_vector(reading))
             values.extend(float(self.modes[key] == mode) for mode in FIXED_MODES)
             values.extend((float(group.enabled), np.arcsinh(group.max_charge_power_kw)))
-        (curve,) = (c for c in snapshot.outlooks if c.site == site)
-        return torch.tensor(np.concatenate((values, outlook_vector(curve))), dtype=torch.float32)
+        curve = next((c for c in snapshot.outlooks if c.site == site), None)
+        return torch.tensor((*values, *forecast_vector(snapshot, site, curve)), dtype=torch.float32)
 
     @torch.no_grad()
     def predict(self, observations, deterministic=None, *, context=None):
@@ -483,6 +491,7 @@ class PASPO(ComparatorInterface):
             {
                 "slots": self.slots,
                 "fixed_modes": self.modes,
+                "observation_schema": PANEL_OBSERVATION_SCHEMA,
                 "policy": self.network.state_dict(),
                 "opt": self.optimizer.state_dict(),
             },
@@ -492,6 +501,8 @@ class PASPO(ComparatorInterface):
 
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if state.get("observation_schema") != PANEL_OBSERVATION_SCHEMA:
+            raise ValueError("PASPO checkpoint observation schema differs")
         if self.slots != state["slots"] or state.get("fixed_modes") != self.modes:
             raise ValueError("PASPO checkpoint fixed-mode inventory differs")
         self.network.load_state_dict(state["policy"])

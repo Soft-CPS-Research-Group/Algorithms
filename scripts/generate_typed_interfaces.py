@@ -305,6 +305,8 @@ def _schema_asset_limits(
     agent_id: str,
     entity_type: str,
     entity_id: str,
+    *,
+    overrides: Mapping[str, Any] | None = None,
 ) -> tuple[float, float, float, float]:
     if not schema:
         return 0.0, 0.0, 0.0, 0.0
@@ -317,6 +319,7 @@ def _schema_asset_limits(
         asset_id = str(entity_id).split("/", 1)[-1]
         charger = dict(dict(building.get("chargers", {}) or {}).get(asset_id, {}) or {})
         attributes = dict(charger.get("attributes", {}) or {})
+        attributes.update(overrides or {})
         nominal = float(attributes.get("nominal_power", 0.0) or 0.0)
         return (
             float(attributes.get("min_charging_power", 0.0) or 0.0),
@@ -731,6 +734,7 @@ def augment_dynamic_assets(
                     source_agent,
                     entity_type,
                     source_asset,
+                    overrides=event.get("overrides"),
                 )
                 interface["actuators"][sensor_id] = _actuator(
                     sensor_id,

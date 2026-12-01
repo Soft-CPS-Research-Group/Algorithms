@@ -193,6 +193,12 @@ def _measured_ev_request(values, tolerance):
 
 
 def _profiles(group, values, dt, tolerance, diagnostics):
+    if getattr(group, "retired_pending_service", False):
+        return Equipment(
+            group.group_id, (PowerMode("IDLE", 0, 0.0, 0.0, 0.0),),
+            unconfirmed_service=True, unconfirmed_service_reason="retired_charger_pending",
+            measured_request=group.pending_service_kwh,
+        )
     physics = dict(group.reservation_profile)
     charge = group.max_charge_power_kw
     discharge = group.max_discharge_power_kw
@@ -474,7 +480,8 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
                 )
             previous = 0.0
             for group in groups:
-                if group.group_id not in coeff or group.group_type == "deferrable":
+                if (group.group_id not in coeff or group.group_type == "deferrable"
+                        or getattr(group, "retired_pending_service", False)):
                     continue
                 power = by_sensor.get(group.module_id, {}).get("last_applied_power_kw")
                 if power is None and group.output_unconfirmed:

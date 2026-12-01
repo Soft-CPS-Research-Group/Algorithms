@@ -152,6 +152,9 @@ class TypedController(BaseAgent):
             self._comparison_settings = comparison.model_dump(
                 include={"fixed_allocation_modes", "charger_only_local_rule"}, exclude_none=True
             )
+            from algorithms.ti_marl.runtime.charging_view import PANEL_OBSERVATION_SCHEMA
+
+            self._comparison_settings["comparison_observation_schema"] = PANEL_OBSERVATION_SCHEMA
         if self.thesis_method:
             from algorithms.ti_marl.learning.prefix_ppo import PrefixPPO
             from algorithms.ti_marl.policy.joint import JointActor, PrefixCritic

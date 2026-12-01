@@ -25,8 +25,8 @@ class SimulatorAdapter:
     def reset(self, **kwargs: Any) -> tuple[Any, Mapping[str, Any]]:
         value = self.env.reset(**kwargs)
         if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], Mapping):
-            return value
-        return value, {}
+            return self._with_connected_sessions(value[0]), value[1]
+        return self._with_connected_sessions(value), {}
 
     def step(self, actions: Any) -> SimulatorStep:
         value = self.env.step(actions)
@@ -47,8 +47,30 @@ class SimulatorAdapter:
         if duration is not None and (not np.isfinite(duration) or duration <= 0):
             raise ValueError("Simulator step duration_seconds must be finite and positive")
         return SimulatorStep(
-            observations, rewards, bool(terminated), bool(truncated), info, duration
+            self._with_connected_sessions(observations),
+            rewards, bool(terminated), bool(truncated), info, duration,
         )
+
+    def _with_connected_sessions(self, observations):
+        """Attach current SoftCPS session identities for the typed service ledger."""
+        env = getattr(self.env, "unwrapped", self.env)
+        if not isinstance(observations, Mapping) or getattr(env, "topology_mode", None) != "dynamic":
+            return observations
+        meta = observations.get("meta", {})
+        topology = getattr(env, "_topology_service", None)
+        step = meta.get("time_step")
+        if step is None or topology is None or "runtime_status" not in meta:
+            return observations
+        sessions = {}
+        for site in topology.active_member_ids_at(step):
+            for name, charger in topology.active_chargers_at(step, site).items():
+                if charger.connected_electric_vehicle is None:
+                    continue
+                history = getattr(charger.charger_simulation, "electric_vehicle_session_id", None)
+                session = history[step] if history is not None and 0 <= step < len(history) else None
+                if isinstance(session, str) and session.strip() and session.strip().lower() != "nan":
+                    sessions[f"{site}/{name}"] = session.strip()
+        return {**observations, "meta": {**meta, "algorithms_connected_ev_sessions": sessions}}
 
     def close(self) -> None:
         close = getattr(self.env, "close", None)

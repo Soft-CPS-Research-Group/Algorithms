@@ -2,9 +2,15 @@
 
 from dataclasses import replace
 
-from algorithms.ti_marl.contracts.models import LocalConstraint
+from algorithms.ti_marl.contracts.enums import HealthState
+from algorithms.ti_marl.contracts.models import LocalConstraint, ObservationPart
 from algorithms.ti_marl.contracts.profile_registry import ACTION_PROFILES
-from algorithms.ti_marl.runtime.charging_view import visible_meter, visible_outlooks
+from algorithms.ti_marl.runtime.charging_view import (
+    forecast_metadata_parts,
+    meter_parts,
+    meter_records,
+    visible_outlooks,
+)
 from algorithms.ti_marl.runtime.reservation import SiteReservation
 from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs
 
@@ -22,16 +28,30 @@ SLOT_LIMITS = ("charging_headroom_kw", "charging_phase_headroom_kw", "group_impo
 FIXED_MODES = ("IDLE", "START", "CHARGE_EV")
 
 
-def slot_limit(snapshot, site, key, kind):
-    return min(
-        (
-            limit.upper_bound for limit in snapshot.constraints
-            if limit.active and limit.owner_agent_id == site and limit.constraint_type == kind
-            and limit.upper_bound is not None
-            and (not limit.member_group_ids or key in limit.member_group_ids)
-        ),
-        default=None,
-    )
+def slot_limit_reading(snapshot, site, key, kind, site_meters):
+    observed = []
+    missing = []
+    for limit in snapshot.constraints:
+        if not (limit.active and limit.owner_agent_id == site and limit.constraint_type == kind
+                and (not limit.member_group_ids or key in limit.member_group_ids)):
+            continue
+        if kind == "group_import_limit_kw":
+            if limit.upper_bound is not None:
+                observed.append((limit.upper_bound, limit.upper_bound))
+            continue
+        field = (
+            "charging_building_headroom_kw" if kind == "charging_headroom_kw"
+            else limit.constraint_id.split(":", 1)[-1]
+        )
+        reading = site_meters.get(field)
+        if reading is None or not reading.valid:
+            missing.append(reading)
+        else:
+            observed.append((reading.values[0], reading))
+    if missing:
+        return next((part for part in missing if part is not None), None)
+    if observed:
+        return min(observed, key=lambda entry: entry[0])[1]
 
 
 def fixed_allocation_domain(snapshot, site, modes, *, tolerance_soc, reserve_programmes, budget):
@@ -68,28 +88,58 @@ def fixed_allocation_domain(snapshot, site, modes, *, tolerance_soc, reserve_pro
 def fixed_allocation_view(snapshot):
     """Keep the policy inputs of the charging comparison separate from solver evidence."""
     modules = {(group.owner_agent_id, group.module_id) for group in snapshot.action_groups}
+    sensor_types = {
+        (part.owner_agent_id, part.sensor_id): part.sensor_type for part in snapshot.observation_parts
+    }
+    equipment_facts = tuple(
+        ObservationPart(
+            part_id=f"{group.group_id}:allocation.{field}", owner_agent_id=group.owner_agent_id,
+            source_entity_id=group.adapter_target_entity_id or group.module_id,
+            semantic_type="ev_capability", feature_names=(field,), values=(value,),
+            health=HealthState.HEALTHY, sensor_id=group.module_id,
+            sensor_type=sensor_types.get((group.owner_agent_id, group.module_id), "unknown_sensor"),
+            channel_id="capability", observation_id=field,
+        )
+        for group in snapshot.action_groups
+        for field, value in (("slot_enabled", float(group.enabled)), ("slot_rated_charge_kw", group.max_charge_power_kw))
+    )
     constraints = []
+    limit_parts = []
+    site_meters = {site: meter_records(snapshot, site).get("self", {}) for site in snapshot.agent_ids}
     for group in snapshot.action_groups:
         for kind in SLOT_LIMITS:
-            upper = slot_limit(snapshot, group.owner_agent_id, group.group_id, kind)
+            owner = group.owner_agent_id
+            reading = slot_limit_reading(snapshot, owner, group.group_id, kind, site_meters[owner])
+            upper = reading
+            if isinstance(reading, ObservationPart):
+                upper = reading.values[0] if reading.valid else None
+                limit_parts.append(replace(
+                    reading, part_id=f"{group.group_id}:allocation.{kind}",
+                    feature_names=(kind,), observation_id=kind, sensor_id=group.module_id,
+                    sensor_type=sensor_types.get((owner, group.module_id), "unknown_sensor"),
+                ))
             if upper is not None:
                 constraints.append(LocalConstraint(
                     f"{group.group_id}:{kind}", group.owner_agent_id, kind,
                     upper_bound=upper, member_group_ids=(group.group_id,),
                 ))
+    equipment_readings = tuple(
+        part
+        for part in snapshot.observation_parts
+        if (part.owner_agent_id, part.sensor_id) in modules
+        and part.observation_id in SLOT_METERS
+        and part.policy_input
+        and part.use != "trace_only"
+        and len(part.values) == 1
+    )
     changes = {
         "action_groups": tuple(
             replace(group, max_discharge_power_kw=0.0, activation_power_kw=0.0)
             for group in snapshot.action_groups
         ),
         "agent_metadata": (),
-        "observation_parts": tuple(
-            visible_meter(part)
-            for part in snapshot.observation_parts
-            if (part.owner_agent_id, part.sensor_id) in modules
-            and part.observation_id in SLOT_METERS
-            and part.policy_input
-            and len(part.values) == 1
+        "observation_parts": equipment_facts + tuple(forecast_metadata_parts(snapshot)) + tuple(
+            meter_parts((*limit_parts, *equipment_readings))
         ),
         "constraints": tuple(constraints),
     }

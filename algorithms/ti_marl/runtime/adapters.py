@@ -223,13 +223,17 @@ class SimulatorAdapter:
         table_specs = self.entity_specs.get("tables", {})
         tables = payload.get("tables", {})
         edges = payload.get("edges", {})
+        sessions = payload.get("meta", {}).get("algorithms_connected_ev_sessions", {})
         ev_ids = table_specs.get("ev", {}).get("ids", ())
         ev_links = ("charger_to_ev_connected", "charger_to_ev_incoming")
         related_by_charger: Dict[int, set[str]] = {}
+        connected_by_charger: Dict[int, str] = {}
         for relation in ev_links:
             for charger, ev in self._active_edges(edges, relation):
                 if 0 <= ev < len(ev_ids):
                     related_by_charger.setdefault(charger, set()).add(str(ev_ids[ev]))
+                    if relation == "charger_to_ev_connected":
+                        connected_by_charger[charger] = str(ev_ids[ev])
         has_ev_links = any(relation in edges for relation in ev_links)
         result = []
         lookup: Dict[Tuple[str, str], int] = {}
@@ -262,6 +266,11 @@ class SimulatorAdapter:
                             tuple(sorted(related_by_charger.get(row, ())))
                             if entity_type == "charger" and has_ev_links else None
                         ),
+                        connected_ev_id=connected_by_charger.get(row) if entity_type == "charger" else None,
+                        connected_ev_session_id=(
+                            sessions.get(entity_id)
+                            if entity_type == "charger" and row in connected_by_charger else None
+                        ),
                     )
                 )
         return tuple(sorted(result, key=lambda item: (item.entity_type, item.entity_id))), lookup
@@ -292,6 +301,9 @@ class SimulatorAdapter:
         result = []
         for agent_id in active_agents:
             interface = self.registry.for_agent(agent_id)
+            site_communication = tuple(
+                item for item in communication_evidence if item.agent_id in (None, agent_id)
+            )
             for sensor in interface.sensors:
                 entity_type = SENSOR_ENTITY_TYPES[sensor.sensor_type]
                 if sensor.scope == "community":
@@ -332,7 +344,7 @@ class SimulatorAdapter:
                         observation.channel_id,
                         sensor.scope,
                         evidence_by_target,
-                        communication_evidence,
+                        site_communication,
                     )
                     result.append(
                         TypedObservationSample(
@@ -819,6 +831,8 @@ class MappingTelemetryAdapter:
                     tuple(str(item) for item in row["related_entity_ids"])
                     if row.get("related_entity_ids") is not None else None
                 ),
+                connected_ev_id=row.get("connected_ev_id"),
+                connected_ev_session_id=row.get("connected_ev_session_id"),
             )
             for row in payload.get("entities", [])
         )
