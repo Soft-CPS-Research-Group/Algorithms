@@ -150,7 +150,7 @@ class IQLDataset(Dataset):
         n = self._obs.shape[0]
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}")
-        idx = torch.randint(0, n, (int(batch_size),), generator=generator)
+        idx = torch.randint(0, n, (int(batch_size),), generator=generator, device=self._obs.device)
         return (
             self._obs[idx],
             self._act[idx],

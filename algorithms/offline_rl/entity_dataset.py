@@ -184,29 +184,30 @@ def _discover_group_cols_from_schema(
     action_dim: int,
     building_id: Optional[str] = None,
 ) -> Tuple[List[str], List[str]]:
-    """Identify the named cohort even when its members are in later row groups."""
+    """Collect named channels across the cohort, including sparse later batches."""
+    obs_cols, act_cols = set(), set()
     for path in parquet_files:
-        parquet = pq.ParquetFile(path)
-        columns = parquet.schema_arrow.names
-        features = sorted(c for c in columns if c.startswith(OBS_PREFIX))
-        actions = sorted(c for c in columns if c.startswith(ACTION_PREFIX))
-        for index in range(parquet.num_row_groups):
-            keys = ["obs_dim", "action_dim"] + (["building_id"] if building_id is not None else [])
-            dims = parquet.read_row_group(index, columns=keys).to_pandas()
-            matching = (dims["obs_dim"] == obs_dim) & (dims["action_dim"] == action_dim)
-            if building_id is not None:
-                matching &= dims["building_id"].eq(building_id)
-            if not matching.any():
+        dataset = arrow_dataset.dataset(path, format="parquet")
+        columns = [c for c in dataset.schema.names if c.startswith((OBS_PREFIX, ACTION_PREFIX))]
+        selection = (arrow_dataset.field("obs_dim") == obs_dim) & (
+            arrow_dataset.field("action_dim") == action_dim
+        )
+        if building_id is not None:
+            selection &= arrow_dataset.field("building_id") == building_id
+        for batch in dataset.to_batches(
+            columns=columns, filter=selection, batch_size=4096,
+            batch_readahead=1, fragment_readahead=1,
+        ):
+            if not batch.num_rows:
                 continue
-            frame = parquet.read_row_group(index, columns=features + actions).to_pandas()
-            present = frame.loc[matching].notna().any()
-            obs_cols = [col for col in features if present[col]]
-            act_cols = [col for col in actions if present[col]]
-            if len(obs_cols) == obs_dim and len(act_cols) == action_dim:
-                return obs_cols, act_cols
+            present = batch.to_pandas().notna().any()
+            obs_cols.update(c for c in columns if c.startswith(OBS_PREFIX) and present[c])
+            act_cols.update(c for c in columns if c.startswith(ACTION_PREFIX) and present[c])
             if len(obs_cols) > obs_dim or len(act_cols) > action_dim:
                 raise ValueError(f"Conflicting named layouts for cohort ({obs_dim}, {action_dim}) in {path}")
-    raise ValueError(f"No rows with a complete layout for group (obs_dim={obs_dim}, action_dim={action_dim})")
+    if len(obs_cols) != obs_dim or len(act_cols) != action_dim:
+        raise ValueError(f"No rows with a complete layout for group (obs_dim={obs_dim}, action_dim={action_dim})")
+    return sorted(obs_cols), sorted(act_cols)
 
 
 CohortSplit = Tuple[EntityOfflineDataset, EntityOfflineDataset, AgentGroupSpec, ObservationStandardiser]
