@@ -14,9 +14,17 @@ METERS = {
 
 
 def capture(unit):
+    state = capture_runtime(unit, unit._attachment["metadata"]["building_names"])
+    state["initial_population"] = (
+        unit.initial_population if hasattr(unit.settings, "reference_sites") else None
+    )
+    return state
+
+
+def capture_runtime(unit, sites):
     forecast = unit.forecasts
     by_site = {}
-    for site in unit._attachment["metadata"]["building_names"]:
+    for site in sites:
         item = {
             "load": {block: rows[site] for block, rows in forecast.history.items() if site in rows},
             "meters": {},
@@ -32,10 +40,6 @@ def capture(unit):
                 item["passive_kw"][name] = last[site]
         by_site[site] = encode(item)
     return {
-        # Only reward-normalised policies consume the population at episode start.
-        "initial_population": unit.initial_population
-        if hasattr(unit.settings, "reference_sites")
-        else None,
         "last_timestamp": forecast.last_timestamp,
         "sites": by_site,
         "compiler": encode(unit.compiler.checkpoint_state()),
@@ -43,15 +47,19 @@ def capture(unit):
 
 
 def restore(unit, state, sites):
-    forecast = unit.forecasts
-    if set(state["sites"]) != set(sites):
-        raise ValueError("Meter history belongs to a different building inventory")
     population = state["initial_population"]
     if population is not None:
         expected = unit.settings.reference_sites
         if type(population) is not int or population < 1 or expected not in (None, population):
             raise ValueError("Invalid episode reference population")
         unit.initial_population = population
+    restore_runtime(unit, state, sites)
+
+
+def restore_runtime(unit, state, sites):
+    forecast = unit.forecasts
+    if set(state["sites"]) != set(sites):
+        raise ValueError("Meter history belongs to a different building inventory")
     forecast.last_timestamp = state["last_timestamp"]
     for site, packed in state["sites"].items():
         item = decode(packed)

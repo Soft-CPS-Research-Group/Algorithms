@@ -274,3 +274,22 @@ def test_replay_checks_equipment_source_for_bound_observation(tmp_path):
         policy.decide(frames[0])
     reading["source_entity_id"] = "ess-01"
     assert policy.decide(frames[0])
+
+
+def test_resumed_actor_matches_uninterrupted_decisions(tmp_path):
+    path, frames, expected = make_sequence(tmp_path)
+    manifest = json.loads(path.read_text())
+    running = BoundSitePolicy(path.parent, manifest)
+    for frame in frames[:2]:
+        running.decide(frame)
+    state = json.loads(json.dumps(running.checkpoint_before(2), allow_nan=False))
+    resumed = BoundSitePolicy(path.parent, manifest)
+    with pytest.raises(ValueError):
+        resumed.restore_before(3, state)
+    resumed.restore_before(2, state)
+    for frame, reference in zip(frames[2:], expected[2:]):
+        # A missing forecast makes previously measured load relevant after recovery.
+        frame = {**frame, "forecasts": None}
+        left = running.decide(frame)
+        assert resumed.decide(frame) == left
+        assert len(left) == len(reference)

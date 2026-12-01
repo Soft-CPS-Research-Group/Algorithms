@@ -225,6 +225,34 @@ class BoundSitePolicy:
             device="cpu" if preparing or execution["device"] == "cpu" else "cuda",
         )
 
+    def checkpoint_before(self, sequence):
+        from algorithms.export.entity_history import capture_runtime
+
+        last = self.policy.last
+        if last is None or last[0] + 1 != sequence:
+            raise ValueError("Checkpoint does not precede the requested interval")
+        return {
+            "version": 1,
+            "site": self.site,
+            "last": list(last),
+            "runtime": capture_runtime(self.policy, [self.agent]),
+        }
+
+    def restore_before(self, sequence, state):
+        from algorithms.export.entity_history import restore_runtime
+
+        last_sequence, timestamp = state["last"]
+        if (
+            self.policy.last is not None
+            or state["version"] != 1
+            or state["site"] != self.site
+            or last_sequence + 1 != sequence
+            or state["runtime"]["last_timestamp"] != timestamp
+        ):
+            raise ValueError("Checkpoint does not match the fresh site policy and interval")
+        restore_runtime(self.policy, state["runtime"], [self.agent])
+        self.policy.last = (last_sequence, timestamp)
+
     def decide(self, message):
         if message["site_id"] != self.site:
             raise ValueError("Decision belongs to a different installation")
