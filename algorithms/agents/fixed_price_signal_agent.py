@@ -20,8 +20,11 @@ class FixedPriceSignalAgent(BaseAgent):
 
     _use_raw_observations: bool = True
 
+    deterministic_numpy_policy = True
+
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__()
+        self._config = config
         self.use_raw_observations = True
         hyperparameters = config.get("algorithm", {}).get("hyperparameters") or {}
         self.multiplier = float(hyperparameters.get("multiplier", 1.0))

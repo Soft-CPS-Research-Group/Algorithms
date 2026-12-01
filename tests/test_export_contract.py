@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
 from algorithms.configuration.common import SimulatorExportConfig
 from algorithms.export.portable import confined_path, decode, encode, read_json
@@ -141,11 +142,11 @@ def test_inconsistent_manifest_semantics_are_rejected(change):
         validate_bundle_contract(manifest, root)
 
 
-def test_known_research_export_is_rejected_during_lightweight_validation(tmp_path):
+def test_known_research_export_is_rejected_during_lightweight_validation():
     from algorithms.configuration.project import validate_config
-    from tests.e2e.test_common_job_profiles import config_for
 
-    config = config_for("TIMARL", tmp_path)
+    template = Path(__file__).parents[1] / "configs/templates/rl/ti_marl_core30.yaml"
+    config = yaml.safe_load(template.read_text())
     config["outputs"] = {"model_artifacts": "bundle"}
     config["bundle"] = {"require_deployable": True}
     with pytest.raises(ValueError, match="specialised export runtime"):

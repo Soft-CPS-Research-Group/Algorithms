@@ -188,7 +188,9 @@ def _requested_measurement(building, devices, limits, seconds):
     ops = building._ops_service
     total, phases = ops._estimate_non_controllable_base_power()
     for device in devices.values():
-        power = device["electrical_request_kw"]
+        # Compare what the controller asked for with the connection limit.
+        # The device may subsequently reject even a physically significant request.
+        power = device["intent_kw"]
         total += power
         for phase, power_kw in ops._split_power_by_connection(power, device["phase"]).items():
             phases[phase] += power_kw
@@ -594,5 +596,9 @@ class RequestedActionAudit:
             periods[period] = result
         atomic_json(
             self.path.with_suffix(".summary.json"),
-            {"tolerance_kw": TOLERANCE_KW, "periods": periods},
+            {
+                "tolerance_kw": TOLERANCE_KW,
+                "requested_power_basis": "controller_intent_before_equipment_limits",
+                "periods": periods,
+            },
         )

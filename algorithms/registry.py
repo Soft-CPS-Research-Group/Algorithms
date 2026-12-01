@@ -231,6 +231,8 @@ def build_execution_unit(config: Dict[str, Any]) -> ExecutionUnit:
         view.setdefault("training", {})["seed"] = seed
         with seeded(seed):
             unit = agent_cls(config=view)
+        if not hasattr(unit, "config") and not hasattr(unit, "_config"):
+            unit._config = view
         unit.random_streams = RandomStreams(seed)
         unit.runtime_identity = {"stage": stage_index, "member": member_index, "seed": seed}
         return unit

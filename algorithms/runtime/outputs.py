@@ -44,7 +44,10 @@ def finalize_outputs(
         if export_cfg.get("export_kpis_on_episode_end", False)
         else "not_collected"
     )
-    if kpi_source == "simulator_export":
+    if scorecard.get("scoring_window"):
+        kpi_source = "comparison_week"
+        logger.info("Weekly KPIs use the scored settlement intervals in comparison-week.json.")
+    elif kpi_source == "simulator_export":
         logger.info("KPI extraction delegated to simulator export files.")
     else:
         logger.info(

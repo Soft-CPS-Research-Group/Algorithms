@@ -61,6 +61,15 @@ def _validation_identity(controller, count, seconds):
     if not path.is_file():
         return fields
     inputs = json.loads(path.read_text(encoding="utf-8"))
+    if inputs.get("version") == "algorithms.community_inputs.v1":
+        active = controller.community_episode
+        entries = [item for item in inputs["episodes"] if item["calendar_episode"] == active.index]
+        if len(entries) != 1 or entries[0]["input_identity"] != active.metadata["input_identity"]:
+            raise ValueError("Missing or inconsistent input record for the evaluated community")
+        entry = entries[0]
+        inputs = json.loads((path.parent / entry["report"]).read_text(encoding="utf-8"))
+        if inputs["identity_sha256"] != active.metadata["input_identity"]:
+            raise ValueError("Validation input report differs from the active community")
     digest = dataset_digest(inputs)
     window = controller.evaluated_policy["window"]
     start, end = window

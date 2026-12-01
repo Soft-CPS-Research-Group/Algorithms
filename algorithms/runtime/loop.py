@@ -18,6 +18,39 @@ if TYPE_CHECKING:
     from algorithms.runtime.controller import SimulationController
 
 
+class RewardStatistics:
+    """Online, position-wise statistics for variable-width reward vectors."""
+
+    def __init__(self):
+        self.sums = np.zeros(0)
+        self.counts = np.zeros(0, dtype=np.int64)
+        self.minima = np.zeros(0)
+        self.maxima = np.zeros(0)
+
+    def observe(self, rewards):
+        values = np.asarray(rewards, dtype=np.float64).reshape(-1)
+        n = len(values)
+        extra = n - len(self.counts)
+        if extra > 0:
+            self.sums = np.pad(self.sums, (0, extra))
+            self.counts = np.pad(self.counts, (0, extra))
+            self.minima = np.pad(self.minima, (0, extra), constant_values=np.inf)
+            self.maxima = np.pad(self.maxima, (0, extra), constant_values=-np.inf)
+        valid = ~np.isnan(values)
+        self.counts[:n] += valid
+        np.add(self.sums[:n], values, where=valid, out=self.sums[:n])
+        np.fmin(self.minima[:n], values, out=self.minima[:n])
+        np.fmax(self.maxima[:n], values, out=self.maxima[:n])
+
+    def summary(self):
+        return {
+            "sum": self.sums,
+            "mean": self.sums / np.maximum(self.counts, 1),
+            "min": np.where(self.counts, self.minima, 0.0),
+            "max": np.where(self.counts, self.maxima, 0.0),
+        }
+
+
 def run_episodes(
     self: "SimulationController",
     episodes=None,
@@ -40,7 +73,7 @@ def run_episodes(
         self._episode_execution_history = []
     self.learning_step = getattr(self, "learning_step", 0)
 
-    total_rewards_across_episodes = []  # To track overall reward trends
+    overall_rewards = RewardStatistics()
     tracking = self.config.get("tracking", {})
     progress_log_interval = tracking.get("log_progress_interval_seconds", 60.0)
     audit_settings = tracking.get("action_audit")
@@ -217,7 +250,8 @@ def run_episodes(
         terminated = False
         truncated = False
         time_step = comparison.start if comparison else 0
-        rewards_list = []  # Stores rewards per step
+        episode_rewards = RewardStatistics()
+        last_rewards = None
 
         while not (terminated or truncated):
             step_start_time = time.perf_counter()
@@ -487,7 +521,8 @@ def run_episodes(
                 global_step_total=global_step_total,
                 rewards=rewards,
             )
-            rewards_list.append(rewards)
+            episode_rewards.observe(rewards)
+            last_rewards = rewards
 
             topology_transition_recorded = False
             if self._topology_changed_during_step:
@@ -892,7 +927,6 @@ def run_episodes(
         on_episode_end = getattr(self.model, "on_episode_end", None)
         if callable(on_episode_end):
             episode_boundary_step = max(time_step - 1, 0)
-            last_rewards = rewards_list[-1] if rewards_list else None
             self._write_phase_progress(
                 phase="model_episode_end_start",
                 episode=episode,
@@ -959,7 +993,6 @@ def run_episodes(
                     self.global_step,
                 )
 
-        last_rewards = rewards_list[-1] if rewards_list else None
         self._write_phase_progress(
             phase="episode_export_start",
             episode=episode,
@@ -1001,7 +1034,7 @@ def run_episodes(
                 episode=episode,
                 step=time_step - 1,
                 global_step=self.global_step,
-                rewards=rewards_list[-1],
+                rewards=last_rewards,
                 episode_total=episodes,
                 step_total=episode_step_total,
                 global_step_total=global_step_total,
@@ -1012,55 +1045,8 @@ def run_episodes(
                 },
             )
 
-        # Compute rewards statistics for this episode
-        reward_vectors = [
-            np.asarray(step_rewards, dtype=np.float64).reshape(-1) for step_rewards in rewards_list
-        ]
-        if len(reward_vectors) == 0:
-            rewards_array = np.zeros((0, 0), dtype=np.float64)
-        else:
-            max_agents = max(vector.shape[0] for vector in reward_vectors)
-            rewards_array = np.full((len(reward_vectors), max_agents), np.nan, dtype=np.float64)
-            for row, vector in enumerate(reward_vectors):
-                rewards_array[row, : vector.shape[0]] = vector
-
-        if rewards_array.size == 0:
-            rewards_summary = {
-                "sum": np.array([], dtype=np.float64),
-                "mean": np.array([], dtype=np.float64),
-                "min": np.array([], dtype=np.float64),
-                "max": np.array([], dtype=np.float64),
-            }
-        else:
-            valid_mask = ~np.isnan(rewards_array)
-            valid_counts = valid_mask.sum(axis=0)
-            sums = np.nansum(rewards_array, axis=0)
-            means = np.divide(
-                sums, np.maximum(valid_counts, 1), where=np.maximum(valid_counts, 1) > 0
-            )
-            mins = np.array(
-                [
-                    np.nanmin(rewards_array[:, i]) if valid_counts[i] > 0 else 0.0
-                    for i in range(rewards_array.shape[1])
-                ],
-                dtype=np.float64,
-            )
-            maxs = np.array(
-                [
-                    np.nanmax(rewards_array[:, i]) if valid_counts[i] > 0 else 0.0
-                    for i in range(rewards_array.shape[1])
-                ],
-                dtype=np.float64,
-            )
-            rewards_summary = {
-                "sum": sums,
-                "mean": means,
-                "min": mins,
-                "max": maxs,
-            }
-
-        # Store rewards for global tracking
-        total_rewards_across_episodes.append(rewards_summary["sum"])
+        rewards_summary = episode_rewards.summary()
+        overall_rewards.observe(rewards_summary["sum"])
 
         # Log episode statistics
         episode_metrics = score.finish(self, episode) if score is not None else {}
@@ -1086,53 +1072,7 @@ def run_episodes(
             episode_duration,
         )
 
-    # Aggregate rewards across episodes
-    if len(total_rewards_across_episodes) == 0:
-        total_rewards_matrix = np.zeros((0, 0), dtype=np.float64)
-    else:
-        max_agents = max(
-            np.asarray(values).reshape(-1).shape[0] for values in total_rewards_across_episodes
-        )
-        total_rewards_matrix = np.full(
-            (len(total_rewards_across_episodes), max_agents), np.nan, dtype=np.float64
-        )
-        for row, values in enumerate(total_rewards_across_episodes):
-            vector = np.asarray(values, dtype=np.float64).reshape(-1)
-            total_rewards_matrix[row, : vector.shape[0]] = vector
-
-    # Compute overall statistics across episodes
-    if total_rewards_matrix.size == 0:
-        overall_rewards_summary = {
-            "sum": np.array([], dtype=np.float64),
-            "mean": np.array([], dtype=np.float64),
-            "min": np.array([], dtype=np.float64),
-            "max": np.array([], dtype=np.float64),
-        }
-    else:
-        valid_mask = ~np.isnan(total_rewards_matrix)
-        valid_counts = valid_mask.sum(axis=0)
-        sums = np.nansum(total_rewards_matrix, axis=0)
-        means = np.divide(sums, np.maximum(valid_counts, 1), where=np.maximum(valid_counts, 1) > 0)
-        mins = np.array(
-            [
-                np.nanmin(total_rewards_matrix[:, i]) if valid_counts[i] > 0 else 0.0
-                for i in range(total_rewards_matrix.shape[1])
-            ],
-            dtype=np.float64,
-        )
-        maxs = np.array(
-            [
-                np.nanmax(total_rewards_matrix[:, i]) if valid_counts[i] > 0 else 0.0
-                for i in range(total_rewards_matrix.shape[1])
-            ],
-            dtype=np.float64,
-        )
-        overall_rewards_summary = {
-            "sum": sums,
-            "mean": means,
-            "min": mins,
-            "max": maxs,
-        }
+    overall_rewards_summary = overall_rewards.summary()
 
     # Log overall statistics
     overall_metrics = {}

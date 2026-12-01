@@ -66,6 +66,15 @@ def policy_digest(unit):
 
     digest = hashlib.sha256()
     digest.update(type(unit).__name__.encode())
+    from algorithms.pipeline import Ensemble, Pipeline
+
+    if isinstance(unit, (Pipeline, Ensemble)):
+        children = unit.stages if isinstance(unit, Pipeline) else unit.agents
+        identities = [policy_digest(child) for child in children]
+        if None in identities:
+            return None
+        digest.update(json.dumps(identities).encode())
+        return digest.hexdigest()
     # Some inventory-dependent actors can load weights before their modules
     # exist. The supplied names, bindings and tensors must be identical after
     # the first observation materialises the selected policy.
@@ -83,9 +92,15 @@ def policy_digest(unit):
         return digest.hexdigest()
     digest.update(
         json.dumps(
-            getattr(unit, "config", {}).get("algorithm", {}), sort_keys=True, default=str
+            getattr(unit, "config", getattr(unit, "_config", {})).get("algorithm", {}),
+            sort_keys=True,
+            default=str,
         ).encode()
     )
+    schedule_hash = getattr(unit, "schedule_sha256", None)
+    if schedule_hash:
+        # A mounted oracle schedule can change without changing its path.
+        digest.update(schedule_hash.encode())
     seen = set()
     for module in model_modules(unit):
         for name, tensor in list(module.named_parameters(recurse=False)) + list(

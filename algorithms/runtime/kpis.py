@@ -1,6 +1,7 @@
 """Versioned final-evaluation scorecard, separate from simulator diagnostic CSVs."""
 
 import csv
+import json
 import math
 from importlib.metadata import PackageNotFoundError, version
 
@@ -96,10 +97,51 @@ def write_scorecard(context, wrapper):
     )
     requested = export.get("export_kpis_on_episode_end", True)
     reason = "not_requested" if not requested else "no_final_evaluation" if not evaluated else None
-    if requested and evaluated and len(candidates) != 1:
+    week = (context.config.get("evaluation") or {}).get("comparison_week")
+    if not week and requested and evaluated and len(candidates) != 1:
         raise ValueError(f"Expected exactly one final KPI export, found {len(candidates)}")
     records, sources = [], []
-    if reason is None:
+    scoring_window = None
+    if week and reason is None:
+        from algorithms.runtime.comparison_week import STEPS_PER_DAY, WEEK
+
+        path = paths["results_dir"] / "comparison-week.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        start = week["start_time_step"]
+        if (
+            report["schema"] != "comparison-week-v2"
+            or report["start_time_step"] != start
+            or report["scored_steps"] != WEEK
+            or report["continuation_steps"] != STEPS_PER_DAY
+            or report["controller"] != context.config["pipeline"][0]["algorithm"]
+        ):
+            raise ValueError("Weekly KPI report differs from the evaluated job")
+        scoring_window = {"start_step": start, "end_step_exclusive": start + WEEK}
+        sources.append(
+            {"path": path.relative_to(paths["job_dir"]).as_posix(), "sha256": file_digest(path)}
+        )
+        for field in (
+            "billed_eur",
+            "adjusted_eur",
+            "equal_service_billed_eur",
+            "equal_service_adjusted_eur",
+        ):
+            value = report[field]
+            if value is not None and not math.isfinite(value):
+                raise ValueError(f"Nonfinite comparison-week metric {field}")
+            records.append(
+                {
+                    "name": f"district_comparison_week_{field}",
+                    "entity": "District",
+                    "level": "community",
+                    "value": value,
+                    "valid": value is not None,
+                    "missing_reason": "unresolved_service" if value is None else None,
+                    "unit": "EUR",
+                    "unit_source": "comparison_week",
+                }
+            )
+    elif reason is None:
         for path in candidates:
             sources.append(
                 {"path": path.relative_to(paths["job_dir"]).as_posix(), "sha256": file_digest(path)}
@@ -140,5 +182,7 @@ def write_scorecard(context, wrapper):
         "primary_comparison_reference": primary_comparison_reference(),
         "metrics": records,
     }
+    if scoring_window is not None:
+        result["scoring_window"] = scoring_window
     atomic_json(paths["results_dir"] / "kpis.json", result)
     return result
