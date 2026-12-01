@@ -4,7 +4,7 @@ import random
 from collections import deque
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from algorithms.runtime.tracking import mlflow, metrics_active
 import numpy as np
@@ -1619,6 +1619,7 @@ class _PPOBase(BaseAgent):
         _ = update_target_step
         done = bool(terminated or truncated)
         self._append_rollout_transition(observations, actions, rewards, next_observations, done)
+        self.rollout[-1]["truncated"] = bool(truncated and not terminated)
 
         if not self._should_train_on_step(initial_exploration_done, global_learning_step):
             return
@@ -1863,13 +1864,31 @@ class _PPOBase(BaseAgent):
                 value_input = self._value_input_for_agent(agent_idx, next_obs_tensors).to(self.device).view(1, -1)
                 next_values.append(self.value_nets[agent_idx](value_input).squeeze())
             bootstrap_values = torch.stack(next_values)
+            if self.sequential_joint_policy:
+                rewards = rewards.mean(dim=1, keepdim=True).expand_as(old_values)
+                old_values = old_values.mean(dim=1, keepdim=True).expand_as(rewards)
+                bootstrap_values = bootstrap_values.mean().expand_as(bootstrap_values)
 
             advantages = torch.zeros_like(rewards)
             last_gae = torch.zeros(int(self.num_agents), dtype=torch.float32, device=self.device)
             for step_idx in reversed(range(rollout_size)):
                 next_value = bootstrap_values if step_idx == rollout_size - 1 else old_values[step_idx + 1]
                 nonterminal = 1.0 - dones[step_idx]
-                delta = rewards[step_idx] + self.gamma * next_value * nonterminal - old_values[step_idx]
+                bootstrap = next_value * nonterminal
+                if self.rollout[step_idx].get("truncated", False):
+                    # The next row can belong to a new episode. Bootstrap from
+                    # the recorded final observation, but stop the GAE trace.
+                    if step_idx == rollout_size - 1:
+                        bootstrap = bootstrap_values
+                    else:
+                        final = self.rollout[step_idx]["next_observations"]
+                        bootstrap = torch.stack([
+                            self.value_nets[i](self._value_input_for_agent(i, final).to(self.device)).squeeze()
+                            for i in range(self.num_agents)
+                        ])
+                        if self.sequential_joint_policy:
+                            bootstrap = bootstrap.mean().expand_as(bootstrap)
+                delta = rewards[step_idx] + self.gamma * bootstrap - old_values[step_idx]
                 last_gae = delta + self.gamma * self.gae_lambda * nonterminal * last_gae
                 advantages[step_idx] = last_gae
             returns = advantages + old_values
@@ -1900,94 +1919,121 @@ class _PPOBase(BaseAgent):
         behavior_cloning_extra_losses: List[float] = []
         behavior_cloning_extra_grad_norms: List[float] = []
 
-        for _epoch in range(self.ppo_epochs):
-            shuffled = indices[torch.randperm(rollout_size, device=self.device)]
-            stop_epoch = False
-            for start in range(0, rollout_size, self.minibatch_size):
-                batch_idx = shuffled[start : start + self.minibatch_size]
-                for agent_idx in self._ppo_agent_update_order():
-                    obs_batch = self._stack_agent_observations(agent_idx, batch_idx)
-                    action_batch = self._stack_agent_actions(agent_idx, batch_idx)
-                    latent_action_batch = self._stack_agent_latent_actions(agent_idx, batch_idx)
-                    value_input_batch = self._stack_value_inputs(agent_idx, batch_idx)
+        # Collate each heterogeneous actor once. A global critic shares the
+        # same batched observation across all agents and PPO epochs.
+        rows = range(rollout_size)
+        all_obs = [self._stack_agent_observations(i, rows) for i in range(self.num_agents)]
+        all_actions = [self._stack_agent_actions(i, rows) for i in range(self.num_agents)]
+        all_latents = [self._stack_agent_latent_actions(i, rows) for i in range(self.num_agents)]
+        all_value_inputs = (
+            [torch.cat(all_obs, dim=-1)] * self.num_agents if self.value_scope == "global" else all_obs
+        )
+        # HAPPO completes every epoch for one policy before moving on. The
+        # product of the updated policies' ratios is fixed for the next actor.
+        groups = self._ppo_agent_update_order() if self.sequential_joint_policy else (None,)
+        log_factor = torch.zeros_like(old_log_probs[:, 0]) if self.sequential_joint_policy else None
+        for group in groups:
+            for _epoch in range(self.ppo_epochs):
+                shuffled = indices[torch.randperm(rollout_size, device=self.device)]
+                stop_epoch = False
+                for start in range(0, rollout_size, self.minibatch_size):
+                    batch_idx = shuffled[start : start + self.minibatch_size]
+                    teacher_rows = batch_idx.tolist() if self.actor_behavior_cloning_weight > 0 else ()
+                    for agent_idx in (self._ppo_agent_update_order() if group is None else (group,)):
+                        obs_batch = all_obs[agent_idx][batch_idx]
+                        action_batch = all_actions[agent_idx][batch_idx]
+                        latent_action_batch = all_latents[agent_idx][batch_idx]
+                        value_input_batch = all_value_inputs[agent_idx][batch_idx]
 
-                    distribution = self.actors[agent_idx].distribution(obs_batch)
-                    log_prob = self._squashed_log_prob_from_latent(
-                        distribution,
-                        latent_action_batch,
-                        action_batch,
-                    )
-                    eligible_mask = policy_eligible[batch_idx, agent_idx]
-                    if bool(eligible_mask.any()):
-                        eligible_log_prob = log_prob[eligible_mask]
-                        eligible_old_log_prob = old_log_probs[batch_idx, agent_idx][eligible_mask]
-                        entropy = distribution.entropy().sum(dim=-1)[eligible_mask].mean()
-                        ratio = torch.exp(eligible_log_prob - eligible_old_log_prob)
-                        advantage_batch = advantages[batch_idx, agent_idx][eligible_mask]
-                        unclipped_loss = ratio * advantage_batch
-                        clipped_loss = torch.clamp(
-                            ratio,
-                            1.0 - self.clip_ratio,
-                            1.0 + self.clip_ratio,
-                        ) * advantage_batch
-                        policy_loss = -torch.minimum(unclipped_loss, clipped_loss).mean()
-                        approx_kl = (eligible_old_log_prob - eligible_log_prob).mean().abs()
-                    else:
-                        # Preserve an actor-connected zero so BC/regularization
-                        # can still be combined with this loss safely.
-                        policy_loss = log_prob.sum() * 0.0
-                        entropy = distribution.entropy().sum() * 0.0
-                        approx_kl = log_prob.detach().sum() * 0.0
+                        distribution = self.actors[agent_idx].distribution(obs_batch)
+                        log_prob = self._squashed_log_prob_from_latent(
+                            distribution,
+                            latent_action_batch,
+                            action_batch,
+                        )
+                        eligible_mask = policy_eligible[batch_idx, agent_idx]
+                        if bool(eligible_mask.any()):
+                            eligible_log_prob = log_prob[eligible_mask]
+                            eligible_old_log_prob = old_log_probs[batch_idx, agent_idx][eligible_mask]
+                            entropy = distribution.entropy().sum(dim=-1)[eligible_mask].mean()
+                            ratio = torch.exp(eligible_log_prob - eligible_old_log_prob)
+                            advantage_batch = advantages[batch_idx, agent_idx][eligible_mask]
+                            if log_factor is not None:
+                                advantage_batch = advantage_batch * log_factor[batch_idx][eligible_mask].exp()
+                            unclipped_loss = ratio * advantage_batch
+                            clipped_loss = torch.clamp(
+                                ratio,
+                                1.0 - self.clip_ratio,
+                                1.0 + self.clip_ratio,
+                            ) * advantage_batch
+                            policy_loss = -torch.minimum(unclipped_loss, clipped_loss).mean()
+                            approx_kl = (eligible_old_log_prob - eligible_log_prob).mean().abs()
+                        else:
+                            # Preserve an actor-connected zero so BC/regularization
+                            # can still be combined with this loss safely.
+                            policy_loss = log_prob.sum() * 0.0
+                            entropy = distribution.entropy().sum() * 0.0
+                            approx_kl = log_prob.detach().sum() * 0.0
 
-                    value_pred = self.value_nets[agent_idx](value_input_batch).squeeze(-1)
-                    value_loss = mse_loss(value_pred, returns[batch_idx, agent_idx])
-                    behavior_cloning_loss = self._actor_behavior_cloning_loss(
-                        agent_idx,
-                        obs_batch,
-                        batch_idx,
-                    )
-                    actor_regularization_loss = self._actor_action_regularization_loss(agent_idx, obs_batch)
-                    loss = (
-                        self.actor_policy_loss_weight * policy_loss
-                        + self.value_loss_coef * value_loss
-                        - self.entropy_coef * entropy
-                        + behavior_cloning_weight * behavior_cloning_loss
-                        + actor_regularization_loss
-                    )
+                        value_pred = self.value_nets[agent_idx](value_input_batch).squeeze(-1)
+                        value_loss = mse_loss(value_pred, returns[batch_idx, agent_idx])
+                        behavior_cloning_loss = self._actor_behavior_cloning_loss(
+                            agent_idx,
+                            obs_batch,
+                            teacher_rows,
+                        )
+                        actor_regularization_loss = self._actor_action_regularization_loss(agent_idx, obs_batch)
+                        loss = (
+                            self.actor_policy_loss_weight * policy_loss
+                            + self.value_loss_coef * value_loss
+                            - self.entropy_coef * entropy
+                            + behavior_cloning_weight * behavior_cloning_loss
+                            + actor_regularization_loss
+                        )
 
-                    self.actor_optimizers[agent_idx].zero_grad(set_to_none=True)
-                    self.value_optimizers[agent_idx].zero_grad(set_to_none=True)
-                    loss.backward()
-                    parameters = [
-                        *self.actors[agent_idx].parameters(),
-                        *self.value_nets[agent_idx].parameters(),
-                    ]
-                    if self.max_grad_norm > 0.0:
-                        grad_norm = clip_grad_norm_(parameters, self.max_grad_norm)
-                    else:
-                        grad_norm = torch.as_tensor(0.0)
-                    self.actor_optimizers[agent_idx].step()
-                    self.value_optimizers[agent_idx].step()
+                        self.actor_optimizers[agent_idx].zero_grad(set_to_none=True)
+                        self.value_optimizers[agent_idx].zero_grad(set_to_none=True)
+                        loss.backward()
+                        parameters = [
+                            *self.actors[agent_idx].parameters(),
+                            *self.value_nets[agent_idx].parameters(),
+                        ]
+                        if self.max_grad_norm > 0.0:
+                            grad_norm = clip_grad_norm_(parameters, self.max_grad_norm)
+                        else:
+                            grad_norm = torch.as_tensor(0.0)
+                        self.actor_optimizers[agent_idx].step()
+                        self.value_optimizers[agent_idx].step()
 
-                    policy_losses.append(float(policy_loss.detach().item()))
-                    value_losses.append(float(value_loss.detach().item()))
-                    behavior_cloning_losses.append(float(behavior_cloning_loss.detach().item()))
-                    actor_regularization_losses.append(float(actor_regularization_loss.detach().item()))
-                    entropy_values.append(float(entropy.detach().item()))
-                    approx_kl_values.append(float(approx_kl.detach().item()))
-                    grad_norm_values.append(float(grad_norm))
+                        policy_losses.append(float(policy_loss.detach().item()))
+                        value_losses.append(float(value_loss.detach().item()))
+                        behavior_cloning_losses.append(float(behavior_cloning_loss.detach().item()))
+                        actor_regularization_losses.append(float(actor_regularization_loss.detach().item()))
+                        entropy_values.append(float(entropy.detach().item()))
+                        approx_kl_values.append(float(approx_kl.detach().item()))
+                        grad_norm_values.append(float(grad_norm))
 
-                    if (
-                        self.target_kl is not None
-                        and bool(eligible_mask.any())
-                        and approx_kl.item() > self.target_kl
-                    ):
-                        stop_epoch = True
+                        if (
+                            self.target_kl is not None
+                            and bool(eligible_mask.any())
+                            and approx_kl.item() > self.target_kl
+                        ):
+                            stop_epoch = True
+                            break
+                    if stop_epoch:
                         break
                 if stop_epoch:
                     break
-            if stop_epoch:
-                break
+
+            if group is not None:
+                with torch.no_grad():
+                    final_dist = self.actors[group].distribution(all_obs[group])
+                    final_logp = self._squashed_log_prob_from_latent(
+                        final_dist, all_latents[group], all_actions[group]
+                    )
+                    log_factor += torch.where(
+                        policy_eligible[:, group], final_logp - old_log_probs[:, group], 0.0
+                    )
 
         # Keep the actor unchanged between rollout collection and the PPO
         # ratio calculation. Running auxiliary BC first makes the stored
@@ -2036,6 +2082,8 @@ class _PPOBase(BaseAgent):
             }
             self._record_training_metrics(metrics, global_learning_step)
 
+    sequential_joint_policy = False
+
     def _ppo_agent_update_order(self) -> List[int]:
         order = list(range(int(self.num_agents)))
         if self.agent_update_order == "random":
@@ -2077,24 +2125,24 @@ class _PPOBase(BaseAgent):
         )
         return (distribution.log_prob(raw_action) - correction).sum(dim=-1)
 
-    def _stack_agent_observations(self, agent_idx: int, indices: torch.Tensor) -> torch.Tensor:
-        selected = [self.rollout[int(idx.item())]["observations"][agent_idx] for idx in indices]
+    def _stack_agent_observations(self, agent_idx: int, indices: Sequence[int] | torch.Tensor) -> torch.Tensor:
+        selected = [self.rollout[int(idx)]["observations"][agent_idx] for idx in indices]
         return torch.stack(selected).to(self.device)
 
-    def _stack_agent_actions(self, agent_idx: int, indices: torch.Tensor) -> torch.Tensor:
+    def _stack_agent_actions(self, agent_idx: int, indices: Sequence[int] | torch.Tensor) -> torch.Tensor:
         selected = [
-            self.rollout[int(idx.item())].get(
+            self.rollout[int(idx)].get(
                 "policy_actions",
-                self.rollout[int(idx.item())]["actions"],
+                self.rollout[int(idx)]["actions"],
             )[agent_idx]
             for idx in indices
         ]
         return torch.stack(selected).to(self.device)
 
-    def _stack_agent_latent_actions(self, agent_idx: int, indices: torch.Tensor) -> torch.Tensor:
+    def _stack_agent_latent_actions(self, agent_idx: int, indices: Sequence[int] | torch.Tensor) -> torch.Tensor:
         selected = []
         for idx in indices:
-            transition = self.rollout[int(idx.item())]
+            transition = self.rollout[int(idx)]
             latent_actions = transition.get("latent_actions")
             if latent_actions is not None:
                 selected.append(latent_actions[agent_idx])
@@ -2107,15 +2155,8 @@ class _PPOBase(BaseAgent):
             selected.append(torch.atanh(bounded))
         return torch.stack(selected).to(self.device)
 
-    def _stack_agent_teacher_actions(self, agent_idx: int, indices: torch.Tensor) -> torch.Tensor:
-        selected = [self.rollout[int(idx.item())]["teacher_actions"][agent_idx] for idx in indices]
-        return torch.stack(selected).to(self.device)
-
-    def _stack_value_inputs(self, agent_idx: int, indices: torch.Tensor) -> torch.Tensor:
-        selected = [
-            self._value_input_for_agent(agent_idx, self.rollout[int(idx.item())]["observations"])
-            for idx in indices
-        ]
+    def _stack_agent_teacher_actions(self, agent_idx: int, indices: Sequence[int]) -> torch.Tensor:
+        selected = [self.rollout[idx]["teacher_actions"][agent_idx] for idx in indices]
         return torch.stack(selected).to(self.device)
 
     def _actor_behavior_cloning_effective_weight(self, global_learning_step: int) -> float:
@@ -2176,7 +2217,7 @@ class _PPOBase(BaseAgent):
             else:
                 shuffled = indices[torch.randperm(source_size, device=self.device)]
             for start in range(0, sample_size, self.minibatch_size):
-                batch_idx = shuffled[start : start + self.minibatch_size]
+                batch_idx = shuffled[start : start + self.minibatch_size].tolist()
                 for agent_idx in self._ppo_agent_update_order():
                     if use_demonstration_replay:
                         obs_batch = self._stack_behavior_cloning_replay_observations(
@@ -2216,10 +2257,10 @@ class _PPOBase(BaseAgent):
     def _stack_behavior_cloning_replay_observations(
         self,
         agent_idx: int,
-        indices: torch.Tensor,
+        indices: Sequence[int],
     ) -> torch.Tensor:
         selected = [
-            self.behavior_cloning_replay[int(idx.item())]["observations"][agent_idx]
+            self.behavior_cloning_replay[int(idx)]["observations"][agent_idx]
             for idx in indices
         ]
         return torch.stack(selected).to(self.device)
@@ -2227,10 +2268,10 @@ class _PPOBase(BaseAgent):
     def _stack_behavior_cloning_replay_teacher_actions(
         self,
         agent_idx: int,
-        indices: torch.Tensor,
+        indices: Sequence[int],
     ) -> torch.Tensor:
         selected = [
-            self.behavior_cloning_replay[int(idx.item())]["teacher_actions"][agent_idx]
+            self.behavior_cloning_replay[int(idx)]["teacher_actions"][agent_idx]
             for idx in indices
         ]
         return torch.stack(selected).to(self.device)
@@ -2239,7 +2280,7 @@ class _PPOBase(BaseAgent):
         self,
         agent_idx: int,
         obs_batch: torch.Tensor,
-        indices: torch.Tensor,
+        indices: Sequence[int],
     ) -> torch.Tensor:
         if float(getattr(self, "actor_behavior_cloning_weight", 0.0)) <= 0.0:
             return torch.as_tensor(0.0, dtype=obs_batch.dtype, device=obs_batch.device)
@@ -2893,7 +2934,8 @@ class MAPPO(_PPOBase):
 
 
 class HAPPO(_PPOBase):
-    """HAPPO-style sequential multi-agent PPO with centralized value inputs."""
+    """Sequential cooperative PPO with a shared team advantage and importance factors."""
 
     value_scope = "global"
     metric_prefix = "HAPPO"
+    sequential_joint_policy = True

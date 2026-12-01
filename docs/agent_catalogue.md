@@ -9,7 +9,7 @@ are separate properties.
 
 | Family | Registered names | Usage |
 |---|---|---|
-| Actor–critic | `MADDPG`, `MATD3`, `MASAC`, `PPO`, `TD3`, `IPPO`, `MAPPO`, `HAPPO` | Existing main implementations retained. |
+| Actor–critic | `MADDPG`, `MATD3`, `MASAC`, `PPO`, `TD3`, `IPPO`, `MAPPO`, `HAPPO` | HAPPO updates actors sequentially using the preceding actors' probability ratios. TD3 and MATD3 count completed critic updates for the actor delay. Retrain these recipes for comparisons using the corrected update rules. |
 | Shared entity Transformers | `AgentTransformerPPO`, `AgentTransformerMATD3` | Current main implementations retained, including dynamic topology and BC paths. |
 | Typed multi-agent | `TIMARL` | Existing main implementation retained; research export. |
 | Hierarchical coordination | `BuildingAgent`, `CommunityCoordinator`, `CCLevel1`, `CCLevel2`, `CausalPriceSignal`, `FixedPriceSignal` | Existing implementations retained. |

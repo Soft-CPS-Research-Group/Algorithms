@@ -361,6 +361,8 @@ class MATD3(MADDPG):
         self.target_policy_smoothing = bool(
             self.config["algorithm"]["exploration"]["params"].get("target_policy_smoothing", True)
         )
+        self.critic_update_count = 0
+        self._target_update_pending = False
         self.actor_update_interval = max(
             1,
             int(self.config["algorithm"]["exploration"]["params"].get("actor_update_interval", 2) or 2),
@@ -402,7 +404,6 @@ class MATD3(MADDPG):
             done=bool(terminated or truncated),
         )
 
-        done = bool(terminated or truncated)
         self._update_reward_normalizer(rewards)
         behavior_actions = self._transition_behavior_actions(actions)
         next_behavior_actions = self._transition_next_behavior_actions(behavior_actions)
@@ -420,7 +421,8 @@ class MATD3(MADDPG):
             actions=actions,
             rewards=rewards,
             next_observations=next_observations,
-            done=done,
+            done=bool(terminated),
+            truncated=bool(truncated),
             behavior_actions=behavior_actions,
             next_behavior_actions=next_behavior_actions,
             cloning_actions=stored_cloning_actions,
@@ -432,6 +434,9 @@ class MATD3(MADDPG):
             return
         if not self._should_train_on_step(initial_exploration_done, global_learning_step):
             return
+        # The runtime schedules targets by environment step. Carry its request
+        # to the next delayed actor update, which uses the critic-update clock.
+        self._target_update_pending |= bool(update_target_step)
         if not update_step:
             return
 
@@ -498,18 +503,17 @@ class MATD3(MADDPG):
             )
 
             q_targets = []
+            bootstrap_gamma = self._sampled_bootstrap_discount()
             for agent_idx in range(self.num_agents):
                 q1_next = self.critic_targets[agent_idx](global_next_state, global_next_actions)
                 q2_next = self.critic_targets_2[agent_idx](global_next_state, global_next_actions)
                 q_next = torch.minimum(q1_next, q2_next)
-                bootstrap_gamma = float(getattr(self, "n_step_gamma", getattr(self, "gamma", 0.99))) ** int(
-                    getattr(self, "n_step_returns", 1) or 1
-                )
                 target = rewards_all[agent_idx] + bootstrap_gamma * q_next * (1 - dones_all[agent_idx])
                 if self.critic_target_clip_abs > 0.0:
                     target = torch.clamp(target, -self.critic_target_clip_abs, self.critic_target_clip_abs)
                 q_targets.append(target)
 
+        critics_updated = True
         critic_loss_values: List[float] = []
         critic_2_loss_values: List[float] = []
         critic_td_abs_values: List[float] = []
@@ -541,9 +545,12 @@ class MATD3(MADDPG):
                 [*critic_1.parameters(), *critic_2.parameters()],
                 max_norm=1.0,
             )
+            scale_before = self.scaler.get_scale() if self.use_amp else None
             self.scaler.step(optimizer_1)
             self.scaler.step(optimizer_2)
             self.scaler.update()
+            if scale_before is not None and self.scaler.get_scale() < scale_before:
+                critics_updated = False
 
             critic_loss_values.append(float(critic_1_loss.detach().item()))
             critic_2_loss_values.append(float(critic_2_loss.detach().item()))
@@ -566,7 +573,9 @@ class MATD3(MADDPG):
                 for agent_idx, (actor, state) in enumerate(zip(self.actors, states))
             ]
 
-        actor_update_due = global_learning_step % self.actor_update_interval == 0
+        if critics_updated:
+            self.critic_update_count += 1
+        actor_update_due = critics_updated and self.critic_update_count % self.actor_update_interval == 0
         total_actor_loss = 0.0
         actor_loss_values: List[float] = []
         actor_policy_loss_values: List[float] = []
@@ -731,10 +740,11 @@ class MATD3(MADDPG):
                 actor_auxiliary_loss_values.append(float(actor_auxiliary_loss.detach().item()))
                 actor_grad_norm_values.append(float(actor_grad_norm))
 
-                if update_target_step:
+                if self._target_update_pending:
                     self._soft_update(actor, self.actor_targets[agent_idx], self.tau)
                     self._soft_update(self.critics[agent_idx], self.critic_targets[agent_idx], self.tau)
                     self._soft_update(self.critics_2[agent_idx], self.critic_targets_2[agent_idx], self.tau)
+            self._target_update_pending = False
         else:
             actor_loss_values = [0.0 for _ in range(self.num_agents)]
             actor_policy_loss_values = [0.0 for _ in range(self.num_agents)]
@@ -947,6 +957,9 @@ class MATD3(MADDPG):
             "action_dimensions": list(getattr(self, "action_dimension", [])),
             "step": int(step),
         }
+        if checkpoint_mode == "full":
+            checkpoint["critic_update_count"] = int(getattr(self, "critic_update_count", 0))
+            checkpoint["target_update_pending"] = bool(getattr(self, "_target_update_pending", False))
         if checkpoint_mode == "inference":
             # The actors are only one part of a residual MATD3 policy.  Its
             # deterministic action authority is scheduled from
@@ -1027,6 +1040,11 @@ class MATD3(MADDPG):
                 "MATD3 checkpoint actor count does not match the configured topology "
                 f"({saved_num_agents} != {self.num_agents})."
             )
+        restore_optimizers = checkpoint_mode == "full" and bool(
+            getattr(self, "restore_optimizers", not self.fine_tune)
+        )
+        self.critic_update_count = self._checkpoint_critic_updates(checkpoint) if restore_optimizers else 0
+        self._target_update_pending = restore_optimizers and bool(checkpoint.get("target_update_pending", False))
         for agent_idx in range(self.num_agents):
             self.actors[agent_idx].load_state_dict(checkpoint[f"actor_state_dict_{agent_idx}"])
             self.actor_targets[agent_idx].load_state_dict(
@@ -1048,7 +1066,7 @@ class MATD3(MADDPG):
                     checkpoint[f"critic_2_state_dict_{agent_idx}"],
                 )
             )
-            if bool(getattr(self, "restore_optimizers", not self.fine_tune)):
+            if restore_optimizers:
                 self.actor_optimizers[agent_idx].load_state_dict(
                     checkpoint[f"actor_optimizer_state_dict_{agent_idx}"]
                 )

@@ -304,7 +304,7 @@ def test_matd3_inference_checkpoint_rejects_trainable_stage(tmp_path):
         trainable.load_checkpoint(checkpoint_path)
 
 
-def test_maddpg_update_uses_terminated_or_truncated_for_done():
+def test_maddpg_update_preserves_bootstrap_on_time_limit():
     agent = MADDPG.__new__(MADDPG)
     agent.replay_buffer = _ReplayBufferProbe()
     agent.batch_size = 10
@@ -322,4 +322,4 @@ def test_maddpg_update_uses_terminated_or_truncated_for_done():
         initial_exploration_done=True,
     )
 
-    assert agent.replay_buffer.pushed_done is True
+    assert agent.replay_buffer.pushed_done is False

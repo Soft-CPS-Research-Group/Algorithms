@@ -1327,6 +1327,11 @@ class MADDPG(BaseAgent):
 
         return current_augmented, next_augmented
 
+    def on_episode_start(self, *, episode: int, training: bool) -> None:
+        self._clear_actor_observation_history()
+        self._last_actor_core_observations = None
+        self._last_augmented_policy_observations = None
+
     def _clear_actor_observation_history(self) -> None:
         for history in getattr(self, "_actor_observation_history", []):
             history.clear()
@@ -1705,7 +1710,6 @@ class MADDPG(BaseAgent):
         should_log_runtime_profile = self._should_runtime_profile_step(global_learning_step)
         runtime_profile_metrics: Dict[str, float] = {}
 
-        done = bool(terminated or truncated)
         phase_start_time = time.perf_counter() if should_log_runtime_profile else 0.0
         self._update_reward_normalizer(rewards)
         if should_log_runtime_profile:
@@ -1744,7 +1748,8 @@ class MADDPG(BaseAgent):
             actions=actions,
             rewards=rewards,
             next_observations=next_observations,
-            done=done,
+            done=bool(terminated),
+            truncated=bool(truncated),
             behavior_actions=behavior_actions,
             next_behavior_actions=next_behavior_actions,
             cloning_actions=stored_cloning_actions,
@@ -1875,9 +1880,7 @@ class MADDPG(BaseAgent):
             q_targets_next = torch.stack(
                 [critic(global_next_state, global_next_actions) for critic in self.critic_targets]
             )
-            bootstrap_gamma = float(getattr(self, "n_step_gamma", getattr(self, "gamma", 0.99))) ** int(
-                getattr(self, "n_step_returns", 1) or 1
-            )
+            bootstrap_gamma = self._sampled_bootstrap_discount()
             q_targets = rewards_all + bootstrap_gamma * q_targets_next * (1 - dones_all)
             if self.critic_target_clip_abs > 0.0:
                 q_targets = torch.clamp(
@@ -2399,6 +2402,7 @@ class MADDPG(BaseAgent):
         rewards: List[float],
         next_observations: List[torch.Tensor],
         done: bool,
+        truncated: bool = False,
         behavior_actions: List[Any],
         next_behavior_actions: Optional[List[Any]],
         priority_boost: float,
@@ -2436,7 +2440,7 @@ class MADDPG(BaseAgent):
 
         if len(self._n_step_queue) >= int(getattr(self, "n_step_returns", 1) or 1):
             self._push_oldest_n_step_transition(force_flush=False)
-        if done:
+        if done or truncated:
             while self._n_step_queue:
                 self._push_oldest_n_step_transition(force_flush=True)
         self._last_n_step_queue_size = len(self._n_step_queue)
@@ -2457,12 +2461,29 @@ class MADDPG(BaseAgent):
             rewards=self._discounted_n_step_rewards(transitions),
             next_observations=last["next_observations"],
             done=bool(last["done"]),
+            bootstrap_steps=len(transitions) if not last["done"] and len(transitions) < n_step else None,
             behavior_actions=first["behavior_actions"],
             next_behavior_actions=last.get("next_behavior_actions"),
             cloning_actions=first.get("cloning_actions"),
             priority_boost=self._aggregate_n_step_priority_boost(transitions),
         )
         self._n_step_queue.popleft()
+
+    @staticmethod
+    def _checkpoint_critic_updates(checkpoint):
+        if "critic_update_count" in checkpoint:
+            return int(checkpoint["critic_update_count"])
+        # Older full checkpoints store the update counter in Adam's state.
+        # Weights-only checkpoints have no optimizer progress to restore.
+        optimizer = checkpoint.get("critic_optimizer_state_dict_0", {})
+        return max((int(row.get("step", 0)) for row in optimizer.get("state", {}).values()), default=0)
+
+    def _sampled_bootstrap_discount(self):
+        gamma = float(getattr(self, "n_step_gamma", getattr(self, "gamma", 0.99)))
+        steps = int(getattr(self, "n_step_returns", 1) or 1)
+        if hasattr(self.replay_buffer, "sampled_bootstrap_discount"):
+            return self.replay_buffer.sampled_bootstrap_discount(gamma, steps, self.device)
+        return gamma ** steps
 
     def _discounted_n_step_rewards(self, transitions: List[Dict[str, Any]]) -> List[float]:
         rewards = np.zeros((int(self.num_agents),), dtype=np.float64)
@@ -2504,6 +2525,7 @@ class MADDPG(BaseAgent):
         rewards: List[float],
         next_observations: List[torch.Tensor],
         done: bool,
+        bootstrap_steps: Optional[int] = None,
         behavior_actions: List[Any],
         priority_boost: float,
         next_behavior_actions: Optional[List[Any]] = None,
@@ -2540,6 +2562,8 @@ class MADDPG(BaseAgent):
             self._replay_push_accepts_cloning_actions = accepts_cloning_actions
             self._replay_push_accepts_priority_boost = accepts_priority_boost
 
+        if bootstrap_steps is not None:
+            kwargs["bootstrap_steps"] = bootstrap_steps
         if accepts_behavior_actions:
             kwargs["behavior_actions"] = behavior_actions
         if accepts_next_behavior_actions and next_behavior_actions is not None:

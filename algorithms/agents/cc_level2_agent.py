@@ -1194,6 +1194,7 @@ class CCLevel2Agent(BaseAgent):
                 and self._best_policy_state is not None
             ):
                 self.policy.load_state_dict(self._best_policy_state)
+                self.rollout_buffer.reset()
                 self.ppo_optim = Adam(self.policy.parameters(), lr=self._lr)
                 logger.info(
                     "CC-L2 rejected validation episode {}; rolled training "
@@ -1907,6 +1908,11 @@ class CCLevel2Agent(BaseAgent):
                 / max(self._reward_rms.std, 1e-8)
             )
 
+        # Bootstrap once from the cutoff observation. Keep done in the buffer
+        # so GAE cannot leak into the following episode.
+        if truncated and not terminated:
+            scaled = scaled + self._gamma * self._successor_value(next_observations)
+
         self.rollout_buffer.add(
             community=self._cached_community,
             action=self._cached_action,
@@ -2482,7 +2488,7 @@ class CCLevel2Agent(BaseAgent):
 
     # ───────────────────────── Internal: learning ────────────────────────────
 
-    def _learn_from_rollout(self, next_observations, done: bool) -> None:
+    def _successor_value(self, next_observations):
         ctx = torch.tensor(
             self._build_context(
                 next_observations,
@@ -2491,17 +2497,13 @@ class CCLevel2Agent(BaseAgent):
             dtype=torch.float32,
         ).unsqueeze(0)
         with torch.no_grad():
-            _, _, _, last_value = self.policy.get_action_and_value(ctx)
+            _, _, _, last_value = self.policy.get_action_and_value(ctx, action=torch.zeros(1, self._num_buildings))
         last_value_np = last_value.squeeze(0).numpy()
+        return last_value_np.astype(np.float32) if self._member_credit else float(last_value_np.item())
+
+    def _learn_from_rollout(self, next_observations, done: bool) -> None:
         self.rollout_buffer.compute_gae(
-            (
-                last_value_np.astype(np.float32)
-                if self._member_credit
-                else float(np.asarray(last_value_np).item())
-            ),
-            done,
-            self._gamma,
-            self._gae_lambda,
+            self._successor_value(next_observations), done, self._gamma, self._gae_lambda
         )
         self._run_ppo_update()
         self.rollout_buffer.reset()
@@ -2522,7 +2524,7 @@ class CCLevel2Agent(BaseAgent):
                 actor_masks,
             )
         else:
-            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+            advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
 
         num_steps = self.rollout_buffer.num_steps
         kl_stop   = False
