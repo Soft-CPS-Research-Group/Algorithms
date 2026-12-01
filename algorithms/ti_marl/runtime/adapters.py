@@ -45,6 +45,7 @@ class SimulatorAdapter:
         self.bindings = bindings or SimulatorBindingMap()
         self.entity_specs: Dict[str, Any] = {}
         self.seconds_per_time_step = 1.0
+        self.observed_bindings: set[tuple[str, str, str]] = set()
 
     def attach_entity_specs(
         self,
@@ -125,6 +126,7 @@ class SimulatorAdapter:
                 f"{unregistered}"
             )
         active_agents = technological_agents
+        self._validate_runtime_bindings(active_agents, entities)
         evidence = self._health_evidence(status, timestamp_seconds)
         evidence_by_target: Dict[str, list[TypedHealthEvidence]] = {}
         communication_evidence = []
@@ -172,6 +174,46 @@ class SimulatorAdapter:
             topology_events=topology_events,
             provenance=self.provenance,
         )
+
+    def _validate_runtime_bindings(self, sites, entities):
+        catalog = {(entity.entity_type, entity.entity_id): entity.owner_agent_id for entity in entities}
+        verified = set()
+        actuated = set()
+        for site in sites:
+            interface = self.registry.for_agent(site)
+            for sensor in interface.sensors:
+                kind = SENSOR_ENTITY_TYPES[sensor.sensor_type]
+                if sensor.scope == "community" or kind == "ev":
+                    continue
+                binding = self.bindings.sensor(site, sensor.sensor_id)
+                target = sensor.source_entity_id or binding.get("entity_id")
+                if target is not None:
+                    self._check_runtime_target(site, sensor.sensor_id, kind, str(target), binding, catalog, verified)
+            for actuator in interface.actuators:
+                kind = actuator.source_entity_type
+                binding = self.bindings.actuator(site, actuator.actuator_id)
+                target = binding.get("entity_id") or actuator.target_entity_id
+                if target is None:
+                    continue
+                target = str(target)
+                self._check_runtime_target(site, actuator.actuator_id, kind, target, binding, catalog, verified)
+                key = site, kind, target
+                if key in actuated:
+                    raise ValueError(f"{site}: duplicate actuator binding for {kind}/{target}")
+                actuated.add(key)
+        self.observed_bindings.update(verified)
+
+    def _check_runtime_target(self, site, name, kind, target, binding, catalog, verified):
+        key = kind, target
+        if binding.get("entity_type", kind) != kind:
+            raise ValueError(f"{site}/{name}: expected a {kind} binding")
+        known = site, kind, target
+        if key in catalog:
+            if catalog[key] != site:
+                raise ValueError(f"{site}/{name}: {kind}/{target} belongs to {catalog[key]!r}")
+            verified.add(known)
+        elif not (binding.get("allow_absent") is True or known in self.observed_bindings):
+            raise ValueError(f"{site}/{name}: bound {kind}/{target} is absent from the active catalog")
 
     def _entities(
         self,
@@ -265,6 +307,8 @@ class SimulatorAdapter:
                     continue
                 row = row_lookup.get((entity_type, source_id))
                 if row is None:
+                    continue
+                if sensor.scope != "community" and owners.get((entity_type, row)) != agent_id:
                     continue
                 feature_index = feature_indices.get(entity_type, {})
                 matrix = matrices.get(entity_type, np.asarray([], dtype=np.float64))

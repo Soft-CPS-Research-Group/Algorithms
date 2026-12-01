@@ -23,12 +23,13 @@ def test_signed_community_account_fixed_reference_and_physical_service_terms():
             "programme_deficit_kwh": 0.5,
             "fixed_deficit_kwh": 0.25,
             "ev_tolerance_kwh": 1.0,
+            "ev_excess_kwh": 2.0,
         },
     }
     result = operating_reward(info, reference_sites=30)
-    assert result.value == pytest.approx(-(7 - 2 + 60 * 0.75 + 120 * 3.75 + 1 + 0.03) / 30)
+    assert result.value == pytest.approx(-(7 - 2 + 60 * 0.75 + 120 * 3.75 + 1 + 0.03 + 0.10) / 30)
     assert result.missing_terms == ()
-    assert set(result.terms) == set(TERM_WEIGHTS)
+    assert set(result.terms) == {*TERM_WEIGHTS, "ev_excess_kwh"}
 
 
 def test_attributed_missing_terms_never_treated_as_zero_or_as_soc_penalties():
@@ -169,6 +170,7 @@ def test_reward_uses_the_reconciled_request_or_the_wrapper_audit(monkeypatch):
 
     monkeypatch.setattr(reservation_metrics, "prelimit_exceedance_kwh", measure)
     terms = dict.fromkeys(TERM_WEIGHTS, 0.0)
+    terms["ev_excess_kwh"] = 0.0
     del terms["proposal_exceedance_kwh"]
     pending = {
         "raw_bundles": [ns(agent_id="A", kwh=5), ns(agent_id="B", kwh=None)],

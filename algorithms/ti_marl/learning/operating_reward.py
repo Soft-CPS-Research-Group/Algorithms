@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral, Real
 
-from algorithms.configuration.agents import TIMARLRewardPenalties
+from algorithms.configuration.agents import TIMARLRewardPenalties, timarl_reward_penalties
 
 THESIS_PROFILE = "thesis_common_reward_v1"
 SMOKE_PROFILE = "settlement_smoke"
@@ -50,7 +50,15 @@ def _settled_terms(info: Mapping) -> dict[str, float]:
         raise ValueError("Invalid reward_components")
     community = components.get("community") or {}
     terms = {}
-    if "community_settlement_cost_total" in community:
+    native = info.get("thesis_market_settlement")
+    if native is not None:
+        if not isinstance(native, Mapping) or not native:
+            raise ValueError("Invalid native interval settlement")
+        terms["energy_cost_eur"] = math.fsum(
+            _reading(row["settled_cost_eur"], "settled member cost", signed=True)
+            for row in native.values()
+        )
+    elif "community_settlement_cost_total" in community:
         terms["energy_cost_eur"] = _reading(
             community["community_settlement_cost_total"], "settled cost", signed=True
         )
@@ -120,12 +128,14 @@ def operating_reward(
             raise ValueError(f"Physical ledger disagrees with the simulator for {name}")
         terms[name] = value
     missing = tuple(name for name in TERM_WEIGHTS if name not in terms)
+    if penalties is None:
+        penalties = timarl_reward_penalties({}, profile)
     required = tuple(TERM_WEIGHTS) if profile == THESIS_PROFILE else SMOKE_TERMS
-    if profile == THESIS_PROFILE and penalties is not None:
+    if profile == THESIS_PROFILE:
         required += tuple(key for key in OPTIONAL_TERMS if getattr(penalties, key) > 0)
     unavailable = [name for name in required if name not in terms]
     if unavailable:
         raise ValueError(f"{profile} lacks physical reward terms: {', '.join(unavailable)}")
-    weights = TERM_WEIGHTS if penalties is None else {**TERM_WEIGHTS, **penalties.model_dump()}
+    weights = {**TERM_WEIGHTS, **penalties.model_dump()}
     reward = -math.fsum(weights[name] * terms[name] for name in required) / reference_sites
     return OperatingReward(value=reward, profile=profile, terms=terms, missing_terms=missing)

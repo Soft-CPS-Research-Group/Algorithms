@@ -7,7 +7,7 @@ import random
 import time
 from collections import Counter
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional
 
@@ -20,7 +20,7 @@ from algorithms.agents.maddpg_agent import _select_torch_device
 from algorithms.configuration.agents import TIMARLHyperparameters, canonical_timarl_variant
 from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
 from algorithms.ti_marl.contracts.compatibility import CompatibilitySignature
-from algorithms.ti_marl.contracts.models import TypedTransition, canonical_value
+from algorithms.ti_marl.contracts.models import LocalActionBundle, TypedTransition, canonical_value
 from algorithms.ti_marl.learning.behavior_cloning import (
     TypedBehaviorCloningWarmStart,
 )
@@ -39,6 +39,7 @@ from algorithms.ti_marl.policy.networks import (
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec, validate_reservation_action_slots
 from algorithms.ti_marl.runtime.commands import TypedCommandBuilder
 from algorithms.ti_marl.runtime.feasibility import AnalyticLocalProjector
+from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
 from algorithms.ti_marl.runtime.traces import BufferedTraceWriter
 
 if TYPE_CHECKING:
@@ -706,13 +707,12 @@ class TypedController(BaseAgent):
         ):
             raise ValueError("Fixed allocation requires one static site with 15-minute decisions")
         if "charger_only_local_rule" in self._comparison_settings:
-            from algorithms.agents.baseline_policies import RBCSmartLocalPolicy
-            from algorithms.comparators.rule_inputs import RuleInputs
+            from algorithms.comparators.rule_inputs import ChargerRule, RuleInputs
 
             if float(metadata["seconds_per_time_step"]) != 900.0:
                 raise ValueError("The charger-only comparison requires 15-minute decisions")
             if self._charger_only_rule is None:
-                rule = RBCSmartLocalPolicy(
+                rule = ChargerRule(
                     {
                         **self.config,
                         "algorithm": {
@@ -827,6 +827,67 @@ class TypedController(BaseAgent):
         ) * 1000.0
         self._transition_info = dict(info or {})
 
+    def _charging_rule_output(self, targets):
+        if self._latest_raw_observations is None:
+            raise RuntimeError("The charger-only comparison requires raw observation context")
+        rule = self._charger_only_rule
+        rule.rule.charging = targets
+        return rule.typed_dispatch(
+            self._current_snapshot, self._latest_raw_observations, self.codec, self.actor.group_modes
+        )
+
+    def _combine_charging_dispatch(self, evaluation, rule_without_charging, ev_groups, deadline):
+        """Use the same EV-first Local RBC dispatch as the graph comparator."""
+        snapshot = self._current_snapshot
+        commands = self.codec.encode(snapshot, evaluation.executed)
+        targets = {
+            (site, slot): value / max(1.0, high)
+            for site, names, row, (_, highs) in zip(
+                self.codec.building_names, self.codec.action_names, commands, self.codec.action_bounds,
+                strict=True,
+            )
+            for slot, value, high in zip(names, row, highs, strict=True)
+            if slot.startswith("electric_vehicle_storage_")
+        }
+        if not any(targets.values()):
+            return
+        actual = {bundle.agent_id: bundle for bundle in self._charging_rule_output(targets)}
+        final = []
+        for proposal in evaluation.executed:
+            site = proposal.agent_id
+            if evaluation.traces[site].unresolved:
+                final.append(proposal)
+                continue
+            chosen = actual[site]
+            prior = evaluation.diagnostics[site]
+            expected = {d.group_id: (d.mode, d.fraction) for d in proposal.decisions}
+            changed = any(
+                d.mode != expected[d.group_id][0] or abs(d.fraction - expected[d.group_id][1]) > 1e-8
+                for d in chosen.decisions
+            )
+            if not changed and time.monotonic() <= deadline:
+                final.append(proposal)
+                continue
+            started = time.monotonic()
+            spent = prior["construction_seconds"]
+            budget = min(5.0 - spent, deadline - started)
+            try:
+                if budget <= 0.0:
+                    raise ReservationUnavailable("No decision time left to verify Local RBC response")
+                rule_decisions = {d.group_id: d for d in chosen.decisions if d.group_id not in ev_groups}
+                verified = self.actor.verify_charging_dispatch(
+                    snapshot, chosen, rule_decisions, prior, budget
+                )
+                prior.update(verified)
+                final.append(chosen)
+            except ReservationUnavailable as error:
+                evaluation.traces[site] = replace(evaluation.traces[site], choices=(), unresolved=True)
+                prior.update(no_action=True, verified=False, status="unresolved", reason=str(error))
+                final.append(LocalActionBundle(site, tuple(rule_without_charging[site].values())))
+            prior["construction_seconds"] = spent + time.monotonic() - started
+            prior["site_budget_reached"] = prior["construction_seconds"] >= 5.0
+        evaluation.executed = tuple(final)
+
     def predict(
         self,
         observations: List[np.ndarray],
@@ -856,27 +917,30 @@ class TypedController(BaseAgent):
         if self.thesis_method:
             actor_options["decision_deadline"] = self._decision_deadline
         if self._charger_only_rule is not None:
-            if self._latest_raw_observations is None:
-                raise RuntimeError("The charger-only comparison requires raw observation context")
-            commands = self._charger_only_rule.predict(
-                self._current_snapshot, self._latest_raw_observations
-            )
-            rule_bundles = self.codec.decode_teacher_actions(
-                self._current_snapshot, commands, group_modes=self.actor.group_modes
-            )
-            group_types = {g.group_id: g.group_type for g in self._current_snapshot.action_groups}
-            actor_options["rule_decisions"] = {
-                bundle.agent_id: {
-                    d.group_id: d for d in bundle.decisions if group_types[d.group_id] != "ev_session"
-                }
-                for bundle in rule_bundles
+            ev_groups = {
+                group.group_id for group in self._current_snapshot.action_groups
+                if group.group_type == "ev_session"
             }
+            rule_without_charging = {
+                bundle.agent_id: {
+                    d.group_id: d for d in bundle.decisions if d.group_id not in ev_groups
+                }
+                for bundle in self._charging_rule_output({})
+            }
+            actor_options.update(
+                decision_deadline=self._decision_deadline or time.monotonic() + 10.0,
+                rule_decisions=rule_without_charging,
+            )
         with torch.no_grad():
             evaluation = self.actor(
                 self._current_snapshot,
                 deterministic=bool(deterministic),
                 **actor_options,
             )
+            if self._charger_only_rule is not None:
+                self._combine_charging_dispatch(
+                    evaluation, rule_without_charging, ev_groups, actor_options["decision_deadline"]
+                )
             values = {} if self.thesis_method else self.critic(self._current_snapshot)
             group_values = (
                 {}
@@ -1308,7 +1372,7 @@ class TypedController(BaseAgent):
             step = PrefixStep(
                 current, self._pending["prefix_traces"], community, adjustments,
                 next_values, bool(terminated), bool(truncated),
-                self.actor.step_seconds, community_value,
+                self._interval_duration_seconds(), community_value,
             )
         else:
             with torch.no_grad():
@@ -1362,6 +1426,17 @@ class TypedController(BaseAgent):
             reward_by_agent=reward_by_agent,
             removed=removed,
         )
+
+    def learn_transition(self, transition, schedule):
+        if self.thesis_method and transition.duration_seconds is not None:
+            self._transition_info["duration_seconds"] = transition.duration_seconds
+        return super().learn_transition(transition, schedule)
+
+    def _interval_duration_seconds(self):
+        seconds = float(self._transition_info.get("duration_seconds", self.actor.step_seconds))
+        if not np.isfinite(seconds) or seconds <= 0.0:
+            raise ValueError("TI-MARL requires a finite positive transition duration")
+        return seconds
 
     def _thesis_rewards(self, current, rewards):
         """Environment convention: mean of the per-member community reward signal."""

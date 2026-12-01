@@ -11,7 +11,6 @@ import argparse
 import csv
 import json
 import sys
-from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Mapping, Sequence
 
@@ -432,6 +431,11 @@ def _building_constraints(
         result["grid_import"] = {"unit": "kW", "max": float(total["import_kw"])}
     if total.get("export_kw") is not None:
         result["grid_export"] = {"unit": "kW", "max": float(total["export_kw"])}
+    if agent_id in schema.get("buildings", {}):
+        pv = building.get("pv") or {}
+        rated = pv.get("attributes", {}).get("nominal_power") if pv and pv.get("include", True) else 0.0
+        if rated is not None:
+            result["pv_generation"] = {"unit": "kW", "max": float(rated)}
     background = _phase_routing(schema, agent_id)
     if background:
         result["background_phase_weights"] = background
@@ -444,6 +448,20 @@ def _building_constraints(
         if values:
             result[f"phase_{direction}"] = {"unit": "kW", "max": values}
     return result
+
+
+def _declared_asset_ids(building, agent_id, entity_type):
+    """Use the joining site's own SoftCPS asset declarations."""
+    if entity_type in {"storage", "pv"}:
+        name = "electrical_storage" if entity_type == "storage" else "pv"
+        asset = building.get(name) or {}
+        names = [name] if asset and asset.get("include", True) else []
+    elif entity_type in {"charger", "deferrable_appliance"}:
+        key = "chargers" if entity_type == "charger" else "deferrable_appliances"
+        names = [name for name, asset in (building.get(key) or {}).items() if asset.get("include", True)]
+    else:
+        names = []
+    return sorted(f"{agent_id}/{name}" for name in names)
 
 
 def generate(
@@ -466,7 +484,8 @@ def generate(
     buildings = [str(item) for item in specs["tables"]["building"].get("ids", [])]
     interfaces: Dict[str, Mapping[str, Any]] = {}
     coverage = []
-    for agent_id in buildings:
+    declared = (schema or {}).get("buildings", {})
+    for agent_id in dict.fromkeys((*buildings, *declared)):
         sensors: Dict[str, Any] = {
             "self": _sensor(profiles, specs, "building", "building_meter", "local"),
             "community": _sensor(
@@ -478,74 +497,45 @@ def generate(
             ),
         }
         actuators: Dict[str, Any] = {}
-        counts: Dict[str, int] = {}
-        for entity_type in ("storage", "charger", "ev", "deferrable_appliance", "pv"):
-            rows = [
-                row
-                for (kind, row), owner in owners.items()
-                if kind == entity_type and owner == agent_id
-            ]
-            for row in sorted(rows):
-                counts[entity_type] = counts.get(entity_type, 0) + 1
-                prefix = {
-                    "storage": "battery",
-                    "charger": "charger",
-                    "ev": "ev_session",
-                    "deferrable_appliance": "deferrable",
-                    "pv": "pv",
-                }[entity_type]
-                sensor_id = f"{prefix}_{counts[entity_type]}"
+        for entity_type, prefix in (
+            ("storage", "battery"), ("charger", "charger"), ("ev", "ev_session"),
+            ("deferrable_appliance", "deferrable"), ("pv", "pv"),
+        ):
+            ids = specs["tables"].get(entity_type, {}).get("ids", [])
+            rows = {
+                str(ids[row]): row for (kind, row), owner in owners.items()
+                if kind == entity_type and owner == agent_id and 0 <= row < len(ids)
+            }
+            if agent_id not in buildings:
+                rows.update(dict.fromkeys(_declared_asset_ids(declared[agent_id], agent_id, entity_type)))
+            for i, (entity_id, row) in enumerate(sorted(rows.items()), start=1):
+                sensor_id = f"{prefix}_{i}"
                 sensor_type = SENSOR_TYPES[entity_type]
-                sensors[sensor_id] = _sensor(
-                    profiles,
-                    specs,
-                    entity_type,
-                    sensor_type,
-                    "local",
+                sensors[sensor_id] = _sensor(profiles, specs, entity_type, sensor_type, "local")
+                if entity_type not in {"storage", "charger", "deferrable_appliance"}:
+                    continue
+                lo_charge, hi_charge, lo_discharge, hi_discharge = _schema_asset_limits(
+                    schema, agent_id, entity_type, entity_id
                 )
-                if entity_type in {"storage", "charger", "deferrable_appliance"}:
-                    entity_ids = specs["tables"][entity_type].get("ids", [])
-                    entity_id = str(entity_ids[row]) if row < len(entity_ids) else sensor_id
-                    (
-                        schema_charge_min,
-                        schema_charge_max,
-                        schema_discharge_min,
-                        schema_discharge_max,
-                    ) = _schema_asset_limits(
-                        schema,
-                        agent_id,
-                        entity_type,
-                        entity_id,
+                if row is not None:
+                    hi_charge = hi_charge or _runtime_capability_kw(
+                        specs, payload, entity_type, row, direction="charge"
                     )
-                    runtime_charge = _runtime_capability_kw(
-                        specs,
-                        payload,
-                        entity_type,
-                        row,
-                        direction="charge",
+                    hi_discharge = hi_discharge or _runtime_capability_kw(
+                        specs, payload, entity_type, row, direction="discharge"
                     )
-                    runtime_discharge = _runtime_capability_kw(
-                        specs,
-                        payload,
-                        entity_type,
-                        row,
-                        direction="discharge",
-                    )
-                    actuators[sensor_id] = _actuator(
-                        sensor_id,
-                        sensor_type,
-                        specs,
-                        charge_min_kw=schema_charge_min,
-                        charge_max_kw=schema_charge_max or runtime_charge,
-                        discharge_min_kw=schema_discharge_min,
-                        discharge_max_kw=schema_discharge_max or runtime_discharge,
-                    )
-                    topology = _phase_routing(schema, agent_id, entity_type, entity_id)
-                    if topology:
-                        actuators[sensor_id]["phase_weights"] = topology
-                    physical = _reservation_profile(schema, agent_id, entity_type)
-                    if physical:
-                        actuators[sensor_id]["reservation_profile"] = physical
+                actuator = _actuator(
+                    sensor_id, sensor_type, specs, charge_min_kw=lo_charge,
+                    charge_max_kw=hi_charge, discharge_min_kw=lo_discharge,
+                    discharge_max_kw=hi_discharge,
+                )
+                topology = _phase_routing(schema, agent_id, entity_type, entity_id)
+                if topology:
+                    actuator["phase_weights"] = topology
+                physical = _reservation_profile(schema, agent_id, entity_type)
+                if physical:
+                    actuator["reservation_profile"] = physical
+                actuators[sensor_id] = actuator
         interface = {
             "version": "typed_agent_interface_v1",
             "contract": "ti_marl_v1",
@@ -600,12 +590,21 @@ def generate_simulator_bindings(
     payload: Mapping[str, Any],
     interfaces: Mapping[str, Mapping[str, Any]],
     future_bindings: Mapping[tuple[str, str], str] | None = None,
+    *,
+    schema: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     owners = _owners(specs, payload)
     district_ids = [str(item) for item in specs["tables"]["district"].get("ids", [])]
     result: Dict[str, Any] = {
         "version": "ti_marl_simulator_bindings_v1",
         "agents": {},
+    }
+    declared = (schema or {}).get("buildings", {})
+    active = set(specs["tables"]["building"].get("ids", []))
+    removed = {
+        (str(event.get("target_member_id")), str(event.get("target_asset_id")))
+        for event in (schema or {}).get("topology_events", ())
+        if event.get("operation") == "remove_asset"
     }
     for agent_id, interface in interfaces.items():
         sensor_bindings: Dict[str, Any] = {}
@@ -627,14 +626,19 @@ def generate_simulator_bindings(
                 ]
                 index = counters.get(entity_type, 0)
                 counters[entity_type] = index + 1
-                ordered = sorted(candidates)
+                ordered = sorted(candidates) if agent_id in active else _declared_asset_ids(
+                    declared.get(agent_id, {}), agent_id, entity_type
+                )
                 entity_id = ordered[index] if index < len(ordered) else None
+            key = agent_id, str(sensor_id)
+            entity_id = (future_bindings or {}).get(key, entity_id)
+            optional = key in (future_bindings or {}) or (
+                entity_id is not None and (agent_id, entity_id.split("/", 1)[-1]) in removed
+            )
             sensor_bindings[str(sensor_id)] = {
                 "entity_type": entity_type,
-                "entity_id": dict(future_bindings or {}).get(
-                    (agent_id, str(sensor_id)),
-                    entity_id,
-                ),
+                "entity_id": entity_id,
+                **({"allow_absent": True} if optional else {}),
                 # Identity field names need no verbose per-observation map.
                 # Real adapters add entries only when technology names differ.
                 "observations": {},
@@ -642,10 +646,8 @@ def generate_simulator_bindings(
             if sensor_id in interface.get("actuators", {}):
                 actuator_bindings[str(sensor_id)] = {
                     "entity_type": entity_type,
-                    "entity_id": dict(future_bindings or {}).get(
-                        (agent_id, str(sensor_id)),
-                        entity_id,
-                    ),
+                    "entity_id": entity_id,
+                    **({"allow_absent": True} if optional else {}),
                 }
         result["agents"][agent_id] = {
             "sensors": sensor_bindings,
@@ -722,6 +724,12 @@ def augment_dynamic_assets(
                     discharge_min_kw=discharge_min,
                     discharge_max_kw=discharge_max,
                 )
+                physical = _reservation_profile(schema, source_agent, entity_type)
+                if physical:
+                    interface["actuators"][sensor_id]["reservation_profile"] = physical
+                routing = _phase_routing(schema, agent_id, entity_type, source_asset)
+                if routing:
+                    interface["actuators"][sensor_id]["phase_weights"] = routing
         if entity_type == "pv":
             interface["agent"]["role"] = "prosumer"
         asset_id = str(event.get("target_asset_id") or sensor_id)
@@ -817,29 +825,6 @@ def main() -> int:
     interfaces, coverage = generate(env.entity_specs, payload, schema)
     future_bindings: Mapping[tuple[str, str], str] = {}
     if schema:
-        registered = dict(schema.get("buildings", {}) or {})
-        for agent_id, building in registered.items():
-            if agent_id in interfaces:
-                continue
-            donor_id = next(
-                (
-                    candidate
-                    for candidate, candidate_building in registered.items()
-                    if candidate in interfaces
-                    and bool(candidate_building.get("electrical_storage"))
-                    == bool(building.get("electrical_storage"))
-                    and bool(candidate_building.get("pv")) == bool(building.get("pv"))
-                    and len(candidate_building.get("chargers", {}))
-                    == len(building.get("chargers", {}))
-                    and len(candidate_building.get("deferrable_appliances", {}))
-                    == len(building.get("deferrable_appliances", {}))
-                ),
-                next(iter(interfaces)),
-            )
-            cloned = deepcopy(interfaces[donor_id])
-            cloned["agent"]["id"] = str(agent_id)
-            cloned["description"] = f"Deployment-neutral typed interface for {agent_id}"
-            interfaces[str(agent_id)] = cloned
         future_bindings = augment_dynamic_assets(
             interfaces,
             schema,
@@ -855,6 +840,7 @@ def main() -> int:
             payload,
             interfaces,
             future_bindings,
+            schema=schema,
         ),
         overwrite=args.overwrite,
     )

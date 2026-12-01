@@ -345,6 +345,8 @@ def run_episodes(
             if self._entity_interface_mode:
                 self._entity_next_payload = next_observations_raw
                 self._entity_step_info = dict(step_info or {})
+                if simulator_step.duration_seconds is not None:
+                    self._entity_step_info["duration_seconds"] = simulator_step.duration_seconds
             self._write_phase_progress(
                 phase="env_step_end",
                 episode=episode,

@@ -419,6 +419,34 @@ class JointActor(TypedActor):
         final = domain.reconcile(bundle) if self.independent else bundle
         return bundle, final, SiteTrace(policy_order, tuple(choices)), domain.diagnostics
 
+    def _site_reservation(self, snapshot, site, budget, supervised, rule_decisions):
+        return SiteReservation.from_snapshot(
+            snapshot,
+            site,
+            step_seconds=self.step_seconds,
+            order_seed=self.order_seed,
+            tolerance_soc=self.tolerance_soc,
+            departure_margin_seconds=self.departure_margin_seconds,
+            reserve_programmes_in_certified_window=self.reserve_programmes_in_certified_window,
+            budget_seconds=budget,
+            allow_partial_forecast_horizon=supervised,
+            charging_rule_decisions=rule_decisions,
+        )
+
+    def verify_charging_dispatch(self, snapshot, bundle, rule_decisions, prior, budget):
+        """Check the rule's response to the selected EV requests before dispatch."""
+        domain = self._site_reservation(snapshot, bundle.agent_id, budget, False, rule_decisions)
+        for key, fraction in prior["protected_fractions"].items():
+            if domain.protected.get(key, 0.0) + 1e-8 < fraction:
+                raise ReservationInfeasible(f"{key}: Local RBC response reduced protected service")
+        requests = {}
+        for decision in bundle.decisions:
+            key, mode = decision.group_id, decision.mode
+            scale = domain.power_scale_kw(key, mode) if has_power(mode) else 0.0
+            requests[key] = mode, decision.fraction * scale
+        domain.check_request(requests)
+        return domain.diagnostics
+
     def forward(
         self, snapshot: InterfaceSnapshot, *, deterministic: bool = False,
         decision_deadline=None, rule_decisions=None,
@@ -445,17 +473,9 @@ class JointActor(TypedActor):
                         budget=budget,
                     )
                 else:
-                    domain = SiteReservation.from_snapshot(
-                        snapshot,
-                        site,
-                        step_seconds=self.step_seconds,
-                        order_seed=self.order_seed,
-                        tolerance_soc=self.tolerance_soc,
-                        departure_margin_seconds=self.departure_margin_seconds,
-                        reserve_programmes_in_certified_window=self.reserve_programmes_in_certified_window,
-                        budget_seconds=budget,
-                        allow_partial_forecast_horizon=supervised,
-                        charging_rule_decisions=site_rule if rule_decisions is not None else None,
+                    domain = self._site_reservation(
+                        snapshot, site, budget, supervised,
+                        site_rule if rule_decisions is not None else None,
                     )
                 proposal, verified, traces[site], diagnostics[site] = self._decode_site(
                     snapshot, site, domain, latent, contexts, deterministic, rule_decisions=site_rule,

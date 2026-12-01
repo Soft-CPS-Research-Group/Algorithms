@@ -219,6 +219,30 @@ def test_generator_preserves_charger_minimum_and_maximum_power_bounds():
     assert actions["discharge"]["parameter"]["bounds"] == [0.8, 7.2]
 
 
+def test_generator_uses_joining_sites_own_inventory_limits_and_bindings():
+    from scripts.generate_typed_interfaces import generate_simulator_bindings
+
+    def building(import_kw, charger, charge_kw):
+        return {
+            "electrical_service": {"mode": "single_phase", "limits": {"total": {"import_kw": import_kw}}},
+            "chargers": {charger: {"attributes": {"max_charging_power": charge_kw}}},
+        }
+
+    schema = {"buildings": {
+        "Building_1": building(13.8, "charger_1", 11.0),
+        "Building_9": building(4.0, "wallbox", 3.0),
+    }}
+    specs = entity_specs(("Building_1",))
+    payload = entity_payload(("Building_1",))
+    interfaces, _ = generate(specs, payload, schema)
+    joining = interfaces["Building_9"]
+    assert joining["constraints"]["grid_import"]["max"] == 4.0
+    assert set(joining["actuators"]) == {"charger_1"}
+    assert joining["actuators"]["charger_1"]["actions"]["charge"]["parameter"]["bounds"] == [0, 3.0]
+    bindings = generate_simulator_bindings(specs, payload, interfaces, schema=schema)
+    assert bindings["agents"]["Building_9"]["actuators"]["charger_1"]["entity_id"] == "Building_9/wallbox"
+
+
 def test_public_yaml_contains_no_simulator_contract_section(tmp_path):
     path = _write(tmp_path / "Building_1.yaml", typed_interface_payload("Building_1"))
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))

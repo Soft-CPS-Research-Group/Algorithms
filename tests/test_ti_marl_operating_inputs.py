@@ -209,6 +209,93 @@ def test_local_virtual_cost_is_incremental_and_manager_settles_real_tariff():
     assert controller._thesis_rewards(current, [-0.4, 0]) == (real, {})
 
 
+def test_native_settlement_has_priority_and_incentives_bind_by_site():
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
+
+    controller = object.__new__(TIMARL)
+    controller.reward_profile = "settlement_smoke"
+    controller.reward_penalties = None
+    controller.reference_sites = 3
+    controller.manager = SimpleNamespace(phase="local")
+    controller._transition_info = {
+        "reward_components": {
+            "community": {"community_settlement_cost_total": 0.0},
+            "per_agent": [
+                {"community_grid_import_energy": 0.5, "battery_throughput": 0},
+                {"community_grid_import_energy": 0.5, "battery_throughput": 0},
+            ],
+        },
+    }
+    native = SimpleNamespace(
+        time_step=1, topology_mode="static", buildings=[],
+        _community_market_settlement_history=[[
+            {"building": "B", "grid_import_kwh": 1.0, "grid_export_kwh": 0.0, "settled_cost_eur": 0.0},
+            {"building": "A", "grid_import_kwh": 0.0, "grid_export_kwh": 2.0, "settled_cost_eur": -0.2},
+        ]],
+    )
+    controller._transition_info.update(SoftCPSRewardFeedback().transition_info(native, 0, {}))
+    controller._latest_diagnostics = {}
+    controller._pending = controller.realised_reward = None
+    current = SimpleNamespace(
+        incentives_by_site={"A": (0.06,), "B": (0.06,)}, agent_ids=("A", "B"),
+    )
+    real, shaping = controller._thesis_rewards(current, [])
+    assert real == pytest.approx(0.2 / 3)
+    assert shaping == pytest.approx({"A": 0.0, "B": -0.02})
+
+
+def test_common_coordinator_matches_per_site_inputs_and_resolution(tmp_path):
+    _, base = compile_snapshot(tmp_path)
+    snapshot = ForecastInputs(900).snapshot(base, {}, 0)
+    common, per_site = (
+        CommunitySignal(
+            TIMARLHierarchyConfig(signal=kind, training_phase="coordinator").model_dump(),
+            16, "cpu", 22, 0.99,
+        )
+        for kind in ("learned_common", "learned_per_site")
+    )
+    common.network.load_state_dict(per_site.network.state_dict())
+    shared = common.curves_for(snapshot, training=True)
+    per_site.curves_for(snapshot, training=True)
+    assert set(shared) == set(snapshot.agent_ids)
+    assert len(set(shared.values())) == 1
+    assert len(next(iter(shared.values()))) == 96
+    assert common.decisions[0].raw.shape == (96,)
+    assert per_site.decisions[0].raw.shape == (len(snapshot.agent_ids), 96)
+    assert (common.decisions[0].inputs == per_site.decisions[0].inputs).all()
+
+
+def test_export_fallback_uses_rated_solar_at_missing_lead(tmp_path):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook, reservation_envelopes
+    from algorithms.ti_marl.runtime.reservation import SiteReservation
+    from algorithms.ti_marl.runtime.reservation_inputs import PowerLimit, SiteInputs
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible
+    from tests.test_ti_marl_reservation import example
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    export = LocalConstraint("export", site, "export_headroom_kw", upper_bound=3.0)
+    missing = SiteOutlook(site, ((0.0, 0.0),) * 3, ((0, 0),) * 3)
+    frame = replace(ForecastInputs(900).snapshot(base, {}, 0), constraints=(export,), outlooks=(missing,))
+    registry = SimpleNamespace(for_agent=lambda _: SimpleNamespace(
+        constraints={"grid_export": {"max": 3.0}, "pv_generation": {"max": 8.0}},
+    ))
+    bounds = reservation_envelopes(frame, registry, None)["export"]
+    assert bounds == (-5.0, -5.0)
+    car = replace(example().equipment[0], deadline_seconds=1800)
+    limits = (
+        PowerLimit("import", {"A": 1.0}, "import", 7.0, (7.0, 0.0)),
+        PowerLimit("export", {"A": 1.0}, "export", 3.0, bounds, scope="site"),
+    )
+    with pytest.raises(ReservationInfeasible):
+        SiteReservation.plan(SiteInputs((car,), limits), allow_partial_forecast_horizon=False)
+
+
 def test_net_quarter_hour_counts_export_before_setting_peak():
     meter = ImportPeak()
     assert meter.observe(0, 450, 0.75, 0) == 0

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+from algorithms.ti_marl.contracts.models import LocalConstraint
 from algorithms.ti_marl.contracts.profile_registry import ACTION_PROFILES
 from algorithms.ti_marl.runtime.charging_view import visible_meter, visible_outlooks
 from algorithms.ti_marl.runtime.reservation import SiteReservation
@@ -19,6 +20,18 @@ SLOT_METERS = (
 )
 SLOT_LIMITS = ("charging_headroom_kw", "charging_phase_headroom_kw", "group_import_limit_kw")
 FIXED_MODES = ("IDLE", "START", "CHARGE_EV")
+
+
+def slot_limit(snapshot, site, key, kind):
+    return min(
+        (
+            limit.upper_bound for limit in snapshot.constraints
+            if limit.active and limit.owner_agent_id == site and limit.constraint_type == kind
+            and limit.upper_bound is not None
+            and (not limit.member_group_ids or key in limit.member_group_ids)
+        ),
+        default=None,
+    )
 
 
 def fixed_allocation_domain(snapshot, site, modes, *, tolerance_soc, reserve_programmes, budget):
@@ -55,6 +68,15 @@ def fixed_allocation_domain(snapshot, site, modes, *, tolerance_soc, reserve_pro
 def fixed_allocation_view(snapshot):
     """Keep the policy inputs of the charging comparison separate from solver evidence."""
     modules = {(group.owner_agent_id, group.module_id) for group in snapshot.action_groups}
+    constraints = []
+    for group in snapshot.action_groups:
+        for kind in SLOT_LIMITS:
+            upper = slot_limit(snapshot, group.owner_agent_id, group.group_id, kind)
+            if upper is not None:
+                constraints.append(LocalConstraint(
+                    f"{group.group_id}:{kind}", group.owner_agent_id, kind,
+                    upper_bound=upper, member_group_ids=(group.group_id,),
+                ))
     changes = {
         "action_groups": tuple(
             replace(group, max_discharge_power_kw=0.0, activation_power_kw=0.0)
@@ -69,13 +91,7 @@ def fixed_allocation_view(snapshot):
             and part.policy_input
             and len(part.values) == 1
         ),
-        "constraints": tuple(
-            replace(limit, lower_bound=None, member_group_coefficients=())
-            for limit in snapshot.constraints
-            if limit.active
-            and limit.constraint_type in SLOT_LIMITS
-            and limit.upper_bound is not None
-        ),
+        "constraints": tuple(constraints),
     }
     if hasattr(snapshot, "outlooks"):
         changes["outlooks"] = visible_outlooks(snapshot)

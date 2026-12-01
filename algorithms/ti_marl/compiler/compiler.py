@@ -219,6 +219,7 @@ class TypedInterfaceCompiler:
             "registry_hash": self.interface_registry.registry_hash,
             "mismatch_counts": deepcopy(self._mismatch_counts),
             "unconfirmed_outputs": self._unconfirmed_outputs.copy(),
+            "observed_bindings": self.adapter.observed_bindings.copy(),
         }
 
     def restore_state(self, payload: Mapping[str, Any]) -> None:
@@ -229,6 +230,7 @@ class TypedInterfaceCompiler:
                 seconds_per_time_step=float(payload.get("seconds_per_time_step", 1.0)),
             )
         self.health_deriver.restore_state(payload.get("health", {}))
+        self.adapter.observed_bindings = set(payload.get("observed_bindings", ()))
         self._unconfirmed_outputs = dict(payload.get("unconfirmed_outputs", {}))
         self._mismatch_counts = {
             tuple(key) if not isinstance(key, tuple) else key: int(value)
@@ -241,6 +243,7 @@ class TypedInterfaceCompiler:
             "registry_hash": self.interface_registry.registry_hash,
             "mismatch_counts": deepcopy(self._mismatch_counts),
             "unconfirmed_outputs": self._unconfirmed_outputs.copy(),
+            "observed_bindings": self.adapter.observed_bindings.copy(),
         }
 
     def reset_runtime_state(self, *, new_environment: bool = False) -> None:
@@ -252,6 +255,7 @@ class TypedInterfaceCompiler:
 
     def load_checkpoint_state(self, payload: Mapping[str, Any]) -> None:
         self.health_deriver.restore_state(payload.get("health", {}))
+        self.adapter.observed_bindings = set(payload.get("observed_bindings", ()))
         self._unconfirmed_outputs = dict(payload.get("unconfirmed_outputs", {}))
         self._mismatch_counts = {
             tuple(key) if not isinstance(key, tuple) else key: int(value)

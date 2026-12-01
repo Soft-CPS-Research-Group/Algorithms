@@ -99,8 +99,9 @@ def site_forecast_inputs(snapshot, sites):
 
 
 class PerSiteCommunityPolicy(nn.Module):
-    def __init__(self, width):
+    def __init__(self, width, *, common=False):
         super().__init__()
+        self.common = common
         self.encode = nn.Sequential(nn.Linear(6 * HORIZON, width), nn.Tanh())
         self.attention = nn.MultiheadAttention(width, 1, batch_first=True)
         self.norm = nn.LayerNorm(width)
@@ -112,8 +113,11 @@ class PerSiteCommunityPolicy(nn.Module):
         entities = self.encode(x).unsqueeze(0)
         context, _ = self.attention(entities, entities, entities, need_weights=False)
         latent = self.norm(entities + context).squeeze(0)
-        distribution = Normal(self.location(latent), self.log_scale.clamp(-4, 1).exp())
-        value = self.value(latent.mean(dim=0)).squeeze(-1)
+        pooled = latent.mean(dim=0)
+        distribution = Normal(
+            self.location(pooled if self.common else latent), self.log_scale.clamp(-4, 1).exp()
+        )
+        value = self.value(pooled).squeeze(-1)
         return distribution, value
 
 
@@ -131,17 +135,19 @@ class CommunitySignal(nn.Module):
         super().__init__()
         self.kind = config["signal"]
         self.per_site = self.kind == "learned_per_site"
+        self.matched = self.per_site or self.kind == "learned_common"
         self.phase = config["training_phase"]
         self.bound = config["max_adjustment_eur_kwh"]
         self.peak_weight = config["peak_weight_per_kw"]
-        self.knots = HORIZON if self.per_site else config["curve_knots"]
+        self.knots = HORIZON if self.matched else config["curve_knots"]
         self.ppo_epochs = config.get("ppo_epochs", 4)
         self.clip_eps = config.get("clip_eps", 0.2)
         self.gamma = gamma
         self.timebase_seconds = timebase_seconds
         self.rng = np.random.default_rng(seed)
         self.network = (
-            PerSiteCommunityPolicy(width) if self.per_site else CommunityPolicy(self.knots, width)
+            PerSiteCommunityPolicy(width, common=not self.per_site)
+            if self.matched else CommunityPolicy(self.knots, width)
         ).to(device)
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=config["learning_rate"])
         self.reset()
@@ -168,21 +174,23 @@ class CommunitySignal(nn.Module):
         sites = tuple(sorted(snapshot.agent_ids))
         if not sites:
             return {}
-        if not self.per_site:
+        if not self.matched:
             return dict.fromkeys(sites, self.curve_for(snapshot, training))
         block = math.floor(snapshot.clock_seconds / BLOCK_SECONDS)
         if block == self.block:
             return self.site_curves
+        shape = (len(sites), HORIZON) if self.per_site else (HORIZON,)
         if self.phase == "local" and training:
-            raw = self.rng.normal(size=(len(sites), HORIZON))
+            raw = self.rng.normal(size=shape)
         elif self.phase == "local":
-            raw = np.zeros((len(sites), HORIZON))
+            raw = np.zeros(shape)
         else:
             raw = self._sample(site_forecast_inputs(snapshot, sites), training)
-        self.site_curves = {
-            site: tuple(map(float, curve))
-            for site, curve in zip(sites, self.bound * np.tanh(raw), strict=True)
-        }
+        curves = self.bound * np.tanh(raw)
+        self.site_curves = (
+            {site: tuple(map(float, curve)) for site, curve in zip(sites, curves, strict=True)}
+            if self.per_site else dict.fromkeys(sites, tuple(map(float, curves)))
+        )
         self.block = block
         return self.site_curves
 
@@ -191,11 +199,14 @@ class CommunitySignal(nn.Module):
         sites = tuple(sorted(snapshot.agent_ids))
         if not sites:
             return 0.0
-        inputs = site_forecast_inputs(snapshot, sites) if self.per_site else community_input(snapshot)
+        inputs = site_forecast_inputs(snapshot, sites) if self.matched else community_input(snapshot)
         device = self.network.location.weight.device
         return float(self.network(torch.as_tensor(inputs, device=device))[1])
 
     def curve_for(self, snapshot, training):
+        if self.matched:
+            curves = self.curves_for(snapshot, training)
+            return next(iter(curves.values()), ())
         block = math.floor(snapshot.clock_seconds / BLOCK_SECONDS)
         if block == self.block:
             return self.curve

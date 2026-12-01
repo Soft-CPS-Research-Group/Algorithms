@@ -466,12 +466,19 @@ class PhysicalForecastFeedback:
 def reservation_envelopes(snapshot, registry, error_kw):
     """Bounds conditional on the declared net-load error and equipment ratings.
 
-    A configured scalar bounds each channel separately. Without calibration
-    we leave future limits unknown. On a
+    A configured scalar bounds each channel separately. A missing solar
+    forecast uses the declared or metered installed generation rating for
+    export and contributes no guaranteed generation to import. On a
     phase with unknown baseload distribution, assign all demand (or all PV for
     export) to this phase, and credit no offset from the opposite flow.
     """
     curves = {curve.site: curve for curve in snapshot.outlooks}
+    installed = {}
+    for part in snapshot.observation_parts:
+        if (part.sensor_type == "pv_monitor" and part.observation_id == "installed_power_kw"
+                and part.valid and part.unit == "kW" and len(part.values) == 1
+                and math.isfinite(part.values[0]) and part.values[0] >= 0):
+            installed.setdefault(part.owner_agent_id, []).append(part.values[0])
     result = {}
     for constraint in snapshot.constraints:
         site = constraint.owner_agent_id
@@ -481,8 +488,6 @@ def reservation_envelopes(snapshot, registry, error_kw):
         if error_kw is not None:
             floor = margin or (error_kw, error_kw)
             margin = tuple(max(error_kw, old) for old in floor)
-        if margin is None:
-            continue
         phase = re.search(r"_phase_(L[123])_", constraint.constraint_id)
         export = constraint.constraint_type.startswith("export")
         if constraint.constraint_type not in {
@@ -499,21 +504,29 @@ def reservation_envelopes(snapshot, registry, error_kw):
             rating = rating.get(phase[1]) if isinstance(rating, Mapping) else None
         if rating is None:
             continue
+        rated_pv = spec.get("pv_generation", {}).get("max")
+        if rated_pv is not None and (not math.isfinite(rated_pv) or rated_pv < 0):
+            raise ValueError(f"{site}: invalid installed PV rating")
+        observed_pv = installed.get(site)
+        if observed_pv:
+            rated_pv = max(rated_pv or 0.0, math.fsum(observed_pv))
         bounds = []
         for load, pv, lq, pq in zip(
             curve.values[1], curve.values[2], curve.quality[1], curve.quality[2]
         ):
             # Flat extrapolations are useful policy inputs but cannot silently
             # become a calibrated lower bound on demand or future solar.
-            if lq in (MISSING, PERSISTENCE) and not export:
+            load_calibrated = margin is not None and lq not in (MISSING, PERSISTENCE)
+            pv_calibrated = margin is not None and pq not in (MISSING, PERSISTENCE)
+            if not export and not load_calibrated:
                 break
-            if pq in (MISSING, PERSISTENCE) and export:
+            if export and not pv_calibrated and rated_pv is None:
                 break
             # Independent physical envelopes cannot cross zero. Split passive
             # demand and PV by their declared electrical connection if available.
-            load_lo = max(0.0, load - margin[0]) if lq not in (MISSING, PERSISTENCE) else 0.0
-            pv_lo = max(0.0, pv - margin[1]) if pq not in (MISSING, PERSISTENCE) else 0.0
-            load_hi, pv_hi = load + margin[0], pv + margin[1]
+            load_lo = max(0.0, load - margin[0]) if load_calibrated else 0.0
+            pv_lo = max(0.0, pv - margin[1]) if pv_calibrated else 0.0
+            pv_hi = pv + margin[1] if pv_calibrated else rated_pv
             share = 1.0
             if phase:
                 weights = spec.get("background_phase_weights", {})
@@ -521,7 +534,7 @@ def reservation_envelopes(snapshot, registry, error_kw):
             if export:
                 background = pv_hi if share is None else share * (pv_hi - load_lo)
                 lead = len(bounds)
-                if share is not None and 1 <= lead <= len(curve.passive_export_error_kw):
+                if pv_calibrated and load_calibrated and share is not None and 1 <= lead <= len(curve.passive_export_error_kw):
                     paired = curve.passive_export_error_kw[lead - 1]
                     if paired is not None and lq == pq == ESTIMATED and background > rating:
                         # If only the independent extremes imply overload, a measured
@@ -535,10 +548,12 @@ def reservation_envelopes(snapshot, registry, error_kw):
                         if share * upper <= rating:
                             background = float(rating)
             else:
+                load_hi = load + margin[0]
                 background = load_hi if share is None else share * (load_hi - pv_lo)
             lead = len(bounds)
             if (
                 curve.programme_meter_bounds
+                and pv_calibrated and load_calibrated
                 and share is not None
                 and lq == pq == ESTIMATED
                 and 0 < lead <= len(curve.programme_meter_bounds[int(export)])

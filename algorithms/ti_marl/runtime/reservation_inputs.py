@@ -65,6 +65,7 @@ class Equipment:
     # A pending device advertises this tighter shape for a start issued now.
     start_now_upper_kw: tuple[float, ...] | None = None
     unconfirmed_service_reason: str = "actuation_unconfirmed"
+    local_charge_max_kw: float | None = None
 
 
 @dataclass(frozen=True)
@@ -77,11 +78,14 @@ class PowerLimit:
     future_kw: tuple[float, ...] = ()
     constant: bool = False
     scope: str | None = None
+    require_forecast: bool = False
 
     def at(self, t, offset=0.0):
         if self.constant or t <= 0:
             return self.current_kw
         index = int((t + offset) // 900)
+        if self.require_forecast and index >= len(self.future_kw):
+            raise ReservationUnavailable(f"{self.key}: no certified generation bound for export")
         return self.future_kw[index] if index < len(self.future_kw) else 0.0
 
 
@@ -293,6 +297,32 @@ def _profiles(group, values, dt, tolerance, diagnostics):
             )
             if any(k not in values or values[k] < 0.0 for k in keys):
                 diagnostics.append(f"{group.group_id}:ev_service_state_unavailable")
+                energy = values.get("available_charge_energy_kwh_step")
+                local_power = values.get("available_charge_power_kw")
+                if energy is None and local_power is not None:
+                    energy = values.get("connected_ev_energy_to_full_kwh")
+                local_mode = next(
+                    (mode for mode in modes if mode.name == "CHARGE_EV" and mode.available_now),
+                    None,
+                )
+                if energy is not None and energy > 0 and local_mode is not None:
+                    maximum = min(local_mode.current_max_kw, energy * 3600.0 / dt)
+                    if local_power is not None:
+                        maximum = min(maximum, local_power)
+                    if maximum > 0 and maximum >= local_mode.min_kw:
+                        local_modes = tuple(
+                            replace(mode, available_now=True, available_later=False, forced_fraction=None)
+                            if mode.name in {"IDLE", "CHARGE_EV"} else
+                            replace(mode, available_now=False, available_later=False)
+                            for mode in modes
+                        )
+                        diagnostics.append(f"{group.group_id}:local_charge_envelope")
+                        return Equipment(
+                            group.group_id, local_modes, unconfirmed_service=True,
+                            local_charge_max_kw=maximum,
+                            unconfirmed_service_reason="service_state_unavailable",
+                            measured_request=_measured_ev_request(values, tolerance),
+                        )
                 return Equipment(
                     group.group_id, _idle_modes(modes), unconfirmed_service=True,
                     unconfirmed_service_reason="service_state_unavailable",
@@ -464,6 +494,9 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
             current = limit.nameplate_kw - sign * (net - previous)
         scope = "group" if constant else "phase" if "_phase_" in kind else "site"
         limits.append(
-            PowerLimit(limit.constraint_id, coeff, direction, current, future, constant, scope)
+            PowerLimit(
+                limit.constraint_id, coeff, direction, current, future, constant, scope,
+                require_forecast=direction == "export" and hasattr(snapshot, "reservation_envelopes"),
+            )
         )
     return SiteInputs(units, tuple(limits), tuple(diagnostics))

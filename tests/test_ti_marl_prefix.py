@@ -274,6 +274,28 @@ def test_missing_ev_service_state_preserves_other_equipment(tmp_path):
     assert result.diagnostics[site]["service_status"][charger.group_id] == "service_state_unavailable"
 
 
+def test_missing_soc_admits_only_safe_charge_from_independent_local_envelope(tmp_path):
+    from algorithms.ti_marl.runtime.reservation import SiteReservation
+
+    _, frame = compile_snapshot(tmp_path, buildings=("Building_1",))
+    charger = next(group for group in frame.action_groups if group.group_type == "ev_session")
+    parts = [part for part in frame.observation_parts if part.sensor_id == charger.module_id]
+    soc = next(part for part in parts if part.observation_id == "connected_ev_soc")
+    new = [
+        replace(soc, observation_id=key, part_id=key, feature_names=(key,), values=(value,))
+        for key, value in (("available_charge_power_kw", 3.0), ("connected_ev_energy_to_full_kwh", 0.5))
+    ]
+    snapshot = replace(
+        frame, action_groups=(charger,), constraints=(),
+        observation_parts=tuple(part for part in parts if part is not soc) + tuple(new),
+    )
+    site = SiteReservation.from_snapshot(snapshot, "Building_1")
+    assert set(site.admissible_modes(charger.group_id)) == {"IDLE", "CHARGE_EV"}
+    site.select_mode(charger.group_id, "CHARGE_EV")
+    assert site.fraction_bounds(charger.group_id)[1] * site.power_scale_kw(charger.group_id, "CHARGE_EV") == pytest.approx(2)
+    assert not site.protected
+
+
 def test_complete_decision_budget_prevents_late_solver_calls(tmp_path, monkeypatch):
     from algorithms.ti_marl.runtime.reservation import SiteReservation
 

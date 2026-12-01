@@ -1293,6 +1293,10 @@ class TIMARLHierarchyConfig(BaseModel):
     def validate_signal_training(self):
         if self.training_phase == "coordinator" and self.signal in {"neutral", "rule"}:
             raise ValueError("Coordinator training requires a learned signal")
+        if self.signal in {"learned_common", "learned_per_site"}:
+            if "curve_knots" in self.model_fields_set and self.curve_knots != 96:
+                raise ValueError("The matched learned coordinator signals require 96 adjustments")
+            self.curve_knots = 96
         return self
 
 

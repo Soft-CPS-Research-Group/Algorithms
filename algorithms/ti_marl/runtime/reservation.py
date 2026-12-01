@@ -223,6 +223,7 @@ class SiteReservation:
                 raise ReservationInfeasible("Forecast conflict within a committed interval")
             self.edges = self.edges[: self.edges.index(cut) + 1]
         self.n = len(self.edges) - 1
+        self.charging_rule_decisions = charging_rule_decisions
         for unit in inputs.equipment:
             self._build_equipment(unit)
         forecast_rows = {}
@@ -240,7 +241,6 @@ class SiteReservation:
                     self.model.row({bit: 1.0}, 0.0, 0.0)
         if charging_rule_decisions is not None:
             self._constrain_charging_dispatch(charging_rule_decisions)
-        self.charging_rule_decisions = charging_rule_decisions
         # Service optimisation fixes additional bounds. The diagnostic must
         # start from the original physical problem, before those priorities.
         initial_bounds = tuple(self.model.bounds) if forecast_rows else ()
@@ -338,6 +338,8 @@ class SiteReservation:
             for name, mode in modes.items():
                 if name == "IDLE":
                     continue
+                if t and self.charging_rule_decisions and key in self.charging_rule_decisions:
+                    continue
                 now_ok = mode.available_later if t else mode.available_now
                 if name == "START":
                     duration = len(unit.programme_kw) * unit.programme_step_seconds
@@ -356,11 +358,14 @@ class SiteReservation:
                     starts.append(bit)
                     self._add_programme(unit, lo, bit)
                 elif mode.direction:
-                    if not unit.battery or not now_ok:
+                    local = unit.local_charge_max_kw if t == 0 and name == "CHARGE_EV" else None
+                    if (not unit.battery and local is None) or not now_ok:
                         continue
                     if unit.deadline_seconds is not None and hi > unit.deadline_seconds + 1e-8:
                         continue
                     upper = mode.current_max_kw if t == 0 else mode.rating_kw
+                    if local is not None:
+                        upper = min(upper, local)
                     lower = mode.min_kw
                     if t == 0 and mode.forced_fraction is not None:
                         lower = upper = mode.forced_fraction * mode.current_max_kw
@@ -511,6 +516,8 @@ class SiteReservation:
                 unit = self.units[key]
                 unknown = unit.unconfirmed_import_kw if sign > 0 else unit.unconfirmed_export_kw
                 operating += factor * unknown
+                if t and self.charging_rule_decisions and key in self.charging_rule_decisions:
+                    operating += factor * self._rule_future_adverse_kw(unit, t, sign)
                 for bit, power in self.programmes[limit.direction, key, t].items():
                     if bit is None:
                         operating += sign * factor * power
@@ -533,6 +540,28 @@ class SiteReservation:
                 and limit.scope in {"site", "phase"}
             ):
                 forecast_rows[len(self.model.rows) - 1] = (lo, limit.key, limit.direction)
+
+    def _rule_future_adverse_kw(self, unit, interval, sign):
+        """Bound later independent rule actions without crediting them as controllable."""
+        mode = self.charging_rule_decisions[unit.key].mode
+        if unit.running or mode == "START":
+            # Running and just-started programmes already occupy their verified rows.
+            return 0.0
+        adverse = max(
+            (m.rating_kw for m in unit.modes if m.direction == sign),
+            default=0.0,
+        )
+        if sign < 0 or not unit.programme_kw:
+            return adverse
+        begin, end = self.edges[interval : interval + 2]
+        latest_end = unit.deadline_seconds or 0.0
+        duration = len(unit.programme_kw) * unit.programme_step_seconds
+        future_starts = (
+            start for start in self.edges[1:-1]
+            if start < end and start + duration > begin
+            and start >= unit.earliest_seconds and start + duration <= latest_end
+        )
+        return max(adverse, max(unit.programme_kw)) if any(True for _ in future_starts) else adverse
 
     def _forecast_causes_conflict(self, forecast_rows, initial_bounds, initial_rows):
         """Isolate the cause; no command from this diagnostic model is dispatched."""
@@ -664,8 +693,13 @@ class SiteReservation:
         if name in {"IDLE", "START"}:
             return (0.0, 0.0) if name == "IDLE" else (1.0, 1.0)
         unit = self.units[key]
-        if not mode.available_now or unit.battery is None or mode.current_max_kw <= 0:
+        if not mode.available_now or mode.current_max_kw <= 0:
             return (1.0, 0.0)
+        if unit.battery is None:
+            local = unit.local_charge_max_kw if name == "CHARGE_EV" else None
+            if local is None:
+                return (1.0, 0.0)
+            return mode.min_kw / mode.current_max_kw, local / mode.current_max_kw
         b = unit.battery
         upper_kw = mode.current_max_kw
         if mode.direction == 1:
@@ -970,7 +1004,7 @@ class SiteReservation:
         if commands.keys() != self.units.keys():
             raise ReservationUnavailable("Requested actions do not cover the site's equipment")
         self._constrain_request(commands)
-        self.model.solve()
+        self.witness = self.model.solve()
 
     def _constrain_charging_dispatch(self, rule_decisions):
         """Fix the rule's current commands and leave only EV charging choices open."""

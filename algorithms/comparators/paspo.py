@@ -30,6 +30,7 @@ from algorithms.ti_marl.runtime.fixed_allocation import (
     SLOT_LIMITS,
     SLOT_METERS,
     fixed_allocation_domain,
+    slot_limit,
 )
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
 from algorithms.ti_marl.runtime.reservation_solver import (
@@ -298,16 +299,8 @@ class PASPO(ComparatorInterface):
             for field in SLOT_METERS:
                 values.extend((np.arcsinh(row.get(field, 0.0)), float(field in row)))
             for kind in SLOT_LIMITS:
-                bounds = [
-                    c.upper_bound
-                    for c in snapshot.constraints
-                    if c.owner_agent_id == site
-                    and c.active
-                    and c.constraint_type == kind
-                    and c.upper_bound is not None
-                    and (not c.member_group_ids or key in c.member_group_ids)
-                ]
-                values.extend((np.arcsinh(min(bounds)) if bounds else 0.0, float(bool(bounds))))
+                bound = slot_limit(snapshot, site, key, kind)
+                values.extend((np.arcsinh(bound) if bound is not None else 0.0, float(bound is not None)))
             values.extend(float(self.modes[key] == mode) for mode in FIXED_MODES)
             values.extend((float(group.enabled), np.arcsinh(group.max_charge_power_kw)))
         (curve,) = (c for c in snapshot.outlooks if c.site == site)

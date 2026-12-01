@@ -86,7 +86,6 @@ def test_continuous_training_ledger_matches_operating_reward(requested_kwh):
 
     from algorithms.ti_marl.learning.operating_reward import TERM_WEIGHTS, operating_reward
     from scripts.ti_marl_ev.dose_training import GAMMA, rollout
-    from scripts.ti_marl_ev.intermediate import PRICE
 
     gate = torch.nn.Linear(15, 1)
     watts = torch.nn.Linear(17, 1)
@@ -117,9 +116,10 @@ def test_continuous_training_ledger_matches_operating_reward(requested_kwh):
                 price[0, t] * (max(0.0, delta - net[0, t]) - max(0.0, -net[0, t]))
             ),
             ev_tolerance_kwh=max(0.0, need) if t == 1 else 0.0,
+            ev_excess_kwh=min(delta, max(0.0, -need)),
         )
         cost = -30.0 * operating_reward({"thesis_reward_terms": ledger}, reference_sites=30).value
-        expected += GAMMA**t * (cost + PRICE * min(delta, max(0.0, -need)))
+        expected += GAMMA**t * cost
     assert loss.item() == pytest.approx(expected, abs=1e-9)
     loss.mean().backward()
     assert torch.isfinite(watts.bias.grad).all()

@@ -22,7 +22,7 @@ from algorithms.comparators.interface import (
     policy_meter_values,
     preparation_artifact,
 )
-from algorithms.comparators.rule_inputs import RuleInputs
+from algorithms.comparators.rule_inputs import ChargerRule, RuleInputs
 from algorithms.configuration.comparators import GNNDTSettings
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.ti_marl.learning.operating_reward import operating_reward
@@ -211,13 +211,6 @@ def load_trajectories(path, gamma, *, horizon, total=None, balanced=False):
     if balanced and (set(counts) != TEACHERS or len(set(counts.values())) != 1):
         raise ValueError("GNN-DT needs equal transition counts from all three teachers")
     return windows, counts, intervals, information_intervals, episode_counts, full_block_returns
-
-
-class ChargerRule(RBCSmartLocalPolicy):
-    defer_ev_on_reduction = False
-
-    def _compute_ev_action(self, agent_idx, obs, obs_map, charger_info, bounds, action_name=""):
-        return self.charging.get((self._agent_buildings[agent_idx], action_name), 0.0)
 
 
 class GNNDT(ComparatorInterface):
@@ -452,7 +445,8 @@ class GNNDT(ComparatorInterface):
             self.rb.charging.update(
                 {(site, name): float(output[i]) for i, (name, _) in keys.items()}
             )
-        self.requested = self.rule_inputs.predict(self.snapshot, observations)
+        dispatch = self.rule_inputs.typed_dispatch(self.snapshot, observations, self.codec, MODES)
+        self.requested = self.codec.encode(self.snapshot, dispatch)
         return self.requested
 
     def set_entity_transition_context(self, *, observation_payload, next_observation_payload, info):

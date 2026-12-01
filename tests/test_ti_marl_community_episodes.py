@@ -92,6 +92,7 @@ class SyntheticCommunity:
             False,
             {
                 "thesis_reward_terms": terms,
+                "duration_seconds": 450.0 if self.time_step == 1 else 900.0,
             },
         )
 
@@ -224,6 +225,7 @@ def test_community_calendar_uses_one_learner_and_separates_rollouts(tmp_path, mo
     wrapper.learn(episodes=3, deterministic_finish=True)
 
     assert len(batches) == 2 and list(map(len, batches)) == [2, 3]
+    assert [[step.seconds for step in batch] for batch in batches] == [[450.0, 900.0], [450.0, 900.0, 900.0]]
     assert [row.snapshot.agent_ids for row in batches[0]] == [("Site_A", "Site_B")] * 2
     assert [row.snapshot.agent_ids for row in batches[1]] == [("Site_C", "Site_A", "Site_D")] * 3
     assert batches[0][-1].truncated and not batches[0][-1].terminated

@@ -209,16 +209,28 @@ def test_charger_only_adapter_preserves_local_rule_and_no_policy_action_on_timeo
     model._decision_deadline = None
     # Inject a deterministic setpoint at the Local RBC attachment boundary.
     # Its EV setpoints must have no authority over the learned charger decisions.
-    monkeypatch.setattr(model._charger_only_rule, "predict", lambda *args: [[0.4, -0.5, -0.5]])
+    dispatches = []
+
+    def rule_dispatch(*args):
+        targets = model._charger_only_rule.rule.charging
+        charging = [
+            targets.get((SITE, name), 0.0)
+            for name in model.codec.action_names[0][1:]
+        ]
+        dispatches.append(tuple(charging))
+        return [[0.3 if any(charging) else 0.4, *charging]]
+
+    monkeypatch.setattr(model._charger_only_rule, "predict", rule_dispatch)
     with torch.no_grad():
         head = model.actor.mode_heads["ev_session"]
         head.weight.zero_()
         head.bias.fill_(-20)
         head.bias[model.actor.group_modes["ev_session"].index("CHARGE_EV")] = 20.0
     storage, first, second = model.predict([], deterministic=True)[0]
-    expected_storage = min(storage_limit, 0.4)
+    expected_storage = min(storage_limit, 0.3)
     assert storage == pytest.approx(expected_storage)
     assert first > 0 and second > 0
+    assert dispatches == [(0.0, 0.0), pytest.approx((first, second))]
     assert sum(command.value for command in model._pending["typed_commands"]) <= 5.000001
     trace = model._pending["prefix_traces"][SITE]
     assert {choice.group_type for choice in trace.choices} == {"ev_session"}
@@ -229,7 +241,7 @@ def test_charger_only_adapter_preserves_local_rule_and_no_policy_action_on_timeo
         raise ReservationUnavailable("synthetic timeout")
 
     monkeypatch.setattr(SiteReservation, "from_snapshot", timeout)
-    assert model.predict([], deterministic=True)[0] == pytest.approx([expected_storage, 0.0, 0.0])
+    assert model.predict([], deterministic=True)[0] == pytest.approx([min(storage_limit, 0.4), 0, 0])
     trace = model._pending["prefix_traces"][SITE]
     assert trace.unresolved and not trace.has_policy_decision
     assert not model.actor.replay(charging_site, {SITE: trace})[SITE]
@@ -300,3 +312,10 @@ def test_restricted_views_offer_only_shared_measurements_and_forecast_presence(c
             for part in view.parts_for(SITE)
         )
     assert len(snapshot.outlooks[0].values[0]) == 97
+
+
+def test_fixed_allocation_policy_observes_only_the_binding_cap_per_slot(charging_site):
+    redundant = LocalConstraint("redundant", SITE, "group_import_limit_kw", upper_bound=9)
+    initial = replace(charging_site, constraints=(*charging_site.constraints, redundant))
+    changed = replace(charging_site, constraints=(*charging_site.constraints, replace(redundant, upper_bound=15)))
+    assert fixed_allocation_view(initial).constraints == fixed_allocation_view(changed).constraints

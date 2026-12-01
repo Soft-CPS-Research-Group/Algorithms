@@ -10,6 +10,19 @@ from algorithms.configuration.comparators import ConstructorPriceSettings
 from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED
 
 
+class ChargerRule(RBCSmartLocalPolicy):
+    """Run the local rule after dispatching externally selected EV requests."""
+
+    defer_ev_on_reduction = False
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.charging = {}
+
+    def _compute_ev_action(self, agent_idx, obs, obs_map, charger_info, bounds, action_name=""):
+        return self.charging.get((self._agent_buildings[agent_idx], action_name), 0.0)
+
+
 class RuleInputs:
     def __init__(self, rule, *, shared=False):
         self.rule = rule
@@ -88,6 +101,11 @@ class RuleInputs:
 
     def predict(self, snapshot, raw):
         return self.rule.predict(self.observations(snapshot, raw), deterministic=True)
+
+    def typed_dispatch(self, snapshot, raw, codec, group_modes):
+        return codec.decode_teacher_actions(
+            snapshot, self.predict(snapshot, raw), group_modes=group_modes
+        )
 
 
 class ThesisRBC(ComparatorInterface):

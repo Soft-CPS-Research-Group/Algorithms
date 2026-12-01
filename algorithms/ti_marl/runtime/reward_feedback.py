@@ -30,11 +30,13 @@ def merge_reward_evidence(reported, measured):
     return combined
 
 
-def _settled_cost(env, step):
+def _settlement_rows(env, step):
     history = getattr(env, "_community_market_settlement_history", None)
-    if not history or step >= len(history):
-        return None
-    rows = history[step]
+    return history[step] if history and step < len(history) else ()
+
+
+def _settled_cost(env, step):
+    rows = _settlement_rows(env, step)
     if not rows or any(row.get("settled_cost_eur") is None for row in rows):
         return None
     return math.fsum(row["settled_cost_eur"] for row in rows)
@@ -179,7 +181,23 @@ class SoftCPSRewardFeedback:
     def transition_info(self, env, step, info):
         reported = info.get("thesis_reward_terms", {})
         measured = self(env, step, calendar_truncation=info.get("algorithms_calendar_truncation", False))
-        return {"thesis_reward_terms": merge_reward_evidence(reported, measured)}
+        result = {"thesis_reward_terms": merge_reward_evidence(reported, measured)}
+        rows = _settlement_rows(env, step)
+        if rows and all(
+            row.get("building") is not None
+            and all(row.get(key) is not None for key in ("settled_cost_eur", "grid_import_kwh", "grid_export_kwh"))
+            for row in rows
+        ):
+            settled = {
+                str(row["building"]): {
+                    key: float(row[key]) for key in ("settled_cost_eur", "grid_import_kwh", "grid_export_kwh")
+                }
+                for row in rows
+            }
+            if len(settled) != len(rows):
+                raise ValueError("Duplicate members in interval market settlement")
+            result["thesis_market_settlement"] = settled
+        return result
 
     def __call__(self, env, step, *, calendar_truncation=False):
         if int(env.time_step) != step + 1:

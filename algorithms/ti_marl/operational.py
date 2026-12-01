@@ -110,8 +110,8 @@ class OperatingControl:
             seconds > BLOCK_SECONDS or not math.isclose(BLOCK_SECONDS % seconds, 0)
         ):
             raise ValueError("Local decision steps must divide the 15-minute coordinator period")
-        if self.manager and self.manager.per_site and not math.isclose(seconds, BLOCK_SECONDS):
-            raise ValueError("The per-site coordinator requires 15-minute decisions")
+        if self.manager and self.manager.matched and not math.isclose(seconds, BLOCK_SECONDS):
+            raise ValueError("The matched learned coordinators require 15-minute decisions")
         if self.forecasts is None or seconds != self.forecasts.step_seconds:
             self.forecasts = ForecastInputs(
                 seconds, metered_export_reserve=self.metered_export_reserve,
@@ -306,7 +306,9 @@ class OperatingControl:
         self.realised_reward = result.value
         if hasattr(self, "_thesis_discount"):
             self._thesis_episode_return += self._thesis_discount * result.value
-            self._thesis_discount *= self.learner.gamma
+            self._thesis_discount *= self.learner.gamma_reference ** (
+                self._interval_duration_seconds() / self.learner.timebase
+            )
             self._thesis_intervals += 1
             if self._pending is not None:
                 self._thesis_no_actions += sum(trace.unresolved for trace in traces.values())
@@ -351,31 +353,52 @@ class OperatingControl:
         real = self._real_reward(current, rewards)
         if self.manager is None or self.manager.phase != "local":
             return real, {}
-        rows = self._transition_info["reward_components"]["per_agent"]
-        if len(rows) != len(current.agent_ids):
-            raise ValueError("Missing member settlement for the local training incentive")
+        native = self._transition_info.get("thesis_market_settlement")
+        if native is None:
+            rows = self._transition_info["reward_components"]["per_agent"]
+            if len(rows) != len(current.agent_ids):
+                raise ValueError("Missing member settlement for the local training incentive")
+            imports = {
+                site: row["community_grid_import_energy"]
+                for site, row in zip(current.agent_ids, rows, strict=True)
+            }
+        else:
+            self._validate_settlement_sites(current, native)
+            imports = {site: row["grid_import_kwh"] for site, row in native.items()}
         site_curves = getattr(current, "incentives_by_site", {})
         common = getattr(current, "incentive", ()) or (0.0,)
         adjustments = {}
-        for site, row in zip(current.agent_ids, rows):
-            imported = float(row["community_grid_import_energy"])
+        for site in current.agent_ids:
+            imported = float(imports[site])
             if not math.isfinite(imported) or imported < 0:
                 raise ValueError(f"Invalid settled member import for {site}")
             adjustments[site] = -site_curves.get(site, common)[0] * imported / self.reference_sites
         return real, adjustments
 
+    @staticmethod
+    def _validate_settlement_sites(current, settlement):
+        if settlement.keys() != set(current.agent_ids):
+            raise ValueError("Native interval settlement differs from the active sites")
+
     def _advance_manager(self, rewards, *, training, terminated, truncated):
         # Settlement belongs to the action just executed. Assign it before
         # selecting the next block's signal, including at midnight.
         current = self._pending["snapshot"]
-        community = self._transition_info["reward_components"]["community"]
-        kwh = float(community["community_grid_import_after_settlement"])
-        seconds = self.forecasts.step_seconds
+        native = self._transition_info.get("thesis_market_settlement")
+        if native is None:
+            community = self._transition_info["reward_components"]["community"]
+            kwh = float(community["community_grid_import_after_settlement"])
+            exported = float(community["community_grid_export_after_settlement"])
+        else:
+            self._validate_settlement_sites(current, native)
+            kwh = math.fsum(row["grid_import_kwh"] for row in native.values())
+            exported = math.fsum(row["grid_export_kwh"] for row in native.values())
+        seconds = self._interval_duration_seconds()
         rise = self.manager.peak.observe(
             current.clock_seconds,
             seconds,
             kwh,
-            float(community["community_grid_export_after_settlement"]),
+            exported,
             day=self._market_day(current.clock_seconds),
         )
         if training and self.manager.phase == "coordinator":

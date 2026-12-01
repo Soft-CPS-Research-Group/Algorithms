@@ -57,6 +57,20 @@ def test_same_deadline_fairness_is_fixed_before_policy_choice():
         site.select_fraction(key, 3 / 7.0)
 
 
+def test_charger_only_service_cannot_rely_on_future_rbc_discharge():
+    from algorithms.ti_marl.contracts.models import ActionDecision
+
+    ev = Equipment("EV", (IDLE, CHARGE), Battery(50, 20), 1800, 22)
+    discharge = PowerMode("DISCHARGE_STATIONARY", -1, 0, 4, 4)
+    battery = Equipment("B", (IDLE, discharge), Battery(10, 5))
+    limit = PowerLimit("site", {"EV": 1.0, "B": 1.0}, "import", 4, (4, 0))
+    inputs = SiteInputs((ev, battery), (limit,))
+    assert SiteReservation(inputs).protected["EV"] == pytest.approx(1.0)
+    domain = SiteReservation(inputs, charging_rule_decisions={"B": ActionDecision("B", "IDLE", 0, 0)})
+    assert domain.protected["EV"] == pytest.approx(0.5)
+    assert all(key != "B" or t == 0 for key, t, _ in domain.controls)
+
+
 def test_missing_future_headroom_cannot_be_carried_forward():
     a, b, _ = example().equipment
     site = SiteReservation(SiteInputs((b,), (PowerLimit("site", {"B": 1.0}, "import", 7.0),)))
