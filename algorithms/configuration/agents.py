@@ -1301,6 +1301,8 @@ class TIMARLHyperparameters(BaseModel):
 
     contract_version: Literal["ti_marl_v1"] = "ti_marl_v1"
     method_variant: TIMARLVariant = "legacy"
+    fixed_allocation_modes: dict[str, Literal["IDLE", "START", "CHARGE_EV"]] | None = None
+    charger_only_local_rule: RuleBasedHyperparameters | None = None
     hierarchy: Optional[TIMARLHierarchyConfig] = None
     operating_reward: Literal["environment", "thesis_common_reward_v1", "settlement_smoke"] = (
         "environment"
@@ -1364,6 +1366,28 @@ class TIMARLHyperparameters(BaseModel):
 
     @model_validator(mode="after")
     def validate_learning_architecture(self) -> "TIMARLHyperparameters":
+        fixed = self.fixed_allocation_modes
+        rule = self.charger_only_local_rule
+        if fixed is not None or rule is not None:
+            if self.hierarchy is not None or self.actor.readout != "standard":
+                raise ValueError("Restricted comparisons require the standard actor and neutral signal")
+            if self.reservation_failure != "no_action":
+                raise ValueError("Restricted comparisons require reservation_failure=no_action")
+        if fixed is not None:
+            if self.method_variant not in {"V2-Site-Return", "V5-Choice-Critic"}:
+                raise ValueError("Fixed allocation requires V2-Site-Return or V5-Choice-Critic")
+            if rule is not None or "CHARGE_EV" not in fixed.values() or self.departure_margin_seconds:
+                raise ValueError("Fixed allocation requires a charging slot and PASPO's service settings")
+        if rule is not None:
+            if self.method_variant != "V5-Choice-Critic":
+                raise ValueError("The charger-only comparison requires V5-Choice-Critic")
+            thresholds = rule.thesis_thresholds
+            if thresholds is None or thresholds.community_import_kw_per_member is not None:
+                raise ValueError("The charger-only comparison requires Local RBC thesis thresholds")
+            if rule.basic_price_policy != "forecast_relative" or rule.allow_v2g:
+                raise ValueError("The charger-only rule uses forecast-relative prices with V2G disabled")
+            if not (rule.control_storage and rule.control_deferrables):
+                raise ValueError("Local RBC must control storage and deferrable programmes")
         if (
             self.actor.readout in {"household", "household_start"}
             and self.method_variant != "V5-Choice-Critic"

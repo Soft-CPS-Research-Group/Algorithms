@@ -262,11 +262,16 @@ class OperatingControl:
                     if traces[bundle.agent_id].unresolved:
                         # The entity adapter fills absent simulator slots with
                         # zero. These slots are no policy decision in the trace.
-                        idle = tuple(
-                            ActionDecision(group.group_id, "IDLE", 0.0, 0)
-                            for group in current.groups_for(bundle.agent_id)
+                        commands = {decision.group_id: decision for decision in bundle.decisions}
+                        bundle = replace(
+                            bundle,
+                            decisions=tuple(
+                                commands.get(
+                                    group.group_id, ActionDecision(group.group_id, "IDLE", 0.0, 0)
+                                )
+                                for group in current.groups_for(bundle.agent_id)
+                            ),
                         )
-                        bundle = replace(bundle, decisions=idle)
                     submitted.append(bundle)
                 violations = [
                     prelimit_exceedance_kwh(

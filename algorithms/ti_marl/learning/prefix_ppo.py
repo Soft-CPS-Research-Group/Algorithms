@@ -122,8 +122,11 @@ class PrefixPPO:
         ):
             self.rollout.clear()
             return {"sampled_choices": 0.0}
-        self.actor.encoder.begin_replay_preparation_cache()
-        self.critic.encoder.begin_replay_preparation_cache()
+        # Restricted policy views are rebuilt on demand, so their identities
+        # cannot safely index the replay preparation cache.
+        if not (self.actor.fixed_allocation_modes is not None or self.actor.charger_only):
+            self.actor.encoder.begin_replay_preparation_cache()
+            self.critic.encoder.begin_replay_preparation_cache()
         try:
             for _ in range(self.ppo_epochs):
                 value_loss = 0.0

@@ -25,15 +25,20 @@ from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.runtime.atomic import atomic_json
 from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
 from algorithms.ti_marl.learning.operating_reward import operating_reward
-from algorithms.ti_marl.runtime.reservation import SiteReservation
-from algorithms.ti_marl.runtime.reservation_inputs import (
-    read_site_inputs,
+from algorithms.ti_marl.runtime.fixed_allocation import (
+    FIXED_MODES,
+    SLOT_LIMITS,
+    SLOT_METERS,
+    fixed_allocation_domain,
 )
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
-from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible
+from algorithms.ti_marl.runtime.reservation_solver import (
+    ReservationInfeasible,
+    ReservationUnavailable,
+)
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
-PREPARATION_SCHEMA = "paspo-debias-v2"
+PREPARATION_SCHEMA = "paspo-debias-v3"
 MAX_DOMAINS = 256
 SAMPLES_PER_DOMAIN = 256
 MAX_DOMAIN_PROPOSALS = 100_000
@@ -113,20 +118,6 @@ def debias_samples(model, ordered, rng, budget):
         if len(result) == SAMPLES_PER_DOMAIN:
             return result, attempt
     raise ValueError("PASPO de-biasing unavailable within the declared proposal budget")
-
-
-SLOT_METERS = (
-    "connected_ev_soc",
-    "connected_ev_required_soc_departure",
-    "connected_ev_battery_capacity_kwh",
-    "hours_until_departure",
-    "connected_state",
-    "last_applied_power_kw",
-    "electrical_storage_soc",
-    "remaining_energy_kwh",
-)
-SLOT_LIMITS = ("charging_headroom_kw", "charging_phase_headroom_kw", "group_import_limit_kw")
-FIXED_MODES = ("IDLE", "START", "CHARGE_EV")
 
 
 class AllocationPolicy(nn.Module):
@@ -285,34 +276,17 @@ class PASPO(ComparatorInterface):
             self.teacher.attach_environment(**kwargs)
 
     def _domain(self, site):
-        status = self.snapshot
         options = self.settings
-        group_types = {g.group_id: g.group_type for g in status.groups_for(site)}
-        if group_types.keys() != self.modes.keys():
-            raise ValueError("PASPO fixed mode map differs from the declared equipment inventory")
-        for key, mode in self.modes.items():
-            if mode not in MODES[group_types[key]]:
-                raise ValueError(
-                    f"PASPO fixed mode {mode} is incompatible with {key} ({group_types[key]})"
-                )
-        inputs = read_site_inputs(status, site, 900, options.ev_service_tolerance_ratio)
-        domain = SiteReservation.plan(
-            inputs,
-            step_seconds=900,
-            group_order=tuple(sorted(u.key for u in inputs.equipment)),
-            reserve_programmes_in_certified_window=options.reserve_programmes_in_certified_window,
-            budget_seconds=options.sample_domain_budget_seconds
+        return fixed_allocation_domain(
+            self.snapshot,
+            site,
+            self.modes,
+            tolerance_soc=options.ev_service_tolerance_ratio,
+            reserve_programmes=options.reserve_programmes_in_certified_window,
+            budget=options.sample_domain_budget_seconds
             if self.gather
             else options.reservation_budget_seconds,
         )
-        if set(domain.units) != set(self.modes):
-            raise ValueError("PASPO fixed mode map differs from the declared equipment inventory")
-        for key in domain.group_order:
-            requested = self.modes[key]
-            available = domain.equipment_modes(key)
-            mode = requested if requested in available else "IDLE"
-            domain.select_mode(key, mode)
-        return domain
 
     def _view(self, snapshot, site):
         obs = policy_meter_values(snapshot, site)
@@ -346,6 +320,18 @@ class PASPO(ComparatorInterface):
             self.samples["replay_steps"] += 1
             if len(self.samples["domains"]) >= MAX_DOMAINS:
                 return self.teacher.predict(observations, deterministic=True)
+        try:
+            return self._predict(site, observations, deterministic)
+        except ReservationUnavailable:
+            if self.gather:
+                return self.teacher.predict(observations, deterministic=True)
+            bundle = LocalActionBundle(
+                site, tuple(ActionDecision(key, "IDLE", 0.0, 0) for key in self.slots)
+            )
+            self.sample = Allocation(self._view(self.snapshot, site), (), bundle)
+            return self.codec.encode(self.snapshot, (bundle,))
+
+    def _predict(self, site, observations, deterministic):
         domain = self._domain(site)
         if self.gather:
             ordered = [

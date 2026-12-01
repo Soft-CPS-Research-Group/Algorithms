@@ -26,46 +26,12 @@ from algorithms.comparators.rule_inputs import RuleInputs
 from algorithms.configuration.comparators import GNNDTSettings
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.ti_marl.learning.operating_reward import operating_reward
+from algorithms.ti_marl.runtime.charging_view import CHARGER_FIELDS, EV_FIELDS, SITE_FIELDS
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
 TEACHERS = {"bau", "local_rbc", "ideal_optimisation"}
 GRAPH_SCHEMA = "charging-graph-v2"
-SITE_FIELDS = (
-    "electricity_pricing",
-    "non_shiftable_load",
-    "pv_power_kw",
-    "net_power_kw",
-    "community_import_power_kw",
-    "community_export_power_kw",
-    "community_pv_power_kw",
-    "community_net_power_kw",
-    "charging_building_headroom_kw",
-    "charging_building_export_headroom_kw",
-    "charging_phase_L1_headroom_kw",
-    "charging_phase_L2_headroom_kw",
-    "charging_phase_L3_headroom_kw",
-    "charging_phase_L1_export_headroom_kw",
-    "charging_phase_L2_export_headroom_kw",
-    "charging_phase_L3_export_headroom_kw",
-    "site_import_rating_kw",
-    "site_export_rating_kw",
-)
-CHARGER_FIELDS = (
-    "last_applied_power_kw",
-    "connected_state",
-    "hours_until_departure",
-    "rated_charge_kw",
-    "phase_L1_share",
-    "phase_L2_share",
-    "phase_L3_share",
-)
-EV_FIELDS = (
-    "connected_ev_soc",
-    "connected_ev_required_soc_departure",
-    "connected_ev_battery_capacity_kwh",
-    "hours_until_departure",
-)
 NODE_TYPES = 4  # Site, charger, connected EV and shared charging group.
 FEATURES = NODE_TYPES + 2 * max(map(len, (SITE_FIELDS, CHARGER_FIELDS, EV_FIELDS))) + 3 * 96 * 2
 

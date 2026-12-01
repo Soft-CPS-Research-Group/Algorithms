@@ -17,6 +17,8 @@ from algorithms.configuration.agents import canonical_timarl_variant
 from algorithms.ti_marl.contracts.models import ActionDecision, InterfaceSnapshot, LocalActionBundle
 from algorithms.ti_marl.policy.forecast_encoder import ForecastEncoder
 from algorithms.ti_marl.policy.networks import TypedActor, TypedSnapshotEncoder
+from algorithms.ti_marl.runtime.charging_view import charging_policy_view
+from algorithms.ti_marl.runtime.fixed_allocation import fixed_allocation_domain, fixed_allocation_view
 from algorithms.ti_marl.runtime.reservation import SiteReservation, group_order_for
 from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible, ReservationUnavailable
 
@@ -236,12 +238,18 @@ class JointActor(TypedActor):
         self.reserve_programmes_in_certified_window = False
         self.reservation_failure = "no_action"
         self.order_seed = 0
+        self.fixed_allocation_modes = None
+        self.charger_only = False
         self.memory = PrefixMemory(self.d_model, max(map(len, self.group_modes.values())))
         self.domain_context = nn.Linear(8 + self.memory.mode_count, self.d_model)
         self.selected_mode = nn.Embedding(self.memory.mode_count, self.d_model)
         self.condition = nn.LayerNorm(self.d_model)
 
     def _contexts(self, snapshot):
+        if self.fixed_allocation_modes is not None:
+            snapshot = fixed_allocation_view(snapshot)
+        if self.charger_only:
+            snapshot = charging_policy_view(snapshot)
         requests = [(snapshot, site) for site in snapshot.agent_ids]
         if not requests:
             return {}
@@ -300,17 +308,30 @@ class JointActor(TypedActor):
         score, _ = self._score(dist, c, group_context)
         return replace(c, old_log_prob=float(score.detach()), behavior_parameters=parameters)
 
-    def _decode_site(self, snapshot, site, domain, site_latent, contexts, deterministic):
+    def _decode_site(
+        self, snapshot, site, domain, site_latent, contexts, deterministic, *, rule_decisions,
+    ):
         order = tuple(domain.group_order)
+        policy_order = tuple(key for key in order if key in contexts)
         groups = {g.group_id: g for g in snapshot.groups_for(site)}
-        state = self.memory.start([contexts[key] for key in order], site_latent)
+        state = self.memory.start([contexts[key] for key in policy_order], site_latent)
         modes, fractions, log_probs, choices = {}, {}, {}, []
         for key in order:
             group = groups[key]
             vocabulary = self.group_modes[group.group_type]
-            allowed = (
-                domain.equipment_modes(key) if self.independent else domain.admissible_modes(key)
-            )
+            if key in rule_decisions:
+                mode = rule_decisions[key].mode
+                domain.select_mode(key, mode)
+                modes[key] = vocabulary.index(mode)
+                log_probs[key] = 0.0
+                continue
+            preselected = key in domain.fixed_modes
+            if preselected:
+                allowed = (domain.fixed_modes[key],)
+            elif self.independent:
+                allowed = domain.equipment_modes(key)
+            else:
+                allowed = domain.admissible_modes(key)
             indices = tuple(i for i, name in enumerate(vocabulary) if name in allowed)
             if not indices:
                 raise ValueError(f"No registered admissible mode for {key}: {allowed}")
@@ -322,7 +343,8 @@ class JointActor(TypedActor):
             modes[key] = c.mode
             log_probs[key] = c.old_log_prob
             if not self.independent:
-                domain.select_mode(key, vocabulary[c.mode])
+                if not preselected:
+                    domain.select_mode(key, vocabulary[c.mode])
                 if key == order[-1]:
                     verified = domain.diagnostics
                     levels = verified["protected_fractions"].values()
@@ -342,6 +364,11 @@ class JointActor(TypedActor):
             vocabulary = self.group_modes[group.group_type]
             idx = modes[key]
             mode = vocabulary[idx]
+            if key in rule_decisions:
+                value = rule_decisions[key].fraction
+                domain.select_fraction(key, value)
+                fractions[key] = value
+                continue
             value = 0.0 if mode == "IDLE" else 1.0
             if has_power(mode):
                 lo, hi = (
@@ -390,39 +417,61 @@ class JointActor(TypedActor):
             ),
         )
         final = domain.reconcile(bundle) if self.independent else bundle
-        return bundle, final, SiteTrace(order, tuple(choices)), domain.diagnostics
+        return bundle, final, SiteTrace(policy_order, tuple(choices)), domain.diagnostics
 
-    def forward(self, snapshot: InterfaceSnapshot, *, deterministic: bool = False, decision_deadline=None):
+    def forward(
+        self, snapshot: InterfaceSnapshot, *, deterministic: bool = False,
+        decision_deadline=None, rule_decisions=None,
+    ):
         raw, final, traces, diagnostics = [], [], {}, {}
+        if self.charger_only and rule_decisions is None:
+            raise RuntimeError("The charger-only policy requires Local RBC dispatch")
         supervised = self.reservation_failure == "verified_fallback"
         if not supervised and decision_deadline is None:
             decision_deadline = monotonic() + 10.0
         for site, (latent, contexts) in self._contexts(snapshot).items():
             site_started = monotonic()
             domain = None
+            site_rule = rule_decisions[site] if rule_decisions is not None else {}
             try:
                 budget = 5.0 if supervised else min(5.0, decision_deadline - site_started)
                 if budget <= 0.0:
                     raise ReservationUnavailable("Complete decision time budget expired")
-                domain = SiteReservation.from_snapshot(
-                    snapshot,
-                    site,
-                    step_seconds=self.step_seconds,
-                    order_seed=self.order_seed,
-                    tolerance_soc=self.tolerance_soc,
-                    departure_margin_seconds=self.departure_margin_seconds,
-                    reserve_programmes_in_certified_window=self.reserve_programmes_in_certified_window,
-                    budget_seconds=budget,
-                    allow_partial_forecast_horizon=supervised,
-                )
+                if self.fixed_allocation_modes is not None:
+                    domain = fixed_allocation_domain(
+                        snapshot, site, self.fixed_allocation_modes,
+                        tolerance_soc=self.tolerance_soc,
+                        reserve_programmes=self.reserve_programmes_in_certified_window,
+                        budget=budget,
+                    )
+                else:
+                    domain = SiteReservation.from_snapshot(
+                        snapshot,
+                        site,
+                        step_seconds=self.step_seconds,
+                        order_seed=self.order_seed,
+                        tolerance_soc=self.tolerance_soc,
+                        departure_margin_seconds=self.departure_margin_seconds,
+                        reserve_programmes_in_certified_window=self.reserve_programmes_in_certified_window,
+                        budget_seconds=budget,
+                        allow_partial_forecast_horizon=supervised,
+                        charging_rule_decisions=site_rule if rule_decisions is not None else None,
+                    )
                 proposal, verified, traces[site], diagnostics[site] = self._decode_site(
-                    snapshot, site, domain, latent, contexts, deterministic
+                    snapshot, site, domain, latent, contexts, deterministic, rule_decisions=site_rule,
                 )
                 if not supervised and monotonic() > decision_deadline:
                     raise ReservationUnavailable("Complete decision time budget expired")
             except ReservationUnavailable as error:
-                proposal = LocalActionBundle(site, ())
-                order = group_order_for(snapshot, site, self.order_seed)
+                proposal = LocalActionBundle(site, tuple(site_rule.values()))
+                order = (
+                    tuple(sorted(self.fixed_allocation_modes))
+                    if self.fixed_allocation_modes is not None
+                    else tuple(
+                        key for key in group_order_for(snapshot, site, self.order_seed)
+                        if key in contexts
+                    )
+                )
                 if supervised:
                     if domain is None:
                         raise
@@ -503,6 +552,8 @@ class PrefixCritic(nn.Module):
         nn.init.zeros_(self.community_reward_value.weight)
         nn.init.zeros_(self.community_reward_value.bias)
         self.order_seed = 0
+        self.fixed_allocation = False
+        self.charger_only = False
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         for key, value in self.community_reward_value.state_dict().items():
@@ -510,6 +561,10 @@ class PrefixCritic(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def prefix_values(self, snapshot, traces=None, *, include_community=False):
+        if self.fixed_allocation:
+            snapshot = fixed_allocation_view(snapshot)
+        if self.charger_only:
+            snapshot = charging_policy_view(snapshot)
         sites = snapshot.agent_ids
         if not sites:
             return ({}, self.community_reward_value.weight.new_zeros(())) if include_community else {}
@@ -561,7 +616,12 @@ class PrefixCritic(nn.Module):
             trace = (
                 traces[site]
                 if traces is not None
-                else SiteTrace(group_order_for(snapshot, site, self.order_seed), ())
+                else SiteTrace(
+                    tuple(sorted(context))
+                    if self.fixed_allocation
+                    else group_order_for(snapshot, site, self.order_seed),
+                    (),
+                )
             )
             state = self.memory.start([context[key] for key in trace.order], queries[i])
             states = [self.memory.read(state, queries[i])]

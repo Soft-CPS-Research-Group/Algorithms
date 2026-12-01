@@ -97,10 +97,13 @@ class SiteReservation:
         budget_seconds=5.0,
         envelopes=None,
         allow_partial_forecast_horizon=True,
+        charging_rule_decisions=None,
     ):
         deadline = monotonic() + budget_seconds
         inputs = read_site_inputs(snapshot, agent_id, step_seconds, tolerance_soc, envelopes)
         order = group_order_for(snapshot, agent_id, order_seed)
+        if charging_rule_decisions:
+            order = tuple(sorted(order, key=lambda group: group not in charging_rule_decisions))
         remaining = deadline - monotonic()
         if remaining <= 0.0:
             raise ReservationUnavailable("Site reservation time budget expired")
@@ -112,6 +115,7 @@ class SiteReservation:
             group_order=order,
             budget_seconds=remaining,
             allow_partial_forecast_horizon=allow_partial_forecast_horizon,
+            charging_rule_decisions=charging_rule_decisions,
             block_offset_seconds=getattr(snapshot, "clock_seconds", snapshot.timestamp_seconds)
             % 900.0,
         )
@@ -161,6 +165,8 @@ class SiteReservation:
         block_offset_seconds=0.0,
         departure_margin_seconds=0.0,
         reserve_programmes_in_certified_window=False,
+        declared_modes=None,
+        charging_rule_decisions=None,
         _forecast_alert=None,
     ):
         if not 0 < step_seconds <= 86400 or not math.isfinite(step_seconds):
@@ -222,6 +228,19 @@ class SiteReservation:
         forecast_rows = {}
         for limit in inputs.limits:
             self._build_limit(limit, forecast_rows)
+        self.declared_modes = {}
+        if declared_modes is not None:
+            for key, requested in declared_modes.items():
+                self.declared_modes[key] = (
+                    requested if requested in self.equipment_modes(key) else "IDLE"
+                )
+                self._constrain_mode(key, self.declared_modes[key])
+            for (key, interval, mode), bit in self.binary.items():
+                if interval > 0 and mode != declared_modes[key]:
+                    self.model.row({bit: 1.0}, 0.0, 0.0)
+        if charging_rule_decisions is not None:
+            self._constrain_charging_dispatch(charging_rule_decisions)
+        self.charging_rule_decisions = charging_rule_decisions
         # Service optimisation fixes additional bounds. The diagnostic must
         # start from the original physical problem, before those priorities.
         initial_bounds = tuple(self.model.bounds) if forecast_rows else ()
@@ -691,8 +710,16 @@ class SiteReservation:
             return self.mode_cache[key]
         if key != self.group_order[len(self.fixed_modes)]:
             raise ValueError("Modes must follow the site decision order")
+        known = self.declared_modes.get(key)
+        if self.charging_rule_decisions is not None and key in self.charging_rule_decisions:
+            known = self.charging_rule_decisions[key].mode
+        if known is not None:
+            self.mode_cache[key] = (known,)
+            return self.mode_cache[key]
         allowed = []
         for name, mode in self.modes[key].items():
+            if self.charging_rule_decisions is not None and name == "DISCHARGE_EV":
+                continue
             if not mode.available_now or (name != "IDLE" and (key, 0, name) not in self.binary):
                 continue
             old = self._fix_mode(key, name)
@@ -942,21 +969,44 @@ class SiteReservation:
         """
         if commands.keys() != self.units.keys():
             raise ReservationUnavailable("Requested actions do not cover the site's equipment")
+        self._constrain_request(commands)
+        self.model.solve()
+
+    def _constrain_charging_dispatch(self, rule_decisions):
+        """Fix the rule's current commands and leave only EV charging choices open."""
+        commands = {}
+        for key in self.units:
+            if key in rule_decisions:
+                decision = rule_decisions[key]
+                mode = decision.mode
+                power = (
+                    decision.fraction * self.power_scale_kw(key, mode)
+                    if (key, 0, mode) in self.controls else 0.0
+                )
+                commands[key] = mode, power
+        for (key, _, mode), bit in self.binary.items():
+            if key not in rule_decisions and mode == "DISCHARGE_EV":
+                self.model.row({bit: 1.0}, 0.0, 0.0)
+        self._constrain_request(commands)
+
+    def _constrain_mode(self, key, mode):
+        for candidate in self.modes[key]:
+            bit = self.binary.get((key, 0, candidate))
+            if bit is not None:
+                selected = float(candidate == mode)
+                self.model.row({bit: 1.0}, selected, selected)
+
+    def _constrain_request(self, commands):
         for key, (mode, signed_kw) in commands.items():
             if not math.isfinite(signed_kw):
                 raise ReservationUnavailable(f"{key}: unknown requested power")
             if mode not in self.equipment_modes(key):
                 raise ReservationInfeasible(f"{key}: requested mode is unavailable")
-            for candidate in self.modes[key]:
-                bit = self.binary.get((key, 0, candidate))
-                if bit is not None:
-                    selected = float(candidate == mode)
-                    self.model.row({bit: 1.0}, selected, selected)
+            self._constrain_mode(key, mode)
             col = self.controls.get((key, 0, mode))
             if col is not None:
                 power = abs(signed_kw)
                 self.model.row({col: 1.0}, power, power)
-        self.model.solve()
 
     def reconcile(self, raw):
         """Minimum altered modes, then minimum normalised power change (V0)."""

@@ -52,6 +52,14 @@ The strict Chapter 7 reward uses the reconciled request at the simulator boundar
 
 The simulator recipes record a failed construction as a site decision without an action. The SoftCPS adapter fills the absent slots with zeros. An operational integration with supervision can explicitly select `reservation_failure: verified_fallback` to use a certified command when the initial reservation was available. Decision traces distinguish those commands from decisions supplied by the actor.
 
+### Chapter 7 charging comparisons
+
+The [fixed-allocation recipe](../../configs/templates/rl/ti_marl_chapter7_fixed_allocation.yaml) shares PASPO's declared modes, observations, lexicographic slot order and reservation model. Select `V2-Site-Return` or `V5-Choice-Critic` with `pipeline.0.hyperparameters.method_variant`. Both learn charging power. Fixed modes and singleton power intervals contribute zero policy likelihood. The reservation protects the service attainable under the declared modes. An idle stationary battery cannot supply charging power in the continuation. PASPO preparation archives for the shared domain use schema `paspo-debias-v3`.
+
+The [charger-only recipe](../../configs/templates/rl/ti_marl_chapter7_charger_only.yaml) uses the declared Local RBC and its issued forecasts for the other equipment. TI-MARL applies the typed port bounds to those requests and holds the resulting commands fixed while constructing the EV dispatch. The existing GNN-DT controller allocates EV power first, applies the same local rule to the remaining headroom and returns its flat action vector. The learned TI-MARL prefix and PPO likelihood include only charging decisions. If construction fails, the admitted rule commands still go out and the charger slots idle. The common action audit measures the combined request and checks it against its unrestricted service reference, which can differ from the service attainable under a restricted authority.
+
+The two recipes are development configurations. They have unit and synthetic coverage. The campaign calendar, selected validation recipes and SoftCPS deployment results remain to be verified.
+
 ### Training one policy across communities
 
 For Chapter 7, pass an ordered `training.community_episodes` calendar of assembled schemas. Each row selects one community, one inclusive window and one exogenous seed. Keep the union of the active and joining sites' typed interfaces and bindings in the stage's usual registry. The base `simulator` settings describe the optional deterministic evaluation episode. `training.episodes` is inferred from the calendar when omitted.

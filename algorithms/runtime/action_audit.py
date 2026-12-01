@@ -317,8 +317,11 @@ class RequestedActionAudit:
             "ThesisMATD3",
         }
         self.allow_partial_forecast_horizon = (
-            not getattr(controller.model, "thesis_method", False)
-            or controller.model.actor.reservation_failure == "verified_fallback"
+            stage["algorithm"] != "PASPO"
+            and (
+                not getattr(controller.model, "thesis_method", False)
+                or controller.model.actor.reservation_failure == "verified_fallback"
+            )
         )
         self.seconds = float(controller.env.seconds_per_time_step)
         self.live = {}
