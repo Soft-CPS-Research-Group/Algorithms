@@ -962,6 +962,13 @@ class TypedInterfaceCompiler:
         rows = []
         safety_paths = []
         charger_paths = []
+        phase_meters = {
+            part.observation_id for (site, _), part in parts.items()
+            if site == group.owner_agent_id and part.sensor_type == "building_meter"
+            and part.valid and part.health == HealthState.HEALTHY and not part.estimated
+            and part.age_seconds == 0.0 and part.unit == "kW"
+            and len(part.values) == 1 and np.isfinite(part.values[0])
+        }
         for sensor in interface.sensors:
             for observation in sensor.observations:
                 path = observation.path
@@ -978,7 +985,17 @@ class TypedInterfaceCompiler:
                         )
                     )
                 ):
-                    safety_paths.append(path)
+                    phase_headroom = re.fullmatch(
+                        r"charging_phase_(l[123])_(export_)?headroom_kw", meter_name
+                    )
+                    has_alternative = False
+                    if phase_headroom:
+                        phase = phase_headroom[1].upper()
+                        side = "export" if phase_headroom[2] else "import"
+                        ratings = interface.constraints.get(f"phase_{side}", {}).get("max", {})
+                        has_alternative = phase in ratings and f"charging_phase_{phase}_power_kw" in phase_meters
+                    if not has_alternative:
+                        safety_paths.append(path)
                 source = parts.get((group.owner_agent_id, path))
                 if sensor.sensor_id == actuator.actuator_id or (
                     source is not None
@@ -1276,58 +1293,38 @@ class TypedInterfaceCompiler:
                     ),
                 )
             )
-            for phase, upper_bound in sorted(
-                self._phase_headrooms(parts, agent_id, export=False).items()
+            for export, direction, prefix, running in (
+                (False, "import", "charging", current_charge_power),
+                (True, "export", "export", current_export_power),
             ):
-                coefficients = tuple(
-                    sorted(
-                        (group_id, weights[phase])
-                        for group_id, weights in phase_weights.items()
-                        if weights.get(phase, 0.0) > 0.0
-                    )
+                ratings = interface.constraints.get(f"phase_{direction}", {}).get("max", {})
+                headrooms = self._phase_headrooms(parts, agent_id, export=export)
+                unknown_wiring = any(
+                    group.owner_agent_id == agent_id
+                    and group.group_id not in phase_weights
+                    and (group.output_unconfirmed or any(p.valid and p.mode != "IDLE" for p in group.ports))
+                    for group in groups
                 )
-                if coefficients:
-                    upper_bound += sum(
-                        current_charge_power.get(group_id, 0.0) * coefficient
+                for phase in sorted(ratings.keys() | headrooms.keys()):
+                    coefficients = tuple(sorted(
+                        (group_id, weights[phase]) for group_id, weights in phase_weights.items()
+                        if weights.get(phase, 0.0) > 0.0
+                    ))
+                    if not coefficients and phase not in ratings and not unknown_wiring:
+                        continue
+                    upper_bound = None if unknown_wiring else headrooms.get(phase, 0.0) + sum(
+                        running.get(group_id, 0.0) * coefficient
                         for group_id, coefficient in coefficients
                     )
-                    constraints.append(
-                        LocalConstraint(
-                            constraint_id=f"{agent_id}:charging_phase_{phase}_headroom_kw",
-                            owner_agent_id=agent_id,
-                            constraint_type="charging_phase_headroom_kw",
-                            nameplate_kw=interface.constraints.get("phase_import", {}).get("max", {}).get(phase),
-                            upper_bound=upper_bound,
-                            member_group_ids=tuple(item[0] for item in coefficients),
-                            member_group_coefficients=coefficients,
-                        )
-                    )
-            for phase, upper_bound in sorted(
-                self._phase_headrooms(parts, agent_id, export=True).items()
-            ):
-                coefficients = tuple(
-                    sorted(
-                        (group_id, weights[phase])
-                        for group_id, weights in phase_weights.items()
-                        if weights.get(phase, 0.0) > 0.0
-                    )
-                )
-                if coefficients:
-                    upper_bound += sum(
-                        current_export_power.get(group_id, 0.0) * coefficient
-                        for group_id, coefficient in coefficients
-                    )
-                    constraints.append(
-                        LocalConstraint(
-                            constraint_id=f"{agent_id}:export_phase_{phase}_headroom_kw",
-                            owner_agent_id=agent_id,
-                            constraint_type="export_phase_headroom_kw",
-                            nameplate_kw=interface.constraints.get("phase_export", {}).get("max", {}).get(phase),
-                            upper_bound=upper_bound,
-                            member_group_ids=tuple(item[0] for item in coefficients),
-                            member_group_coefficients=coefficients,
-                        )
-                    )
+                    constraints.append(LocalConstraint(
+                        constraint_id=f"{agent_id}:{prefix}_phase_{phase}_headroom_kw",
+                        owner_agent_id=agent_id,
+                        constraint_type=f"{prefix}_phase_headroom_kw",
+                        nameplate_kw=ratings.get(phase),
+                        upper_bound=upper_bound,
+                        member_group_ids=tuple(key for key, _ in coefficients),
+                        member_group_coefficients=coefficients,
+                    ))
         return tuple(constraints)
 
     @staticmethod

@@ -451,7 +451,9 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
             direction = "import"
         else:
             raise ReservationUnavailable(f"Unsupported active reservation constraint {kind!r}")
-        members = limit.member_group_ids or tuple(unit.key for unit in units)
+        members = limit.member_group_ids
+        if not members and "_phase_" not in kind:
+            members = tuple(unit.key for unit in units)
         coeff = dict(limit.member_group_coefficients) or dict.fromkeys(members, 1.0)
         constant = kind == "group_import_limit_kw"
         future = tuple(envelopes.get(limit.constraint_id, ()))

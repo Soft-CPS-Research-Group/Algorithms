@@ -41,7 +41,6 @@ pipeline:
       simulator_bindings_path: runs/ti-marl-inputs/interfaces/technology_bindings/simulator.yaml
       issued_forecasts_path: runs/ti-marl-inputs/forecasts.jsonl
       operating_reward: thesis_common_reward_v1
-      reference_sites: 30
       backbone: {name: mappo}
       critic: {kind: set}
       actor: {d_model: 128, attention_heads: 4, relation_layers: 2, group_context_kind: action_conditioned}

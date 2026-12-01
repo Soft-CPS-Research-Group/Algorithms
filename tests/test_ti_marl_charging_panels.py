@@ -328,3 +328,44 @@ def test_charger_policy_view_materialises_the_same_fixed_wiring_features(chargin
     parts = {p.observation_id: p.values[0] for p in charging_policy_view(frame).parts_for(SITE)}
     assert parts["rated_charge_kw"] == group.max_charge_power_kw
     assert [parts[f"phase_L{phase}_share"] for phase in (1, 2, 3)] == [0, 1, 0]
+
+
+@pytest.mark.parametrize("measured_phase", [0.0, None])
+def test_missing_phase_headroom_never_removes_declared_limit(tmp_path, charging_site, measured_phase):
+    compiler, base = compile_snapshot(tmp_path, buildings=(SITE,))
+    declaration = compiler.interface_registry.for_agent(SITE).constraints
+    declaration["phase_import"] = {"unit": "kW", "max": {"L1": 1.0}}
+    declaration["phase_export"] = {"unit": "kW", "max": {"L1": 2.0}}
+    groups = tuple(
+        replace(group, phase_weights=(("L1", 1.0),))
+        for group in charging_site.action_groups if group.group_type == "ev_session"
+    )
+    meter = next(p for p in base.parts_for(SITE) if p.observation_id == "net_power_kw")
+    additions = [meter, *(
+        replace(meter, part_id=name, observation_id=name, values=(value,))
+        for name, value in (("charging_building_headroom_kw", 10.0), ("charging_building_export_headroom_kw", 10.0))
+    )]
+    if measured_phase is not None:
+        additions.append(replace(
+            meter, part_id="phase-net", observation_id="charging_phase_L1_power_kw", values=(measured_phase,),
+        ))
+    parts = (*charging_site.observation_parts, *additions, *(
+        replace(meter, part_id=g.group_id, sensor_id=g.module_id,
+                observation_id="last_applied_power_kw", values=(0.0,))
+        for g in groups
+    ))
+    constraints = compiler._constraints(SimpleNamespace(active_agent_ids=(SITE,)), {}, groups, parts)
+    ratings = {limit.constraint_type: limit.nameplate_kw for limit in constraints}
+    assert ratings["charging_phase_headroom_kw"] == 1.0
+    assert ratings["export_phase_headroom_kw"] == 2.0
+    from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs
+
+    snapshot = replace(charging_site, action_groups=groups, observation_parts=parts, constraints=constraints)
+    if measured_phase is None:
+        with pytest.raises(ReservationUnavailable, match="missing net meter"):
+            read_site_inputs(snapshot, SITE, 900, 0.05)
+    else:
+        inputs = read_site_inputs(snapshot, SITE, 900, 0.05)
+        assert {limit.direction: limit.current_kw for limit in inputs.limits if limit.scope == "phase"} == {
+            "import": 1.0, "export": 2.0,
+        }
