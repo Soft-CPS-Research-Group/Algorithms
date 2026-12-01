@@ -5,7 +5,12 @@ from math import asinh, isfinite, log1p
 
 from algorithms.ti_marl.contracts.enums import HEALTH_SEVERITY, HealthState, QualityState
 from algorithms.ti_marl.contracts.models import ObservationPart
-from algorithms.ti_marl.runtime.forecasts import HORIZON, forecast_source_parts, forecast_source_slot
+from algorithms.ti_marl.runtime.forecasts import (
+    HORIZON,
+    forecast_source_parts,
+    forecast_source_slot,
+    policy_forecast_series,
+)
 
 PANEL_OBSERVATION_SCHEMA = "charging-panel-observations-v2"
 FAULT_MODES = ("missing", "noise", "bias", "stuck", "clip", "dropout", "delay", "unavailable", "other")
@@ -156,8 +161,7 @@ def meter_parts(parts):
 
 
 def _visible_outlook(curve):
-    values = curve.values if curve.policy_values is None else curve.policy_values
-    quality = curve.quality if curve.policy_quality is None else curve.policy_quality
+    values, quality = policy_forecast_series(curve)
     channels = [
         tuple(
             (value, code) if code > 0 and isfinite(value) else (0.0, 0)

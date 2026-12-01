@@ -159,9 +159,13 @@ class TypedController(BaseAgent):
             from algorithms.ti_marl.learning.prefix_ppo import PrefixPPO
             from algorithms.ti_marl.policy.joint import JointActor, PrefixCritic
 
+            # The runner can only resume between episodes. A saved partial
+            # on-policy trajectory never belongs to the new environment.
+            self.restore_rollout = False
             if checkpoint_cfg.get("resume_training") and checkpoint_cfg.get("resume_mode", "weights") == "weights":
+                if checkpoint_cfg.get("restore_replay_buffer") is True:
+                    raise ValueError("TI-MARL weights resume requires an empty trajectory buffer")
                 self.restore_optimizers = checkpoint_cfg.get("restore_optimizers") is True
-                self.restore_rollout = checkpoint_cfg.get("restore_replay_buffer") is True
             if (hyper.get("behavior_cloning") or {}).get("enabled", False):
                 raise ValueError("TI-MARL thesis variants require on-policy collection")
             if hyper.get("policy_anchor_reset_on_resume", False):

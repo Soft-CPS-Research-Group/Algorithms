@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -172,7 +173,22 @@ class OperatingControl:
         bounds = reservation_envelopes(
             enriched, self.compiler.interface_registry, self.reservation_error
         )
-        return replace(enriched, reservation_envelopes=bounds)
+        decision_background = None
+        if metered_step is not None:
+            record = meta.get("algorithms_decision_background")
+            decision_background = {}
+            if isinstance(record, Mapping) and record.get("time_step") == snapshot.time_step:
+                rows = record.get("signed_kw")
+                if isinstance(rows, Mapping):
+                    decision_background = {
+                        site: {key: value for key, value in rows[site].items()
+                               if key in {"total", "L1", "L2", "L3"}
+                               and isinstance(value, (int, float)) and math.isfinite(value)}
+                        for site in snapshot.agent_ids if isinstance(rows.get(site), Mapping)
+                    }
+        return replace(
+            enriched, reservation_envelopes=bounds, decision_background_kw=decision_background,
+        )
 
     def _signal_snapshot(self, snapshot, training):
         if self.manager is None:

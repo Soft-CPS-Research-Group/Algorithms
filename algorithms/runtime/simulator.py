@@ -25,8 +25,8 @@ class SimulatorAdapter:
     def reset(self, **kwargs: Any) -> tuple[Any, Mapping[str, Any]]:
         value = self.env.reset(**kwargs)
         if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], Mapping):
-            return self._with_connected_sessions(value[0]), value[1]
-        return self._with_connected_sessions(value), {}
+            return self._with_decision_evidence(value[0]), value[1]
+        return self._with_decision_evidence(value), {}
 
     def step(self, actions: Any) -> SimulatorStep:
         value = self.env.step(actions)
@@ -47,9 +47,32 @@ class SimulatorAdapter:
         if duration is not None and (not np.isfinite(duration) or duration <= 0):
             raise ValueError("Simulator step duration_seconds must be finite and positive")
         return SimulatorStep(
-            self._with_connected_sessions(observations),
+            self._with_decision_evidence(observations),
             rewards, bool(terminated), bool(truncated), info, duration,
         )
+
+    def _with_decision_evidence(self, observations):
+        observations = self._with_connected_sessions(observations)
+        if not isinstance(observations, Mapping):
+            return observations
+        meta = observations.get("meta", {})
+        step = meta.get("time_step")
+        if meta.get("spec_version") != "entity_v1" or "endogenous_time_step" not in meta or step is None:
+            return observations
+        buildings = getattr(getattr(self.env, "unwrapped", self.env), "buildings", ())
+        signed_kw = {}
+        for building in buildings:
+            if not getattr(building, "electrical_service_enabled", False) or building.time_step != step:
+                continue
+            ops = getattr(building, "_ops_service", None)
+            estimate = getattr(ops, "_estimate_non_controllable_base_power", None)
+            if callable(estimate):
+                # The dispatch uses this same baseline before inserting the
+                # requested charger, storage and programme-start commands.
+                total, phases = estimate()
+                signed_kw[str(building.name)] = {**phases, "total": total}
+        evidence = {"time_step": step, "signed_kw": signed_kw}
+        return {**observations, "meta": {**meta, "algorithms_decision_background": evidence}}
 
     def _with_connected_sessions(self, observations):
         """Attach current SoftCPS session identities for the typed service ledger."""

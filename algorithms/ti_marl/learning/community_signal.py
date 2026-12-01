@@ -10,7 +10,7 @@ import torch
 from torch import nn
 from torch.distributions import Normal
 
-from algorithms.ti_marl.runtime.forecasts import BLOCK_SECONDS, HORIZON
+from algorithms.ti_marl.runtime.forecasts import BLOCK_SECONDS, HORIZON, policy_forecast_series
 
 
 class ImportPeak:
@@ -44,8 +44,9 @@ def community_input(snapshot):
     """No household commitments or flexible-load decisions enter the manager."""
     if not snapshot.outlooks:
         raise ValueError("The coordinator requires community forecast inputs")
-    values = np.asarray([row.values for row in snapshot.outlooks], dtype=np.float32)[:, :, :HORIZON]
-    quality = np.asarray([row.quality for row in snapshot.outlooks])[:, :, :HORIZON]
+    admitted_values, admitted_quality = zip(*(policy_forecast_series(row) for row in snapshot.outlooks))
+    values = np.asarray(admitted_values, dtype=np.float32)[:, :, :HORIZON]
+    quality = np.asarray(admitted_quality)[:, :, :HORIZON]
     known = quality > 0
     # Prices are intensive. Physical loads and solar are extensive.
     price = (values[:, 0] * known[:, 0]).sum(0) / known[:, 0].sum(0).clip(1)
@@ -86,9 +87,9 @@ def site_forecast_inputs(snapshot, sites):
     known = np.zeros_like(values)
     for index, site in enumerate(sites):
         if site in by_site:
-            row = by_site[site]
-            available = np.asarray([channel[:HORIZON] for channel in row.quality]) > 0
-            measured = np.asarray([channel[:HORIZON] for channel in row.values])
+            admitted_values, admitted_quality = policy_forecast_series(by_site[site])
+            available = np.asarray([channel[:HORIZON] for channel in admitted_quality]) > 0
+            measured = np.asarray([channel[:HORIZON] for channel in admitted_values])
             values[index] = np.where(available, measured, 0)
             known[index] = available
     tariff_coverage = known[:, 0].sum(axis=0)

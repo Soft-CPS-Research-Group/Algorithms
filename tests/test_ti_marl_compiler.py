@@ -61,6 +61,46 @@ def test_stuck_cause_is_preserved_and_crosses_degraded_to_stale(tmp_path):
     assert late_health.state == HealthState.STALE
 
 
+@pytest.mark.parametrize(("config", "admitted"), [
+    ({}, set()),
+    ({"price_source": "known_future_market_input", "load_pv_method": "actual_future"}, set()),
+    ({"price_source": "publication_aware_day_ahead_market_input", "load_pv_method": "actual_future"}, {"market"}),
+    ({"price_source": "daily_persistence", "load_pv_method": "daily_persistence"}, {"market", "energy"}),
+])
+def test_native_forecast_requires_causal_provenance(tmp_path, config, admitted):
+    site = "Building_1"
+    specs = entity_specs()
+    payload = entity_payload()
+    payload["meta"]["forecast_config"] = config
+    declaration = typed_interface_payload(site)
+    forecast_fields = (
+        ("self", "energy", "building", "forecast_pv_next_1h_kw", "kW", 9.0),
+        ("community", "market", "district", "forecast_price_next_1h", "EUR/kWh", 4.0),
+    )
+    for sensor, channel, table, name, unit, value in forecast_fields:
+        specs["tables"][table]["features"].append(name)
+        values = payload["tables"][table]
+        payload["tables"][table] = np.column_stack((values, np.full(len(values), value)))
+        declaration["sensors"][sensor]["channels"][channel]["observations"][name] = {
+            "unit": unit, "policy_input": True,
+        }
+    interfaces = write_typed_interfaces(tmp_path / "interfaces")
+    (interfaces / f"{site}.yaml").write_text(yaml.safe_dump(declaration))
+    tic = TypedInterfaceCompiler(contract_version="ti_marl_v1", typed_interfaces_dir=interfaces)
+    tic.attach_entity_specs(specs, seconds_per_time_step=900)
+    frame = tic.adapter.to_frame(payload)
+    snapshot = tic.compile_frame(frame)
+    parts = {part.observation_id: part for part in snapshot.parts_for(site)}
+    for _, channel, table, name, _, value in forecast_fields:
+        entity = next(entity for entity in frame.entities if entity.entity_type == table)
+        if channel in admitted:
+            assert parts[name].valid and parts[name].values == (value,)
+            assert entity.values[name] == value
+        else:
+            assert not parts[name].valid
+            assert name not in entity.values
+
+
 @pytest.mark.parametrize("successor_session", [None, "other", "same", "other_at_same_port"])
 def test_removed_charger_preserves_open_commitment_without_an_executable_port(tmp_path, successor_session):
     site = "Building_1"

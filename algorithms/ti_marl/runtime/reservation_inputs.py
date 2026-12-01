@@ -427,8 +427,24 @@ def _profiles(group, values, dt, tolerance, diagnostics):
     return Equipment(group.group_id, tuple(modes), **kwargs)
 
 
+def decision_background(snapshot, agent):
+    rows = getattr(snapshot, "decision_background_kw", None)
+    if rows is None:
+        return None
+    if any(
+        not physical_reading(part)
+        for part in snapshot.parts_for(agent)
+        if part.sensor_id == "self"
+        and part.observation_id in {"non_shiftable_load", "pv_power_kw", "solar_generation"}
+        and part.use not in {"trace_only", "excluded"}
+    ):
+        return {}
+    return rows.get(agent, {})
+
+
 def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
     by_sensor = _parts_by_sensor(snapshot, agent)
+    background = decision_background(snapshot, agent)
     diagnostics = []
     groups = snapshot.groups_for(agent)
     units = tuple(
@@ -472,37 +488,39 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
             phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id, flags=re.IGNORECASE)
             if phase_match is None and "_phase_" in kind:
                 raise ReservationUnavailable(f"{limit.constraint_id}: missing canonical phase")
-            meter = f"charging_phase_{phase_match[1].upper()}_power_kw" if phase_match else "net_power_kw"
+            phase = phase_match[1].upper() if phase_match else None
+            meter = f"charging_phase_{phase}_power_kw" if phase else "net_power_kw"
             net = by_sensor.get("self", {}).get(meter)
             if net is None:
                 raise ReservationUnavailable(
                     f"{limit.constraint_id}: missing net meter for signed limit"
                 )
-            previous = 0.0
-            for group in groups:
-                if (group.group_id not in coeff or group.group_type == "deferrable"
-                        or getattr(group, "retired_pending_service", False)):
-                    continue
-                power = by_sensor.get(group.module_id, {}).get("last_applied_power_kw")
-                if power is None and group.output_unconfirmed:
-                    # Reconstruct the worst background when the last command is
-                    # also unknown. Net = background + old physical output.
-                    unit = unit_by_key[group.group_id]
-                    power = (
-                        -unit.unconfirmed_export_kw
-                        if direction == "import"
-                        else unit.unconfirmed_import_kw
-                    )
-                if power is None:
+            if background is not None:
+                passive = background.get(phase or "total")
+                if passive is None or not math.isfinite(passive):
                     raise ReservationUnavailable(
-                        f"{limit.constraint_id}: missing previous power of {group.group_id}"
+                        f"{limit.constraint_id}: missing decision-time passive power"
                     )
-                previous += coeff[group.group_id] * power
-            # Subtract old signed commands once before replacing them. Legacy
-            # directional headroom can otherwise allow too much import just
-            # after a battery discharge, or too much export after charging.
+            else:
+                previous = 0.0
+                for group in groups:
+                    if (group.group_id not in coeff or group.group_type == "deferrable"
+                            or getattr(group, "retired_pending_service", False)):
+                        continue
+                    power = by_sensor.get(group.module_id, {}).get("last_applied_power_kw")
+                    if power is None and group.output_unconfirmed:
+                        # Reconstruct the worst background when the last
+                        # command is also unknown.
+                        unit = unit_by_key[group.group_id]
+                        power = -unit.unconfirmed_export_kw if direction == "import" else unit.unconfirmed_import_kw
+                    if power is None:
+                        raise ReservationUnavailable(
+                            f"{limit.constraint_id}: missing previous power of {group.group_id}"
+                        )
+                    previous += coeff[group.group_id] * power
+                passive = net - previous
             sign = 1.0 if direction == "import" else -1.0
-            current = limit.nameplate_kw - sign * (net - previous)
+            current = limit.nameplate_kw - sign * passive
         scope = "group" if constant else "phase" if "_phase_" in kind else "site"
         limits.append(
             PowerLimit(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import hashlib
+import re
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -30,6 +31,11 @@ from algorithms.ti_marl.runtime.contracts import (
 from algorithms.ti_marl.runtime.bindings import SimulatorBindingMap
 
 
+_NATIVE_DERIVED_FORECAST = re.compile(
+    r"forecast_(price|(?:community_)?(?:load|pv|net))_next_\d+[mh](?:_kw)?"
+)
+
+
 class SimulatorAdapter:
     """Translate Simulator 1.7 contracts without leaking them into public YAMLs."""
 
@@ -44,6 +50,7 @@ class SimulatorAdapter:
         self.registry = registry
         self.bindings = bindings or SimulatorBindingMap()
         self.entity_specs: Dict[str, Any] = {}
+        self._native_forecast_fields: dict[str, str] = {}
         self.seconds_per_time_step = 1.0
         self.observed_bindings: set[tuple[str, str, str]] = set()
 
@@ -61,6 +68,12 @@ class SimulatorAdapter:
         if str(dict(specs.get("action_execution_contract", {})).get("version")) != "entity_action_execution_v1":
             raise ValueError("SimulatorAdapter requires entity_action_execution_v1")
         self.entity_specs = specs
+        self._native_forecast_fields = {
+            str(name): match[1]
+            for table in specs.get("tables", {}).values()
+            for name in table.get("features", ())
+            if (match := _NATIVE_DERIVED_FORECAST.fullmatch(str(name))) is not None
+        }
         self.seconds_per_time_step = max(float(seconds_per_time_step), 1e-9)
         self._validate_bindings()
 
@@ -111,7 +124,8 @@ class SimulatorAdapter:
         sequence = int(meta.get("time_step", 0))
         timestamp_seconds = sequence * self.seconds_per_time_step
         owners = self._owners(payload.get("edges", {}))
-        entities, row_lookup = self._entities(payload, owners)
+        withheld_forecasts = self._noncausal_forecasts(meta.get("forecast_config"))
+        entities, row_lookup = self._entities(payload, owners, withheld_forecasts)
         # Preserve the technological adapter's canonical action/reward order;
         # registry file ordering is deliberately not a runtime ordering API.
         technological_agents = tuple(
@@ -142,6 +156,7 @@ class SimulatorAdapter:
             timestamp_seconds,
             evidence_by_target,
             tuple(communication_evidence),
+            withheld_forecasts,
         )
         execution = self._execution_feedback(
             meta,
@@ -174,6 +189,17 @@ class SimulatorAdapter:
             topology_events=topology_events,
             provenance=self.provenance,
         )
+
+    def _noncausal_forecasts(self, config):
+        config = config if isinstance(config, Mapping) else {}
+        causal_price = config.get("price_source") in {
+            "publication_aware_day_ahead_market_input", "daily_persistence",
+        }
+        causal_power = config.get("load_pv_method") == "daily_persistence"
+        return {
+            field for field, signal in self._native_forecast_fields.items()
+            if not (causal_price if signal == "price" else causal_power)
+        }
 
     def _validate_runtime_bindings(self, sites, entities):
         catalog = {(entity.entity_type, entity.entity_id): entity.owner_agent_id for entity in entities}
@@ -219,6 +245,7 @@ class SimulatorAdapter:
         self,
         payload: Mapping[str, Any],
         owners: Mapping[Tuple[str, int], str],
+        withheld_forecasts,
     ) -> Tuple[Tuple[TypedRuntimeEntity, ...], Mapping[Tuple[str, str], int]]:
         table_specs = self.entity_specs.get("tables", {})
         tables = payload.get("tables", {})
@@ -253,7 +280,7 @@ class SimulatorAdapter:
                 values = {
                     feature: self._finite(matrix[row, index])
                     for index, feature in enumerate(features)
-                    if index < matrix.shape[1]
+                    if index < matrix.shape[1] and feature not in withheld_forecasts
                 }
                 result.append(
                     TypedRuntimeEntity(
@@ -284,6 +311,7 @@ class SimulatorAdapter:
         timestamp_seconds: float,
         evidence_by_target: Mapping[str, Sequence[TypedHealthEvidence]],
         communication_evidence: Sequence[TypedHealthEvidence],
+        withheld_forecasts,
     ) -> Tuple[TypedObservationSample, ...]:
         tables = payload.get("tables", {})
         table_specs = self.entity_specs.get("tables", {})
@@ -333,7 +361,8 @@ class SimulatorAdapter:
                         observation.observation_id,
                     )
                     index = feature_index.get(bound_feature)
-                    if observation.use == "excluded" or index is None or matrix.ndim != 2:
+                    if (observation.use == "excluded" or index is None or matrix.ndim != 2
+                            or bound_feature in withheld_forecasts):
                         continue
                     # Preserve non-finite telemetry for TIC validity checks;
                     # never silently turn a bad sample into a nominal zero.

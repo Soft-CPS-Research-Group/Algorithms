@@ -255,3 +255,5 @@ class PrefixPPO:
             self.critic_optimizer.load_state_dict(state["critic_optimizer"])
         if restore_rollout:
             self.rollout.load_state_dict(state["rollout"])
+        else:
+            self.rollout.clear()

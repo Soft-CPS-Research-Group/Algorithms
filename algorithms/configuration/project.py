@@ -122,6 +122,16 @@ class ProjectConfig(BaseModel):
                 raise ValueError(
                     "A community calendar evaluates one window with at least one transition"
                 )
+        if (
+            self.checkpointing.resume_training
+            and self.checkpointing.resume_mode == "weights"
+            and self.checkpointing.restore_replay_buffer is True
+            and any(
+                isinstance(stage, TIMARLStageConfig) and stage.hyperparameters.method_variant != "legacy"
+                for stage in self.pipeline
+            )
+        ):
+            raise ValueError("TI-MARL weights resume requires an empty trajectory buffer")
         if self.training.simulators > 1:
             stage = self.pipeline[0]
             if (

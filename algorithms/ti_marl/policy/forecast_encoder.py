@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from algorithms.ti_marl.runtime.forecasts import HORIZON
+from algorithms.ti_marl.runtime.forecasts import HORIZON, policy_forecast_series
 
 
 class ForecastEncoder(nn.Module):
@@ -29,7 +29,8 @@ class ForecastEncoder(nn.Module):
                 rows.append((*(((0.0,) * HORIZON,) * 6), incentive))
                 tails.append((0.0,) * 7)
             else:
-                channels = (*curve.values, *curve.quality)
+                values, quality = policy_forecast_series(curve)
+                channels = (*values, *quality)
                 rows.append((*[v[:HORIZON] for v in channels], incentive))
                 offset = (snapshot.clock_seconds % 900) / 900
                 tails.append((*[v[HORIZON] if len(v) > HORIZON else 0.0 for v in channels], offset))

@@ -104,6 +104,21 @@ def test_prefix_train_checkpoint_and_inapplicable_stage(tmp_path):
         TIMARL(legacy).load_checkpoint(saved)
 
 
+def test_weights_resume_starts_without_saved_on_policy_transitions(tmp_path):
+    agent, snapshot = storage_site(tmp_path)
+    agent.learner.rollout.add(PrefixStep(snapshot, {}, 1.0, {}, {"Building_1": 10.0}, False, False, 1800.0))
+    checkpoint = agent.save_checkpoint(str(tmp_path / "partial"), 1)
+    resume = {**agent.config, "checkpointing": {"resume_training": True, "resume_mode": "weights"}}
+    fresh = TIMARL(resume)
+    fresh.learner.rollout.add(PrefixStep(snapshot, {}, 2.0, {}, {}, False, False, 1800.0))
+    fresh.load_checkpoint(checkpoint)
+    fresh.on_episode_start(episode=0, training=True)
+    fresh.learner.rollout.add(PrefixStep(snapshot, {}, 100.0, {}, {}, True, False, 900.0))
+    assert len(fresh.learner.rollout) == 1
+    with pytest.raises(ValueError, match="empty trajectory buffer"):
+        TIMARL({**resume, "checkpointing": {**resume["checkpointing"], "restore_replay_buffer": True}})
+
+
 def test_physical_discount_truncation_and_credit():
     from types import SimpleNamespace
 

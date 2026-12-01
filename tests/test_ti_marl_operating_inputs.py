@@ -4,12 +4,18 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 
 from algorithms.configuration.agents import TIMARLHierarchyConfig, TIMARLHyperparameters
 from algorithms.ti_marl.agent import TIMARL
-from algorithms.ti_marl.learning.community_signal import CommunitySignal, ImportPeak
+from algorithms.ti_marl.learning.community_signal import (
+    CommunitySignal,
+    ImportPeak,
+    community_input,
+    site_forecast_inputs,
+)
 from algorithms.ti_marl.policy.forecast_encoder import ForecastEncoder
 from algorithms.ti_marl.runtime.forecasts import (
     ESTIMATED,
@@ -56,13 +62,39 @@ def test_delivery_clock_revision_and_unknown_are_preserved(tmp_path):
     curve = frame.outlooks[0]
     assert curve.values[0][:2] == (0.30, 0.10)
     assert curve.quality[0][0] == PUBLISHED and curve.quality[0][95] == ESTIMATED
-    shifted = replace(curve, values=(curve.values[0][::-1], *curve.values[1:]))
+    shifted = replace(curve, policy_values=(curve.policy_values[0][::-1], *curve.policy_values[1:]))
     encoder = ForecastEncoder(16)
     before = encoder(frame, [site])
     after = encoder(replace(frame, outlooks=(shifted,)), [site])
     assert not torch.allclose(before, after)
     missing = ForecastInputs(15).snapshot(replace(snapshot, observation_parts=()), {}, 18)
     assert sum(sum(row) for row in missing.outlooks[0].quality) == 0
+
+
+def test_safety_only_forecast_does_not_change_actor_or_coordinator_inputs(tmp_path):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    template = next(part for part in base.parts_for(site) if part.sensor_type == "building_meter")
+    forecast = replace(
+        template, part_id="native-pv", observation_id="forecast_pv_next_1h",
+        source_entity_id=site, values=(3.0,), valid=True, policy_input=False, use="safety_dependency",
+    )
+
+    def snapshot(value, allowed=False):
+        source = replace(forecast, values=(value,), policy_input=allowed)
+        return ForecastInputs(900).snapshot(
+            replace(base, observation_parts=(*base.observation_parts, source)), {}, 0
+        )
+
+    low, high, admitted = snapshot(3.0), snapshot(99.0), snapshot(99.0, allowed=True)
+    assert low.outlooks[0].values[2][4] == 3.0
+    assert high.outlooks[0].values[2][4] == 99.0
+    encoder = ForecastEncoder(8)
+    assert torch.equal(encoder(low, (site,)), encoder(high, (site,)))
+    assert not torch.equal(encoder(low, (site,)), encoder(admitted, (site,)))
+    for features in (lambda frame: site_forecast_inputs(frame, (site,)), community_input):
+        np.testing.assert_array_equal(features(low), features(high))
+        assert not np.array_equal(features(low), features(admitted))
 
 
 @pytest.mark.parametrize("dt", [15, 60, 900])
@@ -99,8 +131,10 @@ def test_per_site_coordinator_keeps_site_identity_and_replays_its_distribution(t
     _, base = compile_snapshot(tmp_path, buildings=("Building_1", "Building_2"))
     frame = ForecastInputs(900).snapshot(base, {}, 0)
     first, second = frame.outlooks
-    second = replace(second, values=(second.values[0], (7.0,) * 96, second.values[2]),
-                     quality=(second.quality[0], (2,) * 96, second.quality[2]))
+    second = replace(
+        second, policy_values=(second.policy_values[0], (7.0,) * 96, second.policy_values[2]),
+        policy_quality=(second.policy_quality[0], (2,) * 96, second.policy_quality[2]),
+    )
     frame = replace(frame, outlooks=(first, second))
     options = TIMARLHierarchyConfig(signal="learned_per_site").model_dump()
     manager = CommunitySignal(options, 16, "cpu", 21, 0.99)

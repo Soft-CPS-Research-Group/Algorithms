@@ -56,6 +56,16 @@ class OperatingSnapshot(InterfaceSnapshot):
     clock_seconds: float = 0.0
     reservation_envelopes: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
     incentives_by_site: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
+    # Native decision-time passive power, including already running programmes.
+    # None denotes an input without the separate settled and decision clocks.
+    decision_background_kw: Mapping[str, Mapping[str, float]] | None = None
+
+
+def policy_forecast_series(curve):
+    """Return the values and quality admitted to policy inputs."""
+    values = getattr(curve, "policy_values", None)
+    quality = getattr(curve, "policy_quality", None)
+    return curve.values if values is None else values, curve.quality if quality is None else quality
 
 
 def samples_for(snapshot, site):

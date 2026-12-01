@@ -284,6 +284,18 @@ def test_community_calendar_validates_one_learner_and_explicit_windows(tmp_path)
         validate_config(wrong)
 
 
+def test_single_community_weights_resume_cannot_restore_on_policy_trajectory(tmp_path):
+    recipe = _recipe(tmp_path)
+    del recipe["training"]["community_episodes"]
+    recipe["checkpointing"] = {
+        "resume_training": True, "checkpoint_local_path": "partial.pth", "restore_replay_buffer": True
+    }
+    with pytest.raises(ValueError, match="empty trajectory buffer"):
+        validate_config(recipe)
+    recipe["checkpointing"]["restore_replay_buffer"] = False
+    assert validate_config(recipe).checkpointing.resume_mode == "weights"
+
+
 def test_dry_run_checks_later_communities_without_stepping(tmp_path, monkeypatch):
     from algorithms.runtime import community_episodes
     from algorithms.runtime.preflight import preflight_job
