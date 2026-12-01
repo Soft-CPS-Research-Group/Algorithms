@@ -17,6 +17,22 @@ from algorithms.runtime.controller import SimulationController
 from algorithms.ti_marl.learning.operating_reward import TERM_WEIGHTS
 from tests.ti_marl_fixtures import entity_payload, entity_specs, typed_interface_payload
 
+# Physical readings for the charger and the one-slot programme in the first
+# community. The subsequent community uses the same policy with storage alone.
+CHARGER_READINGS = {
+    "connected_ev_battery_capacity_kwh": ("kWh", 40.0),
+    "connected_ev_required_soc_departure": ("fraction", 0.46),
+    "hours_until_departure": ("h", 0.25),
+    "charger_efficiency_ratio": ("fraction", 1.0),
+    "last_applied_power_kw": ("kW", 0.0),
+}
+PROGRAMME_READINGS = {
+    "cycle_duration_steps": ("count", 1.0),
+    "cycle_peak_power_kw": ("kW", 1.0),
+    "start_power_kw": ("kW", 1.0),
+    "hours_until_deadline": ("h", 0.0),
+}
+
 
 class SyntheticCommunity:
     def __init__(self, schema, **options):
@@ -42,12 +58,17 @@ class SyntheticCommunity:
         self.entity_specs["tables"]["storage"]["features"].extend(
             ("capacity_kwh", "last_applied_power_kw")
         )
-        for key in ("charger", "deferrable_appliance", "ev"):
-            self.entity_specs["tables"][key]["ids"] = []
-            if key in self.entity_specs["actions"]:
-                self.entity_specs["actions"][key]["ids"] = []
         self.action_names = [["electrical_storage"] for _ in self.building_names]
-        self.flat_action_space = [Box(-1.0, 1.0, (1,)) for _ in self.building_names]
+        self.entity_specs["tables"]["charger"]["features"].extend(CHARGER_READINGS)
+        self.entity_specs["tables"]["deferrable_appliance"]["features"].extend(PROGRAMME_READINGS)
+        if schema["mixed_equipment"]:
+            self.action_names[0].extend(("electric_vehicle_storage_charger_1", "deferrable_appliance_washer"))
+        else:
+            for key in ("charger", "deferrable_appliance", "ev"):
+                self.entity_specs["tables"][key]["ids"] = []
+                if key in self.entity_specs["actions"]:
+                    self.entity_specs["actions"][key]["ids"] = []
+        self.flat_action_space = [Box(-1.0, 1.0, (len(names),)) for names in self.action_names]
         self.observation_space = {}
         self.buildings = [
             SimpleNamespace(name=name, electrical_service_enabled=False)
@@ -61,12 +82,17 @@ class SyntheticCommunity:
 
     def _frame(self):
         payload = entity_payload(self.building_names, time_step=self.time_step)
-        for key in ("charger", "deferrable_appliance", "ev"):
-            payload["tables"][key] = payload["tables"][key][:0]
-        for key in list(payload["edges"]):
-            if "charger" in key or "deferrable" in key:
-                del payload["edges"][key]
-        payload["meta"]["runtime_status"]["asset_connections"] = []
+        if self.schema["mixed_equipment"]:
+            for key, fields in (("charger", CHARGER_READINGS), ("deferrable_appliance", PROGRAMME_READINGS)):
+                extra = [[value for _, value in fields.values()]]
+                payload["tables"][key] = np.concatenate((payload["tables"][key], extra), axis=1)
+        else:
+            for key in ("charger", "deferrable_appliance", "ev"):
+                payload["tables"][key] = np.empty((0, len(self.entity_specs["tables"][key]["features"])))
+            for key in list(payload["edges"]):
+                if "charger" in key or "deferrable" in key:
+                    del payload["edges"][key]
+            payload["meta"]["runtime_status"]["asset_connections"] = []
         payload["tables"]["storage"] = np.column_stack(
             (
                 payload["tables"]["storage"],
@@ -104,7 +130,20 @@ def _recipe(tmp_path):
     interfaces = tmp_path / "interfaces"
     interfaces.mkdir()
     for member in ("Site_A", "Site_B", "Site_C", "Site_D"):
-        interface = typed_interface_payload(member, controllable=member != "Site_C")
+        interface = typed_interface_payload(
+            member, controllable=member != "Site_C", charger_and_programme=member == "Site_A"
+        )
+        if member == "Site_A":
+            for sensor, channel, fields in (
+                ("charger_1", "ev_state", CHARGER_READINGS),
+                ("deferrable_1", "schedule", PROGRAMME_READINGS),
+            ):
+                observations = interface["sensors"][sensor]["channels"][channel]["observations"]
+                observations.update({name: {"unit": unit, "policy_input": True} for name, (unit, _) in fields.items()})
+            interface["actuators"]["charger_1"]["reservation_profile"] = {
+                "battery_efficiency": 1.0, "hourly_loss": 0.0,
+                "ev_battery_rating_kw": 7.0, "ev_taper_start_soc": 0.9, "ev_taper_at_full": 0.25,
+            }
         if member != "Site_C":
             interface["actuators"]["battery_1"]["reservation_profile"] = {
                 "battery_efficiency": 0.94,
@@ -132,6 +171,7 @@ def _recipe(tmp_path):
                     "seconds_per_time_step": 900,
                     "buildings": dict.fromkeys(buildings, {}),
                     "topology_events": [],
+                    "mixed_equipment": name == "first",
                     "cost": cost,
                 }
             )
@@ -228,6 +268,14 @@ def test_community_calendar_uses_one_learner_and_separates_rollouts(tmp_path, mo
     assert [[step.seconds for step in batch] for batch in batches] == [[450.0, 900.0], [450.0, 900.0, 900.0]]
     assert [row.snapshot.agent_ids for row in batches[0]] == [("Site_A", "Site_B")] * 2
     assert [row.snapshot.agent_ids for row in batches[1]] == [("Site_C", "Site_A", "Site_D")] * 3
+    equipment_types = [{"stationary_storage", "deferrable", "ev_session"}, {"stationary_storage"}]
+    for batch, expected in zip(batches, equipment_types, strict=True):
+        for step in batch:
+            groups = step.snapshot.groups_for("Site_A")
+            assert {group.group_type for group in groups} == expected
+            trace = step.traces["Site_A"]
+            assert not trace.unresolved
+            assert set(trace.order) == {group.group_id for group in groups}
     assert batches[0][-1].truncated and not batches[0][-1].terminated
     assert batches[1][-1].terminated and not batches[1][-1].truncated
     assert batches[0][-1].next_values and set(batches[0][-1].next_values) == {"Site_A", "Site_B"}
@@ -254,6 +302,9 @@ def test_community_calendar_uses_one_learner_and_separates_rollouts(tmp_path, mo
         row["input_identity"] for row in history
     ]
     assert history[1]["initial_sites"] == ["Site_C", "Site_A", "Site_D"]
+    mixed_actions = environments[0].actions[0]["tables"]
+    assert mixed_actions["charger"][0][0] > 0
+    assert mixed_actions["deferrable_appliance"][0][0] == 1
     case_actions = environments[1].actions[0]["tables"]["building"]
     assert case_actions[0][0] == 0.0
     assert case_actions[1][0] > 0.0 and case_actions[2][0] > 0.0

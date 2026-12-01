@@ -137,6 +137,17 @@ def _service_identity(session, due_step, target):
         return due_step, round(target, 6)
 
 
+def _connected_service(audit, port, step):
+    schedule = port.charger_simulation
+    session = _identifier(audit, schedule, "electric_vehicle_session_id", step)
+    if session is not None:
+        return session
+    countdown = _interval_value(schedule, "electric_vehicle_departure_time", step)
+    raw_target = _interval_value(schedule, "electric_vehicle_required_soc_departure", step)
+    target = audit._normalize_soc_target(raw_target) if raw_target is not None else None
+    return _service_identity(None, _service_due_step(step, countdown), target)
+
+
 def _scheduled_departure(audit, schedule, step, countdown, session_id, ev_id):
     """Use the native session boundary and a legacy countdown reset when identifiable."""
     states = schedule.electric_vehicle_charger_state
@@ -296,9 +307,7 @@ class SoftCPSRewardFeedback:
                 for port in topology.active_chargers_at(step, site.name).values():
                     car = _interval_value(port, "past_connected_evs", step)
                     if car is not None:
-                        session = _identifier(
-                            audit, port.charger_simulation, "electric_vehicle_session_id", step
-                        )
+                        session = _connected_service(audit, port, step)
                         if session is not None:
                             actual_sessions.add((car.name, session))
             next_vehicle_ids = set(topology.active_ev_ids_at(step + 1))
@@ -307,11 +316,29 @@ class SoftCPSRewardFeedback:
                 for site in topology.active_member_ids_at(step + 1)
                 for name, port in topology.active_chargers_at(step + 1, site).items()
             }
-            next_connections = {
-                port.connected_electric_vehicle.name: port
-                for port in next_ports.values()
-                if port.connected_electric_vehicle is not None
+        else:
+            next_ports = {
+                (site.name, port.charger_id): port
+                for site in buildings for port in site.electric_vehicle_chargers
             }
+            # A fixed inventory also permits a transfer. Any installed
+            # connector gives an optimistic bound until the next action.
+            static_ratings = [getattr(port, "max_charging_power", None) for port in next_ports.values()]
+            static_maximum = (
+                max(static_ratings, default=0.0)
+                if all(p is not None and math.isfinite(p) and p >= 0 for p in static_ratings)
+                else None
+            )
+        next_connections = {}
+        for port in next_ports.values():
+            occupant = getattr(port, "connected_electric_vehicle", None)
+            if occupant is not None:
+                vehicle = getattr(occupant, "name", None) or _identifier(
+                    audit, port.charger_simulation, "electric_vehicle_id", step + 1,
+                )
+                if vehicle in next_connections:
+                    return {}  # Contradictory physical connections cannot certify a handover.
+                next_connections[vehicle] = port
         for building in buildings:
             chargers = (
                 topology.active_chargers_at(step, building.name).values()
@@ -333,7 +360,8 @@ class SoftCPSRewardFeedback:
                 if dynamic and ev is None and current_ev is not None:
                     # A cloned connector repeats its source schedule even when
                     # the runtime connects the same session only on the source.
-                    if current_ev not in vehicle_ids or (current_ev, sid) in actual_sessions:
+                    actual_key = current_ev, _connected_service(audit, charger, step)
+                    if current_ev not in vehicle_ids or actual_key in actual_sessions:
                         continue
                 raw_target = _interval_value(
                     schedule, "electric_vehicle_required_soc_departure", step
@@ -379,58 +407,34 @@ class SoftCPSRewardFeedback:
                 remaining_steps = _interval_value(schedule, "electric_vehicle_departure_time", step)
                 countdown = float(remaining_steps) if remaining_steps is not None else math.nan
                 departing = _scheduled_departure(audit, schedule, step, countdown, sid, current_ev)
-                if dynamic:
-                    # A topology handover preserves a car's ongoing service.
-                    # A disappearing charger alone does not certify withdrawal
-                    # of the request or a departure with the current charge.
-                    due_step = _service_due_step(step, countdown)
-                    key = (ev.name, _service_identity(sid, due_step, target))
-                    if key[1] is None:
+                due_step = _service_due_step(step, countdown)
+                vehicle = getattr(ev, "name", None) or current_ev
+                identity = _service_identity(sid, due_step, target)
+                if vehicle is None or identity is None:
+                    return {}
+                key = (vehicle, identity)
+                if key in closed:
+                    continue
+                pending.pop(key, None)  # The same service is observable again.
+                successor = next_connections.get(vehicle)
+                changed_port = successor is not None and successor is not charger
+                retired = dynamic and (
+                    next_ports.get((building.name, charger.charger_id)) is not charger
+                    or vehicle not in next_vehicle_ids
+                )
+                if changed_port:
+                    successor_identity = _connected_service(audit, successor, step + 1)
+                    if successor_identity is None:
                         return {}
-                    if key in closed:
+                    departing = successor_identity != identity
+                if retired and (not changed_port or departing):
+                    if requested_kwh > 0 and (departing is not True or due_step is not None and due_step > step):
+                        if due_step is None:
+                            return {}
+                        # Removing a connector alone cannot settle its service.
+                        pending[key] = _PendingEVService(due_step, requested_kwh, protected_kwh)
                         continue
-                    pending.pop(key, None)  # The same service is observable again.
-                    if (
-                        next_ports.get((building.name, charger.charger_id)) is not charger
-                        or ev.name not in next_vehicle_ids
-                    ):
-                        successor = next_connections.get(ev.name)
-                        transferred = False
-                        if successor is not None:
-                            next_session = _identifier(
-                                audit,
-                                successor.charger_simulation,
-                                "electric_vehicle_session_id",
-                                step + 1,
-                            )
-                            next_due = _service_due_step(step + 1, _interval_value(
-                                successor.charger_simulation, "electric_vehicle_departure_time", step + 1,
-                            ))
-                            next_raw_target = _interval_value(
-                                successor.charger_simulation, "electric_vehicle_required_soc_departure", step + 1,
-                            )
-                            next_target = (
-                                audit._normalize_soc_target(next_raw_target) if next_raw_target is not None else None
-                            )
-                            next_identity = _service_identity(next_session, next_due, next_target)
-                            transferred = key[1] == next_identity
-                        if transferred:
-                            departing = False
-                        elif requested_kwh > 0 and (departing is not True or due_step is not None and due_step > step):
-                            if due_step is None:
-                                return {}
-                            # The connector went away, rather than the
-                            # commitment. Keep its last measured shortfall
-                            # until a handover or the declared due interval.
-                            pending[key] = _PendingEVService(
-                                due_step, requested_kwh, protected_kwh,
-                            )
-                            continue
-                        else:
-                            # Recorded departure, or a fully served departing asset.
-                            departing = True
-                else:
-                    key = (building.name, charger.charger_id, sid)
+                    departing = True
                 if departing is None:
                     return {}
                 previous = recognised.get(key, 0.0)
@@ -439,13 +443,11 @@ class SoftCPSRewardFeedback:
                     tolerance_band += requested_kwh - protected_kwh
                     recognised.pop(key, None)
                 else:
-                    # A dynamic session can migrate to a faster connector.
-                    # The EV's own physical rating remains an upper bound.
-                    maximum = (
-                        getattr(ev.battery, "nominal_power", None)
-                        if dynamic
-                        else charger.max_charging_power
-                    )
+                    # Future connectors can change; only use a physical upper bound
+                    # on what this vehicle could receive by its deadline.
+                    maximum = getattr(ev.battery, "nominal_power", None)
+                    if not dynamic and static_maximum is not None:
+                        maximum = min(maximum, static_maximum) if maximum is not None else static_maximum
                     if maximum is None:
                         return {}
                     rating = float(maximum)

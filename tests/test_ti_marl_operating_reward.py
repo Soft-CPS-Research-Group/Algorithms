@@ -271,6 +271,70 @@ def test_removed_charger_defers_ev_shortfall_until_due(session_id, handover):
     assert [row["ev_excess_kwh"] for row in evidence] == [0.0] * 4
 
 
+@pytest.mark.parametrize("topology_mode", ["static", "dynamic"])
+@pytest.mark.parametrize("session_id", ["session", None])
+@pytest.mark.parametrize("outcome", ["served", "shortfall", "new_session"])
+def test_ev_service_follows_the_vehicle_across_installed_ports(topology_mode, session_id, outcome):
+    from types import SimpleNamespace as Record
+
+    from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
+
+    final_soc = {"served": 0.8, "shortfall": 0.65, "new_session": 0.9}[outcome]
+    ev = Record(name="car", battery=Record(capacity=40, nominal_power=40, soc=[0.5, 0.65, final_soc]))
+
+    def port(name, states, target, sid, countdown, power):
+        active = [state == 1 for state in states]
+        return Record(
+            charger_id=name, max_charging_power=power,
+            charger_simulation=Record(
+                electric_vehicle_charger_state=states,
+                electric_vehicle_session_id=[sid if on else None for on in active],
+                electric_vehicle_id=["car" if on else None for on in active],
+                electric_vehicle_required_soc_departure=[target] * len(states),
+                electric_vehicle_departure_time=countdown,
+            ),
+            past_connected_evs=[ev if on else None for on in active],
+        )
+
+    source = port("A", [1, 0, 0, 0], 0.8, session_id, [3, 0, 0, 0], 4)
+    new_session = outcome == "new_session"
+    # Without a session ID a different target identifies a different service.
+    successor_id = "another" if session_id and new_session else session_id
+    target = 0.9 if new_session and session_id is None else 0.8
+    successor = port("B", [0, 1, 1, 0], target, successor_id, [0, 2, 1, 0], 40)
+    ports = [source, successor]
+    if topology_mode == "dynamic":
+        # Cloned schedules can advertise the same connected car on an empty
+        # physical port. This also applies to legacy calendars without IDs.
+        clone = Record(**{**vars(source), "charger_id": "clone", "past_connected_evs": [None] * 4})
+        ports.append(clone)
+    site = Record(name="site", electric_vehicle_chargers=ports, deferrable_appliances=[])
+    env = Record(
+        topology_mode=topology_mode, seconds_per_time_step=900, buildings=[site],
+        _topology_service=Record(
+            member_pool={"site": site}, active_member_ids_at=lambda _: ["site"],
+            active_ev_ids_at=lambda _: ["car"],
+            active_chargers_at=lambda *_: {port.charger_id: port for port in ports},
+            active_deferrable_appliances_at=lambda *_: {}, active_storage_at=lambda *_: None,
+        ),
+        _kpi_service=Record(
+            _normal_ev_id=str, _normalize_soc_target=float, _ev_departure_service_tolerance=lambda: 0.05,
+        ),
+    )
+    feedback = SoftCPSRewardFeedback()
+    rows = []
+    for step in range(3):
+        env.time_step = step + 1
+        for port in ports:
+            port.connected_electric_vehicle = port.past_connected_evs[step + 1]
+        rows.append(feedback(env, step))
+        assert feedback(env, step) == rows[-1]
+    expected_deficit = {"served": [0, 0, 0], "shortfall": [0, 0, 4], "new_session": [10, 0, 0]}
+    expected_band = {"served": [0, 0, 0], "shortfall": [0, 0, 2], "new_session": [2, 0, 0]}
+    assert [row["ev_deficit_kwh"] for row in rows] == pytest.approx(expected_deficit[outcome])
+    assert [row["ev_tolerance_kwh"] for row in rows] == pytest.approx(expected_band[outcome])
+
+
 def test_reward_uses_the_reconciled_request_or_the_wrapper_audit(monkeypatch):
     from types import SimpleNamespace
 
