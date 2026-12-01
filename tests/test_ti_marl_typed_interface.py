@@ -275,6 +275,23 @@ def test_generator_reuses_a_returning_charger_and_keeps_a_clones_wiring():
     assert interfaces[receiving]["actuators"]["charger_1"]["phase_weights"] == {"L1": 0.0, "L2": 1.0, "L3": 0.0}
 
 
+def test_phase_limit_aliases_are_canonical_in_generated_and_authored_interfaces(tmp_path):
+    from scripts.generate_typed_interfaces import _building_constraints
+
+    site = "Building_1"
+    schema = {"buildings": {site: {"electrical_service": {
+        "mode": "three_phase",
+        "limits": {"per_phase": {"l2": {"import_kw": 1.0}, "phase_3": {"export_kw": 2.0}}},
+    }}}}
+    constraints = _building_constraints(schema, site)
+    assert constraints["phase_import"]["max"] == {"L2": 1.0}
+    assert constraints["phase_export"]["max"] == {"L3": 2.0}
+    payload = typed_interface_payload(site)
+    payload["constraints"]["phase_import"] = {"unit": "kW", "max": {"phase_2": 1.0}}
+    parsed = TypedAgentInterface.load(_write(tmp_path / f"{site}.yaml", payload))
+    assert parsed.constraints["phase_import"]["max"] == {"L2": 1.0}
+
+
 def test_public_yaml_contains_no_simulator_contract_section(tmp_path):
     path = _write(tmp_path / "Building_1.yaml", typed_interface_payload("Building_1"))
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))

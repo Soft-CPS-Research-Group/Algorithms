@@ -31,6 +31,14 @@ OBSERVATION_USES = {
 HEALTH_DEPENDENCY_STATES = ("DEGRADED", "STALE", "MISSING", "FAILED", "UNKNOWN")
 
 
+def canonical_electrical_phase(value: Any) -> str:
+    label = str(value).strip().upper()
+    phase = {"PHASE_1": "L1", "PHASE_2": "L2", "PHASE_3": "L3"}.get(label, label)
+    if phase not in {"L1", "L2", "L3"}:
+        raise ValueError(f"Unknown electrical phase {value!r}")
+    return phase
+
+
 def _mapping(value: Any, path: str, *, optional: bool = False) -> Dict[str, Any]:
     if value is None and optional:
         return {}
@@ -42,9 +50,9 @@ def _mapping(value: Any, path: str, *, optional: bool = False) -> Dict[str, Any]
 def _phase_weights(raw):
     values = _mapping(raw, "phase_weights")
     if values:
-        weights = {phase: float(value) for phase, value in values.items()}
+        weights = {canonical_electrical_phase(phase): float(value) for phase, value in values.items()}
         if (
-            not weights.keys() <= {"L1", "L2", "L3"}
+            len(weights) != len(values)
             or not all(math.isfinite(w) and w >= 0.0 for w in weights.values())
             or not math.isclose(sum(weights.values()), 1.0)
         ):
@@ -600,6 +608,9 @@ class TypedAgentInterface:
                     f"TI-MARL constraint {constraint_id!r} requires min or max"
                 )
             normalized: Dict[str, Any] = {"unit": unit}
+            phase_constraint = constraint_id in {"phase_import", "phase_export"}
+            if phase_constraint and (unit != "kW" or not isinstance(constraint.get("max"), Mapping)):
+                raise ValueError(f"TI-MARL {constraint_id} requires phase ratings in kW")
             if "members" in constraint:
                 members = constraint["members"]
                 if (
@@ -620,6 +631,14 @@ class TypedAgentInterface:
                     continue
                 value = constraint[bound_name]
                 if isinstance(value, Mapping):
+                    if phase_constraint:
+                        ratings = {canonical_electrical_phase(key): float(item) for key, item in value.items()}
+                        if len(ratings) != len(value) or any(
+                            not math.isfinite(rating) or rating < 0 for rating in ratings.values()
+                        ):
+                            raise ValueError(f"TI-MARL {constraint_id} contains invalid phase ratings")
+                        normalized[bound_name] = ratings
+                        continue
                     normalized[bound_name] = {
                         _identifier(key, f"constraints.{constraint_id}.{bound_name}.<id>"): float(item)
                         for key, item in value.items()

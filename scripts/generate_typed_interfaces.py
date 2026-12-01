@@ -22,7 +22,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from algorithms.runtime.simulator import _resolve_citylearn_schema_input
-from algorithms.ti_marl.contracts.interface_definition import TypedAgentInterface
+from algorithms.ti_marl.contracts.interface_definition import (
+    TypedAgentInterface,
+    canonical_electrical_phase,
+)
 from algorithms.ti_marl.contracts.profile_registry import (
     SENSOR_ENTITY_TYPES,
     CapabilityProfileRegistry,
@@ -411,9 +414,7 @@ def _phase_routing(schema, site, kind="background", entity_id="", *, source_site
     label = str(connection or "all_phases").lower().replace("-", "_")
     if label in {"balanced", "all_phases", "three_phase"}:
         return dict.fromkeys(phases, 1.0 / 3)
-    label = {"phase_1": "l1", "phase_2": "l2", "phase_3": "l3"}.get(label, label).upper()
-    if label not in phases:
-        raise ValueError(f"Unknown {kind} phase connection {connection!r} at {site}")
+    label = canonical_electrical_phase(label)
     return {phase: float(phase == label) for phase in phases}
 
 
@@ -428,7 +429,10 @@ def _building_constraints(
     building = dict(dict(schema.get("buildings", {}) or {}).get(agent_id, {}) or {})
     limits = dict(dict(building.get("electrical_service", {}) or {}).get("limits", {}) or {})
     total = dict(limits.get("total", {}) or {})
-    phases = dict(limits.get("per_phase", {}) or {})
+    phase_limits = dict(limits.get("per_phase", {}) or {})
+    phases = {canonical_electrical_phase(label): value for label, value in phase_limits.items()}
+    if len(phases) != len(phase_limits):
+        raise ValueError(f"Duplicate electrical phase limits at {agent_id}")
     result: Dict[str, Any] = {}
     if total.get("import_kw") is not None:
         result["grid_import"] = {"unit": "kW", "max": float(total["import_kw"])}

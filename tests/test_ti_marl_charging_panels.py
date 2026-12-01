@@ -369,3 +369,21 @@ def test_missing_phase_headroom_never_removes_declared_limit(tmp_path, charging_
         assert {limit.direction: limit.current_kw for limit in inputs.limits if limit.scope == "phase"} == {
             "import": 1.0, "export": 2.0,
         }
+
+
+def test_incomplete_phase_telemetry_does_not_replace_declared_wiring(tmp_path, charging_site):
+    charger = next(group for group in charging_site.action_groups if group.group_type == "ev_session")
+    declared = {phase: 1 / 3 for phase in ("L1", "L2", "L3")}
+    charger = replace(charger, phase_weights=tuple(declared.items()))
+    compiler, _ = compile_snapshot(tmp_path, buildings=(SITE,))
+    template = next(part for part in charging_site.parts_for(SITE) if part.sensor_id == charger.module_id)
+    wiring = tuple(
+        replace(template, observation_id=f"phase_connection_{phase}", valid=phase == "L1", values=(1.0,))
+        for phase in declared
+    )
+    assert compiler._group_phase_weights(
+        wiring, SITE, (charger,), declared_phases=declared.keys(),
+    ) == {charger.group_id: declared}
+    assert compiler._group_phase_weights(
+        wiring, SITE, (replace(charger, phase_weights=()),), declared_phases=declared.keys(),
+    ) == {}

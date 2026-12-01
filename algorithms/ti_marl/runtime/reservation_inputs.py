@@ -463,8 +463,10 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
             diagnostics.append(f"{limit.constraint_id}:future_flexible_headroom_reserved_at_zero")
         current = limit.upper_bound
         if limit.nameplate_kw is not None:
-            phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id)
-            meter = f"charging_phase_{phase_match[1]}_power_kw" if phase_match else "net_power_kw"
+            phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id, flags=re.IGNORECASE)
+            if phase_match is None and "_phase_" in kind:
+                raise ReservationUnavailable(f"{limit.constraint_id}: missing canonical phase")
+            meter = f"charging_phase_{phase_match[1].upper()}_power_kw" if phase_match else "net_power_kw"
             net = by_sensor.get("self", {}).get(meter)
             if net is None:
                 raise ReservationUnavailable(

@@ -6,7 +6,7 @@ import re
 from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -1229,7 +1229,11 @@ class TypedInterfaceCompiler:
                             )
                         )
             phase_weights = self._group_phase_weights(
-                parts, agent_id, groups, interface.constraints.get("background_phase_weights")
+                parts, agent_id, groups, interface.constraints.get("background_phase_weights"),
+                declared_phases=(
+                    interface.constraints.get("phase_import", {}).get("max", {}).keys()
+                    | interface.constraints.get("phase_export", {}).get("max", {}).keys()
+                ),
             )
             current_charge_power = self._current_direction_power(
                 parts,
@@ -1394,6 +1398,8 @@ class TypedInterfaceCompiler:
         agent_id: str,
         groups: Sequence[ActionGroupInstance],
         background_weights: Optional[Mapping[str, float]] = None,
+        *,
+        declared_phases: Collection[str] = (),
     ) -> Mapping[str, Mapping[str, float]]:
         result: Dict[str, Mapping[str, float]] = {}
         known_phases = {
@@ -1408,21 +1414,26 @@ class TypedInterfaceCompiler:
                 ),
             )
             if match is not None
-        }
+        } | set(declared_phases)
         for group in groups:
             if group.owner_agent_id != agent_id:
                 continue
-            phases = {
-                part.observation_id[len("phase_connection_") :].upper()
+            wiring = {
+                part.observation_id[len("phase_connection_") :].upper(): part
                 for part in parts
                 if part.owner_agent_id == agent_id
                 and part.sensor_id == group.module_id
-                and part.valid
                 and part.observation_id.lower().startswith("phase_connection_")
-                and len(part.values) == 1
-                and np.isfinite(float(part.values[0]))
-                and float(part.values[0]) > 0.5
             }
+            expected = known_phases | dict(group.phase_weights).keys() | wiring.keys()
+            complete = expected and all(
+                phase in wiring
+                and wiring[phase].valid and wiring[phase].health == HealthState.HEALTHY
+                and not wiring[phase].estimated and wiring[phase].age_seconds == 0.0
+                and len(wiring[phase].values) == 1 and wiring[phase].values[0] in (0.0, 1.0)
+                for phase in expected
+            )
+            phases = {phase for phase in expected if wiring[phase].values[0] > 0.5} if complete else set()
             if not phases and group.phase_weights:
                 result[group.group_id] = dict(group.phase_weights)
                 continue
