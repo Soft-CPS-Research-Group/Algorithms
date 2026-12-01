@@ -316,6 +316,10 @@ class RequestedActionAudit:
             "ThesisMADDPG",
             "ThesisMATD3",
         }
+        self.allow_partial_forecast_horizon = (
+            not getattr(controller.model, "thesis_method", False)
+            or controller.model.actor.reservation_failure == "verified_fallback"
+        )
         self.seconds = float(controller.env.seconds_per_time_step)
         self.live = {}
         stream = "evaluation" if deterministic else "training"
@@ -345,7 +349,11 @@ class RequestedActionAudit:
         except ReservationUnavailable as exc:
             result["electrical_reason"] = str(exc)
         try:
-            domain = self.view.reservation(site)
+            domain = (
+                self.view.reservation(site)
+                if self.allow_partial_forecast_horizon
+                else self.view.reservation(site, allow_partial_forecast_horizon=False)
+            )
             result["checked_horizon_seconds"] = domain.edges[-1]
             result["service_status"] = domain.service_status
             result["protected_fraction"] = domain.protected
@@ -364,6 +372,7 @@ class RequestedActionAudit:
                 if s
                 in {
                     "actuation_unconfirmed",
+                    "service_state_unavailable",
                     "beyond_reservation_horizon",
                     "deadline_before_next_command",
                 }

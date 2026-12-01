@@ -178,9 +178,10 @@ class SoftCPSRewardFeedback:
 
     def transition_info(self, env, step, info):
         reported = info.get("thesis_reward_terms", {})
-        return {"thesis_reward_terms": merge_reward_evidence(reported, self(env, step))}
+        measured = self(env, step, calendar_truncation=info.get("algorithms_calendar_truncation", False))
+        return {"thesis_reward_terms": merge_reward_evidence(reported, measured)}
 
-    def __call__(self, env, step):
+    def __call__(self, env, step, *, calendar_truncation=False):
         if int(env.time_step) != step + 1:
             raise ValueError("Operating reward needs the just-completed simulator step")
         if step != 0 and self._previous_step == step:
@@ -200,7 +201,9 @@ class SoftCPSRewardFeedback:
             "stationary_throughput_kwh": _stationary_throughput(env, step),
         }
         if self.measure_terminal_stock:
-            evidence["stationary_terminal_deficit_kwh"] = self._terminal_stock_deficit(env, step)
+            evidence["stationary_terminal_deficit_kwh"] = (
+                0.0 if calendar_truncation else self._terminal_stock_deficit(env, step)
+            )
         evidence.update(self._ev_deficits(env, step))
         terms = {name: value for name, value in evidence.items() if value is not None}
         self._previous_step, self._previous_terms = step, terms

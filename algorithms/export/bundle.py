@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import os
 import shutil
 import subprocess
@@ -307,6 +308,17 @@ def complete_manifest(manifest, context, wrapper):
         target = evidence / name
         shutil.copyfile(source, target)
         files[name] = {"path": target.relative_to(root).as_posix(), "sha256": file_digest(target)}
+    if context.config.get("training", {}).get("community_episodes"):
+        schedule = json.loads((job / "inputs.json").read_text(encoding="utf-8"))
+        for episode in schedule["episodes"]:
+            name = episode["report"]
+            target = evidence / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(job / name, target)
+            files[name] = {
+                "path": target.relative_to(root).as_posix(),
+                "sha256": file_digest(target),
+            }
     manifest["manifest_version"] = 2
     manifest["contract"] = "algorithms.bundle.v2"
     manifest["algorithm"] = {

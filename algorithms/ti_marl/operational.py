@@ -9,6 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import numpy as np
+
 from algorithms.configuration.agents import TIMARLHierarchyConfig, timarl_reward_penalties
 from algorithms.ti_marl.contracts.models import ActionDecision
 from algorithms.ti_marl.learning.community_signal import CommunitySignal
@@ -35,6 +37,7 @@ class OperatingControl:
         self.adaptive_reservation_error = hyper.get("adaptive_reservation_error")
         self.metered_export_reserve = hyper.get("metered_export_reserve", False)
         archive_path = hyper.get("issued_forecasts_path")
+        self._default_archive_path = archive_path
         self.archive = IssuedForecastArchive(archive_path) if archive_path else None
         default_reward = "thesis_common_reward_v1" if self.thesis_method else "environment"
         self.reward_profile = hyper.get("operating_reward", default_reward)
@@ -60,16 +63,8 @@ class OperatingControl:
             )
             self.requires_deterministic_transition_observation = True
         self.bootstrap_manager = 0.0
-        self.calendar = None
-        path = config.get("simulator", {}).get("dataset_path")
-        if self.manager and path and Path(path).is_file() and Path(path).suffix == ".json":
-            schema = json.loads(Path(path).read_text())
-            if schema.get("start_date") and schema.get("timezone"):
-                zone = ZoneInfo(schema["timezone"])
-                first = datetime.fromisoformat(schema["start_date"])
-                if first.tzinfo is None:
-                    first = first.replace(tzinfo=zone)
-                self.calendar = (first.timestamp(), zone)
+        self._community_episode_index = None
+        self._initialise_calendar(config.get("simulator", {}).get("dataset_path"))
         if self.reward_profile != "environment":
             from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
@@ -78,6 +73,17 @@ class OperatingControl:
                 measure_terminal_stock=self.reward_penalties.stationary_terminal_deficit_kwh > 0,
             ).transition_info
             self.requires_deterministic_transition_observation = True
+
+    def _initialise_calendar(self, path):
+        self.calendar = None
+        if self.manager and path and Path(path).is_file() and Path(path).suffix == ".json":
+            schema = json.loads(Path(path).read_text())
+            if schema.get("start_date") and schema.get("timezone"):
+                zone = ZoneInfo(schema["timezone"])
+                first = datetime.fromisoformat(schema["start_date"])
+                if first.tzinfo is None:
+                    first = first.replace(tzinfo=zone)
+                self.calendar = (first.timestamp(), zone)
 
     def _market_day(self, seconds):
         if self.calendar is None:
@@ -89,7 +95,17 @@ class OperatingControl:
         super().attach_environment(**kwargs)
         if not self.thesis_method:
             return
-        seconds = float(kwargs["metadata"]["seconds_per_time_step"])
+        metadata = kwargs["metadata"]
+        episode = metadata.get("community_episode")
+        if episode is not None and episode["calendar_episode"] != self._community_episode_index:
+            self._community_episode_index = episode["calendar_episode"]
+            self._reference_sites_checked = False
+            self.reference_sites = self.config["algorithm"]["hyperparameters"].get("reference_sites")
+            path = episode["issued_forecasts_path"] or self._default_archive_path
+            self.archive = IssuedForecastArchive(path) if path else None
+            self._initialise_calendar(episode["dataset_path"])
+            self.compiler.reset_runtime_state(new_environment=True)
+        seconds = float(metadata["seconds_per_time_step"])
         if self.manager and (
             seconds > BLOCK_SECONDS or not math.isclose(BLOCK_SECONDS % seconds, 0)
         ):
@@ -114,6 +130,9 @@ class OperatingControl:
         self._thesis_intervals = 0
         self._thesis_no_actions = 0
         self._thesis_supervised = 0
+        self._thesis_decision_seconds = []
+        self._thesis_site_attempts = 0
+        self._thesis_site_budgets_reached = 0
         if self.forecasts:
             self.forecasts = ForecastInputs(
                 self.forecasts.step_seconds, metered_export_reserve=self.metered_export_reserve,
@@ -287,6 +306,12 @@ class OperatingControl:
             if self._pending is not None:
                 self._thesis_no_actions += sum(trace.unresolved for trace in traces.values())
                 self._thesis_supervised += sum(trace.supervised for trace in traces.values())
+                duration = self._pending.get("decision_seconds")
+                if duration is not None:
+                    self._thesis_decision_seconds.append(duration)
+                reservations = self._pending["reservations"].values()
+                self._thesis_site_attempts += len(reservations)
+                self._thesis_site_budgets_reached += sum(bool(r.get("site_budget_reached")) for r in reservations)
         return self.realised_reward
 
     def episode_objective(self):
@@ -298,6 +323,23 @@ class OperatingControl:
             "thesis_reference_sites": self.reference_sites,
             "thesis_no_action_site_decisions": self._thesis_no_actions,
             "thesis_supervised_site_decisions": self._thesis_supervised,
+            "thesis_site_attempts": self._thesis_site_attempts,
+            "thesis_site_budgets_reached": self._thesis_site_budgets_reached,
+            **self._episode_decision_timing(),
+        }
+
+    def _episode_decision_timing(self):
+        seconds = self._thesis_decision_seconds
+        if not seconds:
+            return {}
+        p50, p95, p99 = map(float, np.quantile(seconds, [0.5, 0.95, 0.99]))
+        return {
+            "thesis_decision_count": len(seconds),
+            "thesis_complete_budgets_reached": sum(duration >= 10.0 for duration in seconds),
+            "thesis_decision_seconds_p50": p50,
+            "thesis_decision_seconds_p95": p95,
+            "thesis_decision_seconds_p99": p99,
+            "thesis_decision_seconds_max": max(seconds),
         }
 
     def _thesis_rewards(self, current, rewards):

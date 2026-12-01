@@ -96,21 +96,28 @@ class SiteReservation:
         reserve_programmes_in_certified_window=False,
         budget_seconds=5.0,
         envelopes=None,
+        allow_partial_forecast_horizon=True,
     ):
+        deadline = monotonic() + budget_seconds
         inputs = read_site_inputs(snapshot, agent_id, step_seconds, tolerance_soc, envelopes)
+        order = group_order_for(snapshot, agent_id, order_seed)
+        remaining = deadline - monotonic()
+        if remaining <= 0.0:
+            raise ReservationUnavailable("Site reservation time budget expired")
         return cls.plan(
             inputs,
             step_seconds=step_seconds,
             departure_margin_seconds=departure_margin_seconds,
             reserve_programmes_in_certified_window=reserve_programmes_in_certified_window,
-            group_order=group_order_for(snapshot, agent_id, order_seed),
-            budget_seconds=budget_seconds,
+            group_order=order,
+            budget_seconds=remaining,
+            allow_partial_forecast_horizon=allow_partial_forecast_horizon,
             block_offset_seconds=getattr(snapshot, "clock_seconds", snapshot.timestamp_seconds)
             % 900.0,
         )
 
     @classmethod
-    def plan(cls, inputs, *, budget_seconds=5.0, **options):
+    def plan(cls, inputs, *, budget_seconds=5.0, allow_partial_forecast_horizon=True, **options):
         """Prefer a full witness. Reassess before an unavoidable forecast overload.
 
         Every retained row keeps its original physical bound. A new programme
@@ -124,8 +131,14 @@ class SiteReservation:
             try:
                 return cls(inputs, budget_seconds=remaining, _forecast_alert=alert, **options)
             except _UnavoidableForecastFlow as conflict:
-                # Each retry ends before a conflict strictly inside the last horizon.
-                alert = conflict
+                if not allow_partial_forecast_horizon:
+                    refined = _with_measured_running_tails(inputs)
+                    if refined is None:
+                        raise
+                    inputs = refined
+                else:
+                    # Each retry ends before a conflict strictly inside the last horizon.
+                    alert = conflict
             except ReservationInfeasible:
                 refined = _with_measured_running_tails(inputs)
                 if refined is None:
@@ -411,7 +424,7 @@ class SiteReservation:
         if unit.unconfirmed_service:
             # Preserve measured obligation when available. Missing telemetry
             # leaves its quantity unknown, without declaring a service deficit.
-            self.service_status[unit.key] = "actuation_unconfirmed"
+            self.service_status[unit.key] = unit.unconfirmed_service_reason
             self.ledger[unit.key] = unit.measured_request
             return
         if unit.running:

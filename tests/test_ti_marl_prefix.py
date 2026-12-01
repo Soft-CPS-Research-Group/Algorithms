@@ -253,6 +253,43 @@ def test_unresolved_initial_reservation_records_no_policy_action(tmp_path, monke
     assert not result.traces[site].supervised
 
 
+def test_missing_ev_service_state_preserves_other_equipment(tmp_path):
+    agent, snapshot = storage_site(tmp_path)
+    _, full = compile_snapshot(tmp_path / "ev", buildings=("Building_1",))
+    charger = next(group for group in full.action_groups if group.group_type == "ev_session")
+    charger_parts = tuple(
+        replace(part, valid=False) if part.observation_id == "connected_ev_soc" else part
+        for part in full.observation_parts if part.sensor_id == charger.module_id
+    )
+    snapshot = replace(
+        snapshot, action_groups=(*snapshot.action_groups, charger),
+        observation_parts=(*snapshot.observation_parts, *charger_parts),
+    )
+    with torch.no_grad():
+        result = agent.actor(snapshot, deterministic=True)
+    site = snapshot.agent_ids[0]
+    assert result.traces[site].has_policy_decision
+    decisions = {decision.group_id: decision.mode for decision in result.executed[0].decisions}
+    assert decisions[charger.group_id] == "IDLE" and len(decisions) == 3
+    assert result.diagnostics[site]["service_status"][charger.group_id] == "service_state_unavailable"
+
+
+def test_complete_decision_budget_prevents_late_solver_calls(tmp_path, monkeypatch):
+    from algorithms.ti_marl.runtime.reservation import SiteReservation
+
+    agent, snapshot = storage_site(tmp_path)
+
+    def should_not_solve(*args, **kwargs):
+        pytest.fail("The site solver was called after the complete decision deadline")
+
+    monkeypatch.setattr(SiteReservation, "from_snapshot", should_not_solve)
+    monkeypatch.setattr("algorithms.ti_marl.policy.joint.monotonic", lambda: 10.1)
+    with torch.no_grad():
+        result = agent.actor(snapshot, decision_deadline=10.0)
+    assert result.traces["Building_1"].unresolved
+    assert "Complete decision" in result.diagnostics["Building_1"]["reason"]
+
+
 def test_replaying_a_saved_prefix_never_reads_unsampled_future_choices(tmp_path):
     agent, snapshot = storage_site(tmp_path)
     with torch.no_grad():

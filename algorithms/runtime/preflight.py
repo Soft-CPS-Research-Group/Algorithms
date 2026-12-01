@@ -85,14 +85,37 @@ def preflight_job(config: Mapping[str, Any]) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="algorithms-preflight-") as temporary:
         try:
             checked.setdefault("runtime", {}).update({"job_dir": temporary, "log_dir": temporary})
-            env = create_environment(checked, temporary)
-            wrapper = SimulationController(env, config=checked)
-            stages = validate_environment_layout(checked, wrapper)
+            calendar = checked["training"].get("community_episodes")
+            if calendar:
+                from algorithms.runtime.community_episodes import CommunityEpisodeSource
+
+                source = CommunityEpisodeSource(checked, temporary)
+                cases = []
+                for index in range(checked["simulator"]["episodes"]):
+                    opened = source.open(index, training=index < len(calendar))
+                    try:
+                        wrapper = SimulationController(opened.adapter.env, config=checked)
+                        cases.append(
+                            {
+                                **opened.metadata,
+                                "stages": validate_environment_layout(checked, wrapper),
+                            }
+                        )
+                    except BaseException:
+                        opened.adapter.close_after_error()
+                        raise
+                    opened.adapter.close()
+                stages = cases[0]["stages"]
+            else:
+                env = create_environment(checked, temporary)
+                wrapper = SimulationController(env, config=checked)
+                stages = validate_environment_layout(checked, wrapper)
             return {
                 "status": "environment_validated",
                 "schema_version": resolved["schema_version"],
                 "profile": resolved["job"]["profile"],
                 "stages": stages,
+                **({"community_episodes": cases} if calendar else {}),
                 "simulation_steps": 0,
                 "training_updates": 0,
                 "remote_checkpoint": "not_contacted"

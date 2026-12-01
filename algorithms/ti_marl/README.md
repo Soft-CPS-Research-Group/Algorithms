@@ -52,6 +52,34 @@ The strict Chapter 7 reward uses the reconciled request at the simulator boundar
 
 The simulator recipes record a failed construction as a site decision without an action. The SoftCPS adapter fills the absent slots with zeros. An operational integration with supervision can explicitly select `reservation_failure: verified_fallback` to use a certified command when the initial reservation was available. Decision traces distinguish those commands from decisions supplied by the actor.
 
+### Training one policy across communities
+
+For Chapter 7, pass an ordered `training.community_episodes` calendar of assembled schemas. Each row selects one community, one inclusive window and one exogenous seed. Keep the union of the active and joining sites' typed interfaces and bindings in the stage's usual registry. The base `simulator` settings describe the optional deterministic evaluation episode. `training.episodes` is inferred from the calendar when omitted.
+
+```yaml
+training:
+  community_episodes:
+    - community_id: training-01
+      dataset_path: datasets/chapter7/training-01/schema.json
+      simulation_start_time_step: 0
+      simulation_end_time_step: 480
+      random_seed: 41
+      topology_mode: dynamic
+      issued_forecasts_path: datasets/chapter7/training-01/forecasts.jsonl
+      bootstrap_on_end: true
+    - community_id: training-02
+      dataset_path: datasets/chapter7/training-02/schema.json
+      simulation_start_time_step: 0
+      simulation_end_time_step: 672
+      random_seed: 42
+```
+
+Use the community builder to choose eligible windows, members, initial state and events before starting the job. A 480-transition episode needs 481 state points. Set `bootstrap_on_end` for an artificial cut that has a valid last observation inside the same clean segment. Leave it at `false` at a genuine terminal or clean-segment boundary. A per-episode forecast archive uses that schema's own clock. Each case records its input digest and the job records a digest over the ordered cases.
+
+The actor, critic and optimizers live across episodes. The simulator, typed bindings, health, forecast history, service state and PPO rollout follow their own episode. Omit `reference_sites` to use each community's initial population throughout its episode. A checkpoint can initialize weights in a new calendar. Exact episode resume requires a verified continuation of the calendar and is unavailable for this mode.
+
+Chapter 7 uses stationary storage, charging and deferrable programmes. The current SoftCPS adapter requires a declared profile to certify each controllable asset. Active HVAC, thermal-storage slots and variable-efficiency charging profiles without a supported envelope are rejected before use.
+
 ### Two EVs sharing a household connection
 
 The experimental V5-Choice-Critic household readout takes each EV's state, target and departure from its own charger. The two EVs share a continuous power policy. The stationary battery and appliance have separate readouts under the same electrical reservation. The appliance sees surplus solar at the proposed start as well as the mean over its cycle. The quarter-hour study transfers the width-128 EV policy and fits the household readouts from realised episode returns, without demonstrations. The short-episode objective prices newly stored energy above each EV target at €0.05/kWh. Valuing end-of-episode stationary battery deficit at its agreed refill cost is an optional reward term.

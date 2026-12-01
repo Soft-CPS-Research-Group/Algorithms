@@ -38,6 +38,8 @@ def resume_signature(config):
         simulator.pop(key, None)
     training = deepcopy(config.get("training", {}))
     training.pop("episodes", None)
+    if training.get("community_episodes") is None:
+        training.pop("community_episodes", None)
     if training.get("simulators", 1) == 1:
         training.pop("simulators", None)  # Match signatures from single-simulator checkpoints.
     payload = {
@@ -54,7 +56,8 @@ def capture_runtime(wrapper):
     boundary = bool(getattr(wrapper, "_at_episode_boundary", False))
     static = wrapper.config["simulator"].get("topology_mode", "static") == "static"
     checkpoint = wrapper.config.get("checkpointing", {})
-    single = wrapper.config.get("training", {}).get("simulators", 1) == 1
+    training = wrapper.config.get("training", {})
+    single = training.get("simulators", 1) == 1 and not training.get("community_episodes")
     complete = (
         single
         and checkpoint.get("checkpoint_mode", "full") == "full"

@@ -81,6 +81,21 @@ def test_native_request_measures_passive_exceedance_with_unbound_neutral_slots()
     assert measure_requested_exceedance(env, snapshot, ("A",), (("unknown",),), [[1]]) is None
 
 
+def test_artificial_calendar_cut_does_not_charge_terminal_storage(monkeypatch):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
+
+    env = SimpleNamespace(time_step=1, topology_mode="static", buildings=[], seconds_per_time_step=900)
+    feedback = SoftCPSRewardFeedback(measure_terminal_stock=True)
+    monkeypatch.setattr(feedback, "_terminal_stock_deficit", lambda *_: 4.0)
+    key = "stationary_terminal_deficit_kwh"
+    continuing = feedback.transition_info(env, 0, {"algorithms_calendar_truncation": True})
+    terminal = feedback.transition_info(env, 0, {})
+    assert continuing["thesis_reward_terms"][key] == 0.0
+    assert terminal["thesis_reward_terms"][key] == 4.0
+
+
 def test_measured_ev_shortfall_is_counted_once_through_departure():
     from types import SimpleNamespace
 

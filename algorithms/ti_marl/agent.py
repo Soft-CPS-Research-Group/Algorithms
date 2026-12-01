@@ -36,7 +36,7 @@ from algorithms.ti_marl.policy.networks import (
     TypedGroupCritic,
     parameter_count,
 )
-from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
+from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec, validate_reservation_action_slots
 from algorithms.ti_marl.runtime.commands import TypedCommandBuilder
 from algorithms.ti_marl.runtime.feasibility import AnalyticLocalProjector
 from algorithms.ti_marl.runtime.traces import BufferedTraceWriter
@@ -558,6 +558,7 @@ class TypedController(BaseAgent):
         )
 
         self._current_snapshot = None
+        self._decision_deadline = None
         self._next_snapshot = None
         self._transition_info: Mapping[str, Any] = {}
         self._pending: Optional[Dict[str, Any]] = None
@@ -649,6 +650,8 @@ class TypedController(BaseAgent):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         metadata = dict(metadata or {})
+        if self.thesis_method:
+            validate_reservation_action_slots(action_names)
         if metadata.get("interface") != "entity":
             raise ValueError("TIMARL requires simulator.interface='entity'")
         topology_mode = str(metadata.get("topology_mode", "static"))
@@ -719,6 +722,8 @@ class TypedController(BaseAgent):
         info: Optional[Mapping[str, Any]] = None,
     ) -> None:
         del info
+        if self.thesis_method:
+            self._decision_deadline = time.monotonic() + 10.0
         meta = observation_payload.get("meta", {})
         if not (
             self._current_snapshot is not None
@@ -794,6 +799,7 @@ class TypedController(BaseAgent):
             evaluation = self.actor(
                 self._current_snapshot,
                 deterministic=bool(deterministic),
+                **({"decision_deadline": self._decision_deadline} if self.thesis_method else {}),
             )
             values = {} if self.thesis_method else self.critic(self._current_snapshot)
             group_values = (
@@ -898,6 +904,14 @@ class TypedController(BaseAgent):
             self._latest_diagnostics["TI_MARL/no_action_site_decisions"] = sum(
                 trace.unresolved for trace in evaluation.traces.values()
             )
+            self._latest_diagnostics["TI_MARL/site_budgets_reached"] = sum(
+                bool(row.get("site_budget_reached")) for row in evaluation.diagnostics.values()
+            )
+            if self._decision_deadline is not None:
+                elapsed = 10.0 + time.monotonic() - self._decision_deadline
+                self._latest_diagnostics["TI_MARL/complete_decision_seconds"] = elapsed
+                self._latest_diagnostics["TI_MARL/complete_decision_budget_reached"] = float(elapsed >= 10.0)
+                self._pending["decision_seconds"] = elapsed
         return commands
 
     def audit_action_proposal(self):
@@ -1359,6 +1373,7 @@ class TypedController(BaseAgent):
             self.trace_writer.record(current, following, typed_transition, construction={
                 "prefixes": self._pending["prefix_traces"],
                 "reservations": self._pending["reservations"],
+                "complete_decision_seconds": self._pending.get("decision_seconds"),
             })
         else:
             self.trace_writer.record(current, following, typed_transition)

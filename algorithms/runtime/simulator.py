@@ -9,6 +9,7 @@ from typing import Any, Mapping, Optional
 
 import numpy as np
 import yaml
+from loguru import logger
 
 from algorithms.contracts import SimulatorStep
 from algorithms.registry import ENCODED_OBSERVATION_ALGORITHMS
@@ -53,6 +54,13 @@ class SimulatorAdapter:
         close = getattr(self.env, "close", None)
         if callable(close):
             close()
+
+    def close_after_error(self) -> None:
+        """Keep the original failure if closing a partially used environment also fails."""
+        try:
+            self.close()
+        except Exception:
+            logger.exception("Simulator cleanup failed while handling an earlier error")
 
 
 def _community_market_overlay(simulator_cfg: Mapping[str, Any] | None) -> dict[str, Any] | None:

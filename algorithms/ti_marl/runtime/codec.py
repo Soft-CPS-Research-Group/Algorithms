@@ -14,6 +14,18 @@ from algorithms.ti_marl.contracts.models import (
 from algorithms.ti_marl.runtime.contracts import TypedActionCommand
 
 
+THERMAL_ACTIONS = {
+    "cooling_device", "heating_device", "cooling_or_heating_device",
+    "dhw_device", "cooling_storage", "heating_storage", "dhw_storage",
+}
+
+
+def validate_reservation_action_slots(action_names):
+    unsupported = sorted({slot for row in action_names for slot in row} & THERMAL_ACTIONS)
+    if unsupported:
+        raise ValueError(f"TI-MARL has no declared thermal service profile for action slots {unsupported}")
+
+
 class CityLearnTypedActionCodec:
     def __init__(self) -> None:
         self.building_names: Tuple[str, ...] = ()

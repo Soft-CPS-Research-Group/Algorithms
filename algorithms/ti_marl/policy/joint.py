@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from math import cos, log, log1p, sin, sqrt
+from time import monotonic
 from typing import Mapping
 
 import torch
@@ -391,11 +392,18 @@ class JointActor(TypedActor):
         final = domain.reconcile(bundle) if self.independent else bundle
         return bundle, final, SiteTrace(order, tuple(choices)), domain.diagnostics
 
-    def forward(self, snapshot: InterfaceSnapshot, *, deterministic: bool = False):
+    def forward(self, snapshot: InterfaceSnapshot, *, deterministic: bool = False, decision_deadline=None):
         raw, final, traces, diagnostics = [], [], {}, {}
+        supervised = self.reservation_failure == "verified_fallback"
+        if not supervised and decision_deadline is None:
+            decision_deadline = monotonic() + 10.0
         for site, (latent, contexts) in self._contexts(snapshot).items():
+            site_started = monotonic()
             domain = None
             try:
+                budget = 5.0 if supervised else min(5.0, decision_deadline - site_started)
+                if budget <= 0.0:
+                    raise ReservationUnavailable("Complete decision time budget expired")
                 domain = SiteReservation.from_snapshot(
                     snapshot,
                     site,
@@ -404,14 +412,18 @@ class JointActor(TypedActor):
                     tolerance_soc=self.tolerance_soc,
                     departure_margin_seconds=self.departure_margin_seconds,
                     reserve_programmes_in_certified_window=self.reserve_programmes_in_certified_window,
+                    budget_seconds=budget,
+                    allow_partial_forecast_horizon=supervised,
                 )
                 proposal, verified, traces[site], diagnostics[site] = self._decode_site(
                     snapshot, site, domain, latent, contexts, deterministic
                 )
+                if not supervised and monotonic() > decision_deadline:
+                    raise ReservationUnavailable("Complete decision time budget expired")
             except ReservationUnavailable as error:
                 proposal = LocalActionBundle(site, ())
                 order = group_order_for(snapshot, site, self.order_seed)
-                if self.reservation_failure == "verified_fallback":
+                if supervised:
                     if domain is None:
                         raise
                     verified = domain.verified_fallback(site)
@@ -426,6 +438,8 @@ class JointActor(TypedActor):
                         "status": "infeasible" if isinstance(error, ReservationInfeasible) else "unresolved",
                         "reason": str(error),
                     }
+            elapsed = monotonic() - site_started
+            diagnostics[site].update(construction_seconds=elapsed, site_budget_reached=elapsed >= 5.0)
             raw.append(proposal)
             final.append(verified)
         return JointEvaluation(tuple(raw), tuple(final), traces, diagnostics)

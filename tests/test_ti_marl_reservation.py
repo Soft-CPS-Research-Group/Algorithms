@@ -531,6 +531,16 @@ def test_available_absorption_preserves_the_full_export_witness():
     assert site.diagnostics["verified"]
 
 
+def test_full_horizon_certification_does_not_drop_future_service():
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible
+
+    car = Equipment("A", (IDLE, CHARGE), Battery(60, 10), deadline_seconds=3600, target_kwh=11)
+    export = PowerLimit("phase", {}, "export", 1, (1, -3, -3, -3), scope="phase")
+    data = SiteInputs((car,), (export,))
+    with pytest.raises(ReservationInfeasible, match="Unavoidable forecast export"):
+        SiteReservation.plan(data, allow_partial_forecast_horizon=False)
+
+
 def test_softcps_programme_uses_last_occupied_slot_and_separate_last_start():
     from types import SimpleNamespace
 
@@ -547,6 +557,7 @@ def test_softcps_programme_uses_last_occupied_slot_and_separate_last_start():
     )
     values = dict(
         pending=1,
+        running=0,
         cycle_duration_steps=4,
         cycle_peak_power_kw=1,
         hours_until_deadline=0.75,
@@ -622,6 +633,25 @@ def test_certified_window_protects_a_complete_cycle_without_relaxing_export():
     assert blocked.service_status["W"] == "beyond_reservation_horizon"
 
 
+def test_missing_running_state_cannot_certify_a_programme_as_stopped():
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.runtime.reservation_inputs import _profiles
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+
+    group = SimpleNamespace(
+        group_id="washer", group_type="deferrable", reservation_profile={}, ports=[],
+        max_charge_power_kw=0, max_discharge_power_kw=0, output_unconfirmed=False,
+    )
+    pending = {"pending": 1.0, "cycle_peak_power_kw": 2.0}
+    with pytest.raises(ReservationUnavailable, match="unknown running programme state"):
+        _profiles(group, pending, 900, 0.05, [])
+    with pytest.raises(ReservationUnavailable, match="unknown running programme state"):
+        _profiles(group, {**pending, "pending": 0.0}, 900, 0.05, [])
+    stopped = _profiles(group, {**pending, "running": 0.0}, 900, 0.05, [])
+    assert stopped.unconfirmed_service and stopped.measured_request == 1.0
+
+
 def test_running_programme_can_certify_its_tail_from_metered_energy():
     from types import SimpleNamespace
 
@@ -655,7 +685,7 @@ def test_running_programme_can_certify_its_tail_from_metered_energy():
     washer = equipment(values)
     limit = PowerLimit("site", {"washer": 1}, "import", 1.0, (1, 0.5, 0.5), scope="site")
     inputs = SiteInputs((washer,), (limit,))
-    reservation = SiteReservation.plan(inputs)
+    reservation = SiteReservation.plan(inputs, allow_partial_forecast_horizon=False)
     assert reservation.diagnostics["verified"]
     assert reservation.edges == [0, 900, 1800, 2700]
     assert reservation.units["washer"].programme_kw == pytest.approx((1.6, 0.4, 0.4), abs=1e-5)
@@ -731,6 +761,7 @@ def test_measured_pending_energy_opens_a_verified_start_under_a_later_power_limi
     )
     values = dict(
         pending=1,
+        running=0,
         can_start=1,
         cycle_duration_steps=3,
         cycle_peak_power_kw=2.0,

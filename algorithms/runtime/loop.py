@@ -58,6 +58,16 @@ def run_episodes(
         episode_deterministic = bool(deterministic) or (
             deterministic_finish and episode >= episodes - 1
         )
+        if getattr(self, "community_episode_source", None) is not None:
+            self.select_community_episode(episode, training=not episode_deterministic)
+            if audit_settings:
+                archive = self.community_episode.metadata["issued_forecasts_path"]
+                settings = (
+                    {**audit_settings, "issued_forecasts_path": archive}
+                    if archive
+                    else audit_settings
+                )
+                audit_view = ComparatorView(ActionAuditConfig.model_validate(settings))
         phase_name = "evaluation" if episode_deterministic else "training"
         logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
         next_log_at = 0.0
@@ -92,6 +102,11 @@ def run_episodes(
             )
         else:
             observations = raw_observations
+        if getattr(self, "community_episode", None) is not None:
+            from algorithms.runtime.preflight import validate_environment_layout
+
+            self.reset()
+            validate_environment_layout(self.config, self)
         on_episode_start = getattr(self.model, "on_episode_start", None)
         if callable(on_episode_start):
             call_hook(
@@ -311,6 +326,13 @@ def run_episodes(
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
             )
+            if getattr(self, "community_episode", None) is not None:
+                softcps_terminated = terminated
+                terminated, truncated = self.community_episode.boundary(
+                    time_step, terminated, truncated
+                )
+                if softcps_terminated and not terminated:
+                    step_info = {**step_info, "algorithms_calendar_truncation": True}
             self._last_step_duration_seconds = simulator_step.duration_seconds
             if should_profile_step:
                 runtime_profile_metrics["Runtime/env_step_seconds"] = (

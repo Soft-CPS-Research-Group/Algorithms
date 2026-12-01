@@ -91,6 +91,37 @@ class ProjectConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_cross_constraints(self) -> "ProjectConfig":
+        if self.training.community_episodes is not None:
+            stage = self.pipeline[0]
+            if (
+                self.job.profile != "train"
+                or len(self.pipeline) != 1
+                or not isinstance(stage, TIMARLStageConfig)
+                or stage.frozen
+                or stage.hyperparameters.method_variant == "legacy"
+                or self.training.simulators != 1
+            ):
+                raise ValueError("community_episodes requires one trainable thesis TIMARL stage")
+            if self.checkpointing.resume_mode == "episode":
+                raise ValueError(
+                    "A community calendar supports checkpoint initialisation with resume_mode=weights"
+                )
+            if self.checkpointing.restore_replay_buffer is True:
+                raise ValueError("A community calendar starts with an empty trajectory buffer")
+            evaluation_window = self.simulator.episode_time_steps
+            if self.simulator.deterministic_finish and (
+                evaluation_window == 1
+                or (
+                    isinstance(evaluation_window, list)
+                    and (
+                        len(evaluation_window) != 1
+                        or evaluation_window[0][0] == evaluation_window[0][1]
+                    )
+                )
+            ):
+                raise ValueError(
+                    "A community calendar evaluates one window with at least one transition"
+                )
         if self.training.simulators > 1:
             stage = self.pipeline[0]
             if (
@@ -267,7 +298,15 @@ class ProjectConfig(BaseModel):
                             "least one trainable episode before the diagnostic evaluation"
                         )
                     episode_windows = self.simulator.episode_time_steps
-                    if (
+                    scheduled = self.training.community_episodes is not None
+                    if scheduled and not (
+                        isinstance(episode_windows, int)
+                        or (isinstance(episode_windows, list) and len(episode_windows) == 1)
+                    ):
+                        raise ValueError(
+                            "A community calendar requires a single diagnostic evaluation window"
+                        )
+                    if not scheduled and (
                         not isinstance(episode_windows, list)
                         or len(episode_windows) != self.simulator.episodes
                     ):

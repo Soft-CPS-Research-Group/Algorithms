@@ -243,10 +243,12 @@ class TypedInterfaceCompiler:
             "unconfirmed_outputs": self._unconfirmed_outputs.copy(),
         }
 
-    def reset_runtime_state(self) -> None:
+    def reset_runtime_state(self, *, new_environment: bool = False) -> None:
         self.health_deriver.reset()
         self._mismatch_counts.clear()
         self._unconfirmed_outputs.clear()
+        if new_environment:
+            self._structure_key = None
 
     def load_checkpoint_state(self, payload: Mapping[str, Any]) -> None:
         self.health_deriver.restore_state(payload.get("health", {}))

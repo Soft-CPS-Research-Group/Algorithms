@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Mapping
 
 from algorithms.ti_marl.contracts.enums import HealthState
@@ -64,6 +64,7 @@ class Equipment:
     running_tail_max_kw: float | None = None
     # A pending device advertises this tighter shape for a start issued now.
     start_now_upper_kw: tuple[float, ...] | None = None
+    unconfirmed_service_reason: str = "actuation_unconfirmed"
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,23 @@ def _pending_programme_upper_kw(upper, first, peak, values, dt):
     return tuple(power if i in (0, index) else remaining for i, power in enumerate(upper))
 
 
+def _idle_modes(modes):
+    return tuple(
+        replace(mode, available_now=mode.name == "IDLE", available_later=False, forced_fraction=None)
+        for mode in modes
+    )
+
+
+def _measured_ev_request(values, tolerance):
+    soc = values.get("connected_ev_soc")
+    target = values.get("connected_ev_required_soc_departure")
+    capacity = values.get("connected_ev_battery_capacity_kwh")
+    if soc is not None and target is not None and capacity is not None:
+        if 0 <= soc <= 1 and 0 <= target <= 1 and capacity > 0:
+            return max(0.0, target - tolerance - soc) * capacity
+    return None
+
+
 def _profiles(group, values, dt, tolerance, diagnostics):
     physics = dict(group.reservation_profile)
     charge = group.max_charge_power_kw
@@ -208,8 +226,10 @@ def _profiles(group, values, dt, tolerance, diagnostics):
     kwargs = {}
     is_ev = group.group_type in {"charger", "ev_charger"} or any("EV" in m.name for m in modes)
     if group.group_type == "deferrable":
+        if "running" not in values:
+            raise ReservationUnavailable(f"{group.group_id}: unknown running programme state")
         pending = values.get("pending", 0.0) > 0.5
-        running = values.get("running", 0.0) > 0.5
+        running = values["running"] > 0.5
         if pending or running:
             steps = int(
                 values.get("remaining_duration_steps" if running else "cycle_duration_steps", 0.0)
@@ -217,6 +237,13 @@ def _profiles(group, values, dt, tolerance, diagnostics):
             peak = values.get("cycle_peak_power_kw", 0.0)
             until = values.get("hours_until_deadline")
             if steps < 1 or until is None or peak <= 0:
+                if not running and not group.output_unconfirmed:
+                    diagnostics.append(f"{group.group_id}:programme_service_state_unavailable")
+                    return Equipment(
+                        group.group_id, _idle_modes(modes), unconfirmed_service=True,
+                        unconfirmed_service_reason="service_state_unavailable",
+                        measured_request=1.0,
+                    )
                 raise ReservationUnavailable(f"{group.group_id}: incomplete active programme")
             # The public interface exposes the first power and a peak, rather than
             # the complete shape. An upper envelope protects each occupied slot.
@@ -250,12 +277,13 @@ def _profiles(group, values, dt, tolerance, diagnostics):
                 diagnostics.append(f"{group.group_id}:programme_peak_envelope")
     elif is_ev:
         connected = values.get("connected_state", 0.0) > 0.5
-        if (
-            "connected_state" not in values
-            and group.enabled
-            and any(m.direction and m.available_now for m in modes)
-        ):
-            raise ReservationUnavailable(f"{group.group_id}: unknown connection state")
+        if "connected_state" not in values and not group.output_unconfirmed:
+            diagnostics.append(f"{group.group_id}:connection_state_unavailable")
+            return Equipment(
+                group.group_id, _idle_modes(modes), unconfirmed_service=True,
+                unconfirmed_service_reason="service_state_unavailable",
+                measured_request=_measured_ev_request(values, tolerance),
+            )
         if connected and not group.output_unconfirmed:
             keys = (
                 "connected_ev_battery_capacity_kwh",
@@ -264,7 +292,12 @@ def _profiles(group, values, dt, tolerance, diagnostics):
                 "hours_until_departure",
             )
             if any(k not in values or values[k] < 0.0 for k in keys):
-                raise ReservationUnavailable(f"{group.group_id}: incomplete connected EV session")
+                diagnostics.append(f"{group.group_id}:ev_service_state_unavailable")
+                return Equipment(
+                    group.group_id, _idle_modes(modes), unconfirmed_service=True,
+                    unconfirmed_service_reason="service_state_unavailable",
+                    measured_request=_measured_ev_request(values, tolerance),
+                )
             capacity, soc, target, hours = (values[k] for k in keys)
             eta = values.get(
                 "charge_efficiency_at_max_ratio", values.get("charger_efficiency_ratio")
@@ -309,7 +342,8 @@ def _profiles(group, values, dt, tolerance, diagnostics):
         capacity = values.get("degraded_capacity_kwh", values.get("capacity_kwh"))
         soc = values.get("electrical_storage_soc_ratio", values.get("soc"))
         if capacity is None or soc is None:
-            raise ReservationUnavailable(f"{group.group_id}: missing storage capacity/SoC")
+            diagnostics.append(f"{group.group_id}:storage_state_unavailable")
+            return Equipment(group.group_id, _idle_modes(modes))
         if not {"battery_efficiency", "hourly_loss"} <= physics.keys():
             raise ReservationUnavailable(
                 f"{group.group_id}: missing declared storage reservation profile"
@@ -342,18 +376,7 @@ def _profiles(group, values, dt, tolerance, diagnostics):
             kwargs.update(unconfirmed_import_kw=charge, unconfirmed_export_kw=discharge)
         if is_ev and values.get("connected_state", 1.0) > 0.5:
             kwargs["unconfirmed_service"] = True
-            soc = values.get("connected_ev_soc")
-            target = values.get("connected_ev_required_soc_departure")
-            capacity = values.get("connected_ev_battery_capacity_kwh")
-            if (
-                soc is not None
-                and target is not None
-                and capacity is not None
-                and 0 <= soc <= 1
-                and 0 <= target <= 1
-                and capacity > 0
-            ):
-                kwargs["measured_request"] = max(0.0, target - tolerance - soc) * capacity
+            kwargs["measured_request"] = _measured_ev_request(values, tolerance)
             hours = values.get("hours_until_departure")
             if hours is not None and hours >= 0.0:
                 kwargs["deadline_seconds"] = hours * 3600.0

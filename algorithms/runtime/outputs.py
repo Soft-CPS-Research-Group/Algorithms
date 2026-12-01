@@ -246,6 +246,8 @@ def commit_completion(context, wrapper, result_payload):
     final_global_step_total = (
         completed_episodes * final_step_total if final_step_total > 0 else None
     )
+    if getattr(wrapper, "community_episode_source", None) is not None:
+        final_global_step_total = final_global_step
     atomic_json(path_info["result_path"], result_payload)
     if getattr(wrapper, "progress_tracker", None) is not None:
         wrapper.progress_tracker.update(
