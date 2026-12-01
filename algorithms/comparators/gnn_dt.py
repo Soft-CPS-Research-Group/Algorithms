@@ -745,10 +745,10 @@ class GNNDT(ComparatorInterface):
         def loss_for(source, i, j):
             sequence = source[i][max(0, j + 1 - s.context_steps) : j + 1]
             last = sequence[-1]
+            if not last.active.any():
+                return None
             predicted = self.network(sequence)[-1]
-            if last.active.any():
-                return F.mse_loss(predicted[last.active], last.targets[last.active])
-            return None
+            return F.mse_loss(predicted[last.active], last.targets[last.active])
 
         for epoch in range(s.passes):
             rng.shuffle(order)

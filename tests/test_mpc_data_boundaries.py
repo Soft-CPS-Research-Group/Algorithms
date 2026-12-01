@@ -150,6 +150,62 @@ def test_expected_arrivals_training_mask(bad_day):
         )
 
 
+def test_ev_augmented_publisher_separates_passive_history_from_causal_arrivals(tmp_path):
+    history, historic = release(tmp_path / "past", "2024-12-03", 29 * 96, load=0.5)
+    scenario, current = release(tmp_path / "today", "2025-01-01", 96, load=4.5)
+    for path, model, n in ((history, historic, 29 * 96), (scenario, current, 96)):
+        model["buildings"]["A"]["weather"] = "weather"
+        path.write_text(json.dumps(model))
+        pd.DataFrame(
+            {"direct_solar_irradiance": np.ones(n), "diffuse_solar_irradiance": np.zeros(n)}
+        ).to_parquet(path.parent / "weather")
+    release_times = dict(
+        site="A",
+        issued_at_seconds=0,
+        received_at_seconds=0,
+        valid_from_seconds=0,
+        interval_seconds=900,
+    )
+    tariff = tmp_path / "common"
+    tariff.write_text(
+        json.dumps(
+            {
+                **release_times,
+                "price_eur_per_kwh": [0.1] * 96,
+                "calibration_error_kw": [0.1, 0.1],
+                "calibration_end_seconds": -900,
+            }
+        )
+    )
+    irradiance = tmp_path / "sun"
+    irradiance.write_text(json.dumps({**release_times, "irradiance": [1] * 96}))
+    arrivals = tmp_path / "arrivals"
+    arrivals.write_text(
+        json.dumps(
+            {
+                "A": {
+                    "first_day": "2023-01-01",
+                    "training_days": [0, 1, 6],
+                    "sessions": [[97, 99, 1.5, 3.0]],
+                }
+            }
+        )
+    )
+    result = tmp_path / "issued"
+    prepare(
+        scenario,
+        tariff,
+        result,
+        "four_matching_days_with_ev",
+        history_schema=history,
+        arrivals_path=arrivals,
+        irradiance_path=irradiance,
+    )
+    published = json.loads(result.read_text())
+    assert published["non_shiftable_kw"] == [2.0] * 96
+    assert published["expected_arrivals_kw"] == [0, 3, 3] + [0] * 93
+
+
 def test_decision_journal_streams_and_migrates(tmp_path):
     policy = MILPPolicy.__new__(MILPPolicy)
     policy._temporary_log = policy._decision_log = None

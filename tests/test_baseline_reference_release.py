@@ -11,6 +11,7 @@ from algorithms.agents.baseline_policies import (
     RBCSmartLocalPolicy,
     RBCSmartPolicy,
 )
+from algorithms.agents.rbc_agent import StorageInfo
 from algorithms.configuration.agents import RuleBasedAlgorithmConfig
 from algorithms.configuration.baseline_defaults import NORMAL_DEFAULTS
 from algorithms.export.policy_json import load_policy, policy_state
@@ -130,6 +131,60 @@ def test_old_basic_bundle_preserves_forecast_based_actions(tmp_path):
     assert load_policy(path).predict([observation]) == expected
     fixed, _ = policy(RBCBasicPolicy, signals())
     assert fixed.predict([observation]) != expected
+
+
+@pytest.mark.parametrize(
+    "name", ["NormalTargetPolicy", "RBCBasicPolicy", "Smart", "RBCCommunityPolicy"]
+)
+def test_baselines_load_states_from_before_typed_service_observations(name, tmp_path):
+    agent, observation = policy(ALGORITHM_REGISTRY[name], signals())
+    state = policy_state(agent)
+    for key in (
+        "_missing_observation_value",
+        "_charger_observations_only",
+        "thesis_thresholds",
+        "_last_demand_kw",
+        "_applied_inventory",
+    ):
+        state.pop(key)
+    path = tmp_path / "policy.json"
+    path.write_text(
+        json.dumps({"format": "algorithms_policy_v1", "algorithm": name, "state": state})
+    )
+    assert load_policy(path).predict([observation]) == agent.predict([observation])
+
+
+@pytest.mark.parametrize("cls", [RBCSmartLocalPolicy, RBCCommunityPolicy])
+def test_site_solar_cannot_restore_exhausted_phase_after_ev_reservation(cls):
+    values = {"pv_power_kw": 6.0, "load_power_kw": 2.0}
+    agent, observation = policy(cls, values)
+    store = StorageInfo(nominal_power=4.0, phase_connection="L1")
+    residual = {(0, "building", False): 4.0, (0, "phase:L1", False): 0.0}
+    assert (
+        agent._apply_storage_dynamic_headroom_limit(
+            1.0,
+            observation,
+            agent._obs_index[0],
+            store,
+            (-1, 1),
+            0,
+            residual,
+        )
+        == 0.0
+    )
+
+
+def test_native_rule_description_records_effective_signal_and_service_settings(tmp_path):
+    hyper = {
+        "signal_price_charge_rate": 0.6,
+        "ev_service_soc_tolerance": 0.007,
+        "community_surplus_charge_soc_ceiling": 0.71,
+    }
+    agent, _ = policy(ALGORITHM_REGISTRY["SignalAwareRBCSmartLocal"], signals(), hyper=hyper)
+    agent._dataset_info["charger_info"] = {}
+    agent.export_artifacts(str(tmp_path))
+    description = json.loads((tmp_path / "policy_agent_0.json").read_text())
+    assert {key: description["hyperparameters"][key] for key in hyper} == hyper
 
 
 @pytest.mark.parametrize("price", [0.01, 0.09, 0.20])

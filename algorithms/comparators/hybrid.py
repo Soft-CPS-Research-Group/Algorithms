@@ -153,7 +153,14 @@ class HybridComparator(ComparatorInterface):
                 self.family, inputs, slots, sites, self.settings
             )
         else:
-            self.network = OnPolicyNetwork(self.family, inputs, slots, len(sites), self.settings)
+            self.network = OnPolicyNetwork(
+                self.family,
+                inputs,
+                slots,
+                len(sites),
+                self.settings,
+                layout=self.layout if self.padded else None,
+            )
             self.learner = OnPolicyLearner(self.network, self.settings)
         if self.pending_restore is not None:
             state, self.pending_restore = self.pending_restore, None
@@ -464,6 +471,8 @@ class HybridComparator(ComparatorInterface):
         }
         if self.family == "MAT":
             state["actor_architecture"] = "site_encoder_causal_decoder"
+        if self.padded:
+            state["critic_pooling"] = self.settings.critic_pooling
         if self.off_policy:
             state.update(
                 actor_optimizers=[
@@ -507,6 +516,12 @@ class HybridComparator(ComparatorInterface):
             )
         if state.get("family") != self.family:
             raise ValueError("Chapter 7 checkpoint family differs from the job")
+        if (
+            self.padded
+            and state.get("critic_pooling", "legacy_site") != self.settings.critic_pooling
+        ):
+            pooling = state.get("critic_pooling", "legacy_site")
+            raise ValueError(f"Padded MAPPO checkpoint requires critic_pooling={pooling!r}")
         if self.padded and self.layout.signature != state["layout"]:
             trained = PaddedInventory.from_signature(state["layout"])
             if trained.counts != self.layout.counts:

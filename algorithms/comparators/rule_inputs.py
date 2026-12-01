@@ -1,5 +1,6 @@
 """Feed the reference RBCs the same issued curves as the learned policies."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -90,7 +91,8 @@ class RuleInputs:
             rows.append(augmented)
         return rows
 
-    def predict(self, snapshot, raw):
+    @contextmanager
+    def current_service(self, snapshot):
         dataset = self.original_dataset or {}
         services = dict(dataset.get("electrical_service_info") or {})
         for site, declaration in (getattr(snapshot, "electrical_declarations", None) or {}).items():
@@ -106,9 +108,13 @@ class RuleInputs:
             services[site] = replace(initial, **new)
         self.rule._dataset_info = {**dataset, "electrical_service_info": services}
         try:
-            return self.rule.predict(self.observations(snapshot, raw), deterministic=True)
+            yield
         finally:
             self.rule._dataset_info = self.original_dataset
+
+    def predict(self, snapshot, raw):
+        with self.current_service(snapshot):
+            return self.rule.predict(self.observations(snapshot, raw), deterministic=True)
 
 
 class ThesisRBC(ComparatorInterface):

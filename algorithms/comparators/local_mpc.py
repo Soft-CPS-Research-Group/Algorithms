@@ -474,16 +474,37 @@ class SiteMPC(MILPPolicy):
                         self.site, self._source(root, name), now, end, scale
                     )
                     data.loc[0, ["non_shiftable_load", "solar_generation"]] = [load_now, pv_now]
-                    passive_frame = data
-                    return data
-                passive_frame = pd.DataFrame(
-                    {
-                        "non_shiftable_load": received("non_shiftable_kw", load_now, 0.25),
-                        "solar_generation": received("solar_kw", pv_now, 0.25)
-                        if pv_active
-                        else np.zeros(size),
-                    }
-                )
+                    if (
+                        stage.forecast_candidate == "four_matching_days_with_ev"
+                        and "expected_arrivals_kw" not in forecast
+                    ):
+                        raise ValueError(
+                            "Perfect LocalMPC requires a reissued EV-augmented forecast "
+                            "with a separate expected_arrivals_kw curve"
+                        )
+                else:
+                    data = pd.DataFrame(
+                        {
+                            "non_shiftable_load": received("non_shiftable_kw", load_now, 0.25),
+                            "solar_generation": received("solar_kw", pv_now, 0.25)
+                            if pv_active
+                            else np.zeros(size),
+                        }
+                    )
+                # The current EVs are modelled individually. Both forecast arms
+                # also see the same anticipated demand from future arrivals.
+                # Older issued-only archives already included it in demand.
+                if "expected_arrivals_kw" in forecast:
+                    expected = received("expected_arrivals_kw", 0.0, 0.25)
+                    if (
+                        stage.forecast_candidate != "four_matching_days_with_ev"
+                        or min(expected) < 0
+                    ):
+                        raise ValueError(
+                            f"{self.site}: invalid expected EV arrivals for this forecast"
+                        )
+                    data["non_shiftable_load"] += expected
+                passive_frame = data
                 return passive_frame
             if name == str(definition["pricing"]):
                 return pd.DataFrame(

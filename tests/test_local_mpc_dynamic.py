@@ -303,7 +303,8 @@ def test_dynamic_attachment_fault_and_recovery(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("demand_and_solar", ["issued", "perfect"])
-def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_solar):
+@pytest.mark.parametrize("candidate", ["previous_day", "four_matching_days_with_ev"])
+def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_solar, candidate):
     # An intentionally absent charger file ensures an EV cannot be selected by peeking at its calendar.
     battery = {
         "capacity": 20,
@@ -356,7 +357,12 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
                 "received_at_seconds": 0,
                 "valid_from_seconds": 0,
                 "interval_seconds": 900,
-                "mpc_candidate": "previous_day",
+                "mpc_candidate": candidate,
+                **(
+                    {"expected_arrivals_kw": [0] + [3] * 95}
+                    if candidate == "four_matching_days_with_ev"
+                    else {}
+                ),
                 "non_shiftable_kw": [2] * 96,
                 "solar_kw": [8] * 96,
                 "price_eur_per_kwh": [0.1] * 96,
@@ -371,6 +377,7 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
                 "hyperparameters": {
                     "issued_forecasts_path": str(issued),
                     "demand_and_solar": demand_and_solar,
+                    "forecast_candidate": candidate,
                     "forecast_error_kw": 0.5,
                     "time_limit_seconds": 1,
                     "mip_relative_gap": 0.01,
@@ -456,7 +463,22 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     assert ev.required_final_energy_kwh == pytest.approx(16)
     assert unit._measured(problem, [[]])[1][("A", ev.action_name)] == pytest.approx((12, 20))
     next_load = 0.5 if demand_and_solar == "issued" else 0.75
+    if candidate == "four_matching_days_with_ev":
+        next_load += 3 * 0.25
     np.testing.assert_allclose(problem.base_net_load_kwh[0, :2], [0.25, next_load])
+    if candidate == "four_matching_days_with_ev":
+        record = unit.site_forecast("A", 0)
+        arrivals = record.pop("expected_arrivals_kw")
+        # Older deliveries included the anticipated EVs in the total load.
+        original = record["non_shiftable_kw"]
+        record["non_shiftable_kw"] = list(np.add(original, arrivals))
+        if demand_and_solar == "issued":
+            legacy = unit._build_problem(0, 96, [[]])
+            np.testing.assert_allclose(legacy.base_net_load_kwh, problem.base_net_load_kwh)
+        else:
+            with pytest.raises(ValueError, match="separate expected_arrivals_kw"):
+                unit._build_problem(0, 96, [[]])
+        record.update(non_shiftable_kw=original, expected_arrivals_kw=arrivals)
     # A site without a PV unit need not expose a solar meter.
     del unit.live.indices["building"][1]["solar_generation"]
     no_panel = unit._build_problem(0, 96, [[]])

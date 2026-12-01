@@ -46,6 +46,9 @@ def load_policy(path):
     policy = cls.__new__(cls)
     torch.nn.Module.__init__(policy)
     state = decode(payload["state"])
+    migrate = getattr(cls, "migrate_json_state", None)
+    if migrate is not None:
+        migrate(state)
     for key, value in state.items():
         if key.startswith("__") or callable(getattr(cls, key, None)):
             raise ValueError(f"Invalid policy state field: {key}")

@@ -6,6 +6,9 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
+from algorithms.agents.baseline_policies import RBCSmartLocalPolicy
+from algorithms.agents.rbc_agent import ElectricalServiceInfo
+from algorithms.comparators.constructor import ConstructorPriceRule
 from algorithms.comparators.hybrid_layout import (
     GROUP_WIDTH,
     InventoryLayout,
@@ -251,6 +254,36 @@ def test_rules_do_not_recover_private_flattened_values():
     assert np.isnan(row[[1, 3]]).all()
 
 
+def test_constructor_prices_use_the_same_current_site_limits_as_the_local_rule():
+    rule = RBCSmartLocalPolicy(
+        {
+            "algorithm": {
+                "hyperparameters": {
+                    "thesis_thresholds": {
+                        "pv_surplus": 0.1,
+                        "local_import": 0.7,
+                        "low_headroom": 0.2,
+                    }
+                }
+            }
+        }
+    )
+    rule._agent_buildings = {0: "home"}
+    original = {"electrical_service_info": {"home": ElectricalServiceInfo(total_import_kw=10)}}
+    inputs = RuleInputs(rule)
+    inputs.original_dataset = rule._dataset_info = original
+    inputs.names = ()
+    snapshot = NS(outlooks=(), electrical_declarations={"home": {"grid_import": {"max": 5}}})
+
+    def read_threshold(rows):
+        rule._set_site_thresholds(0)
+        return rule.import_peak_threshold_kw
+
+    constructor = NS(rule_inputs=inputs, snapshot=snapshot, _construct_actions=read_threshold)
+    assert ConstructorPriceRule.predict(constructor, []) == pytest.approx(3.5)
+    assert rule._dataset_info is original
+
+
 def test_numeric_topology_follows_slots_and_exposes_frozen_bounds():
     a, b = Slot("home:a", "ev_session"), Slot("home:b", "ev_session")
     circuit = LocalConstraint(
@@ -351,6 +384,9 @@ def test_padded_checkpoint_keeps_the_training_columns_on_an_unseen_empty_site(tm
     }
     path = tmp_path / "padded.pth"
     torch.save(state, path)
+    with pytest.raises(ValueError, match="legacy_site"):
+        wrapper.load_checkpoint(path)
+    wrapper.settings = wrapper.settings.model_copy(update={"critic_pooling": "legacy_site"})
     wrapper.load_checkpoint(path)
     snapshot = NS(modules=[], outlooks=[], groups_for=lambda _: [], parts_for=lambda _: [])
     for layout in (original, wrapper.layout):

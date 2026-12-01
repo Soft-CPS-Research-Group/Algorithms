@@ -149,6 +149,10 @@ class ConstructorPriceRule(ComparatorInterface):
 
     def predict(self, observations, deterministic=None, *, context=None):
         rows = self.rule_inputs.observations(self.snapshot, observations)
+        with self.rule_inputs.current_service(self.snapshot):
+            return self._construct_actions(rows)
+
+    def _construct_actions(self, rows):
         self.rule._dispatch_budgets = {}
         self.rule._shared_community_budget = None
         self.rule._observed_storage_info = {}

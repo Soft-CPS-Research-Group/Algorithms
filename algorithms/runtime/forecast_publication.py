@@ -22,6 +22,7 @@ PUBLIC_FIELDS = {
     *CHANNELS,
     "coordinator_curve",
     "mpc_candidate",
+    "expected_arrivals_kw",
     "mpc_calendar_origin_utc",
     "passive_export_upper_kw",
     "passive_export_history_end_seconds",
@@ -141,13 +142,18 @@ def check_deliveries(
         if row.get("mpc_calendar_origin_utc", origin) != origin:
             raise ValueError(f"{site}: MPC calendar differs from the release origin")
         _check_envelopes(row, issue)
-        for key in CHANNELS:
+        channels = CHANNELS
+        if "expected_arrivals_kw" in row:
+            if method != "four_matching_days_with_ev":
+                raise ValueError(f"{site}: unexpected EV arrivals for {method}")
+            channels = (*channels, "expected_arrivals_kw")
+        for key in channels:
             curve = row[key]
             if (
                 not isinstance(curve, list)
                 or len(curve) != 96
                 or any(
-                    v is not None and (not _number(v) or (key in CHANNELS[1:] and v < 0))
+                    v is not None and (not _number(v) or (key != "price_eur_per_kwh" and v < 0))
                     for v in curve
                 )
             ):
