@@ -36,10 +36,14 @@ from algorithms.ti_marl.policy.networks import (
     TypedGroupCritic,
     parameter_count,
 )
-from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec, validate_reservation_action_slots
+from algorithms.ti_marl.runtime.codec import (
+    CityLearnTypedActionCodec,
+    validate_reservation_action_slots,
+)
 from algorithms.ti_marl.runtime.commands import TypedCommandBuilder
 from algorithms.ti_marl.runtime.feasibility import AnalyticLocalProjector
 from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+from algorithms.ti_marl.runtime.site_dispatch import dispatch_sites
 from algorithms.ti_marl.runtime.traces import BufferedTraceWriter
 
 if TYPE_CHECKING:
@@ -860,12 +864,12 @@ class TypedController(BaseAgent):
         if not any(targets.values()):
             return
         actual = {bundle.agent_id: bundle for bundle in self._charging_rule_output(targets)}
-        final = []
-        for proposal in evaluation.executed:
-            site = proposal.agent_id
+        proposals = {bundle.agent_id: bundle for bundle in evaluation.executed}
+
+        def verify(site):
+            proposal = proposals[site]
             if evaluation.traces[site].unresolved:
-                final.append(proposal)
-                continue
+                return proposal
             chosen = actual[site]
             prior = evaluation.diagnostics[site]
             expected = {d.group_id: (d.mode, d.fraction) for d in proposal.decisions}
@@ -874,8 +878,7 @@ class TypedController(BaseAgent):
                 for d in chosen.decisions
             )
             if not changed and time.monotonic() <= deadline:
-                final.append(proposal)
-                continue
+                return proposal
             started = time.monotonic()
             spent = prior["construction_seconds"]
             budget = min(5.0 - spent, deadline - started)
@@ -886,15 +889,18 @@ class TypedController(BaseAgent):
                 verified = self.actor.verify_charging_dispatch(
                     snapshot, chosen, rule_decisions, prior, budget
                 )
+                if time.monotonic() > min(started + budget, deadline):
+                    raise ReservationUnavailable("Local RBC verification exceeded its deadline")
                 prior.update(verified)
-                final.append(chosen)
             except ReservationUnavailable as error:
                 evaluation.traces[site] = replace(evaluation.traces[site], choices=(), unresolved=True)
                 prior.update(no_action=True, verified=False, status="unresolved", reason=str(error))
-                final.append(LocalActionBundle(site, tuple(rule_without_charging[site].values())))
+                chosen = LocalActionBundle(site, tuple(rule_without_charging[site].values()))
             prior["construction_seconds"] = spent + time.monotonic() - started
             prior["site_budget_reached"] = prior["construction_seconds"] >= 5.0
-        evaluation.executed = tuple(final)
+            return chosen
+
+        evaluation.executed = tuple(dispatch_sites(proposals, verify))
 
     def predict(
         self,

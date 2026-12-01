@@ -8,6 +8,7 @@ from math import cos, log, log1p, sin, sqrt
 from time import monotonic
 from typing import Mapping
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.distributions import Beta, Categorical, kl_divergence
@@ -18,9 +19,16 @@ from algorithms.ti_marl.contracts.models import ActionDecision, InterfaceSnapsho
 from algorithms.ti_marl.policy.forecast_encoder import ForecastEncoder
 from algorithms.ti_marl.policy.networks import TypedActor, TypedSnapshotEncoder
 from algorithms.ti_marl.runtime.charging_view import charging_policy_view
-from algorithms.ti_marl.runtime.fixed_allocation import fixed_allocation_domain, fixed_allocation_view
+from algorithms.ti_marl.runtime.fixed_allocation import (
+    fixed_allocation_domain,
+    fixed_allocation_view,
+)
 from algorithms.ti_marl.runtime.reservation import SiteReservation, group_order_for
-from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible, ReservationUnavailable
+from algorithms.ti_marl.runtime.reservation_solver import (
+    ReservationInfeasible,
+    ReservationUnavailable,
+)
+from algorithms.ti_marl.runtime.site_dispatch import dispatch_sites
 
 
 def has_power(mode: str) -> bool:
@@ -293,23 +301,40 @@ class JointActor(TypedActor):
             dist.entropy() + log_width_kw,
         )
 
-    def _choose(self, c, group_context, state, deterministic):
+    @staticmethod
+    def _draw(distribution, deterministic, rng):
+        categorical = isinstance(distribution, Categorical)
+        if deterministic:
+            return distribution.probs.argmax() if categorical else distribution.mean
+        if rng is None:
+            return distribution.sample()
+        # Parallel sites draw independently. Replay scores each recorded sample
+        # under the original categorical or physical Beta density.
+        if categorical:
+            probabilities = distribution.probs.detach().double().cpu().numpy()
+            return rng.choice(len(probabilities), p=probabilities / probabilities.sum())
+        alpha, beta = distribution.concentration1, distribution.concentration0
+        sample = alpha.new_tensor(rng.beta(float(alpha), float(beta)))
+        precision = torch.finfo(sample.dtype)
+        return sample.clamp(precision.tiny, 1.0 - precision.eps)
+
+    def _choose(self, c, group_context, state, deterministic, rng=None):
         if not c.sampled:
             return c
         dist = self._distribution(group_context, state, c)
         if c.stage == "mode":
-            idx = dist.probs.argmax() if deterministic else dist.sample()
+            idx = self._draw(dist, deterministic, rng)
             c = replace(c, mode=c.allowed[int(idx)])
             parameters = tuple(dist.logits.detach().tolist())
         else:
-            sample = float(dist.mean if deterministic else dist.sample())
+            sample = float(self._draw(dist, deterministic, rng))
             c = replace(c, unit_sample=sample, fraction=c.lower + (c.upper - c.lower) * sample)
             parameters = (float(dist.concentration1.detach()), float(dist.concentration0.detach()))
         score, _ = self._score(dist, c, group_context)
         return replace(c, old_log_prob=float(score.detach()), behavior_parameters=parameters)
 
     def _decode_site(
-        self, snapshot, site, domain, site_latent, contexts, deterministic, *, rule_decisions,
+        self, snapshot, site, domain, site_latent, contexts, deterministic, *, rule_decisions, rng=None,
     ):
         order = tuple(domain.group_order)
         policy_order = tuple(key for key in order if key in contexts)
@@ -339,7 +364,7 @@ class JointActor(TypedActor):
             c = Choice(
                 key, group.group_type, "mode", indices[0], allowed=indices, margins_kw=margins
             )
-            c = self._choose(c, contexts[key], state, deterministic)
+            c = self._choose(c, contexts[key], state, deterministic, rng)
             modes[key] = c.mode
             log_probs[key] = c.old_log_prob
             if not self.independent:
@@ -392,7 +417,7 @@ class JointActor(TypedActor):
                     if self.independent
                     else domain.remaining_margin_kw(key),
                 )
-                c = self._choose(c, contexts[key], state, deterministic)
+                c = self._choose(c, contexts[key], state, deterministic, rng)
                 value = c.fraction
                 log_probs[key] += c.old_log_prob
                 choices.append(c)
@@ -451,67 +476,96 @@ class JointActor(TypedActor):
         self, snapshot: InterfaceSnapshot, *, deterministic: bool = False,
         decision_deadline=None, rule_decisions=None,
     ):
-        raw, final, traces, diagnostics = [], [], {}, {}
         if self.charger_only and rule_decisions is None:
             raise RuntimeError("The charger-only policy requires Local RBC dispatch")
         supervised = self.reservation_failure == "verified_fallback"
-        if not supervised and decision_deadline is None:
+        if decision_deadline is None:
             decision_deadline = monotonic() + 10.0
-        for site, (latent, contexts) in self._contexts(snapshot).items():
-            site_started = monotonic()
-            domain = None
-            site_rule = rule_decisions[site] if rule_decisions is not None else {}
-            try:
-                budget = 5.0 if supervised else min(5.0, decision_deadline - site_started)
-                if budget <= 0.0:
-                    raise ReservationUnavailable("Complete decision time budget expired")
-                if self.fixed_allocation_modes is not None:
-                    domain = fixed_allocation_domain(
-                        snapshot, site, self.fixed_allocation_modes,
-                        tolerance_soc=self.tolerance_soc,
-                        reserve_programmes=self.reserve_programmes_in_certified_window,
-                        budget=budget,
-                    )
-                else:
-                    domain = self._site_reservation(
-                        snapshot, site, budget, supervised,
-                        site_rule if rule_decisions is not None else None,
-                    )
-                proposal, verified, traces[site], diagnostics[site] = self._decode_site(
-                    snapshot, site, domain, latent, contexts, deterministic, rule_decisions=site_rule,
+        contexts = self._contexts(snapshot)
+        seeds = {}
+        if not deterministic and len(contexts) > 1:
+            draws = torch.randint(0, 2**63 - 1, (len(contexts),), device="cpu").tolist()
+            seeds = dict(zip(sorted(contexts), draws, strict=True))
+
+        def decide(site):
+            latent, groups = contexts[site]
+            return self._construct_site(
+                snapshot, site, latent, groups, deterministic, decision_deadline, supervised,
+                None if rule_decisions is None else rule_decisions[site],
+                np.random.default_rng(seeds[site]) if site in seeds else None,
+            )
+
+        results = dispatch_sites(contexts, decide)
+        return JointEvaluation(
+            tuple(row[0] for row in results), tuple(row[1] for row in results),
+            {site: row[2] for site, row in zip(contexts, results)},
+            {site: row[3] for site, row in zip(contexts, results)},
+        )
+
+    @torch.no_grad()
+    def _construct_site(
+        self, snapshot, site, latent, contexts, deterministic, decision_deadline, supervised,
+        rule_decisions, rng,
+    ):
+        site_rule = rule_decisions or {}
+        site_started = monotonic()
+        domain = None
+        try:
+            budget = min(5.0, decision_deadline - site_started)
+            if budget <= 0.0:
+                raise ReservationUnavailable("Complete decision time budget expired")
+            if self.fixed_allocation_modes is not None:
+                domain = fixed_allocation_domain(
+                    snapshot, site, self.fixed_allocation_modes,
+                    tolerance_soc=self.tolerance_soc,
+                    reserve_programmes=self.reserve_programmes_in_certified_window,
+                    budget=budget,
                 )
-                if not supervised and monotonic() > decision_deadline:
-                    raise ReservationUnavailable("Complete decision time budget expired")
-            except ReservationUnavailable as error:
-                proposal = LocalActionBundle(site, tuple(site_rule.values()))
-                order = (
-                    tuple(sorted(self.fixed_allocation_modes))
-                    if self.fixed_allocation_modes is not None
-                    else tuple(
-                        key for key in group_order_for(snapshot, site, self.order_seed)
-                        if key in contexts
-                    )
+            else:
+                domain = self._site_reservation(
+                    snapshot, site, budget, supervised,
+                    rule_decisions,
                 )
-                if supervised:
-                    if domain is None:
-                        raise
-                    verified = domain.verified_fallback(site)
-                    traces[site] = SiteTrace(tuple(order), (), supervised=True)
-                    diagnostics[site] = {"supervised": True, "verified": True, "reason": str(error)}
-                else:
-                    verified = proposal
-                    traces[site] = SiteTrace(tuple(order), (), unresolved=True)
-                    diagnostics[site] = {
-                        "no_action": True,
-                        "verified": False,
-                        "status": "infeasible" if isinstance(error, ReservationInfeasible) else "unresolved",
-                        "reason": str(error),
-                    }
-            elapsed = monotonic() - site_started
-            diagnostics[site].update(construction_seconds=elapsed, site_budget_reached=elapsed >= 5.0)
-            raw.append(proposal)
-            final.append(verified)
-        return JointEvaluation(tuple(raw), tuple(final), traces, diagnostics)
+            proposal, verified, trace, diagnostics = self._decode_site(
+                snapshot, site, domain, latent, contexts, deterministic, rule_decisions=site_rule, rng=rng,
+            )
+            if monotonic() > min(site_started + 5.0, decision_deadline):
+                raise ReservationUnavailable("Decision time budget expired")
+        except ReservationUnavailable as error:
+            proposal = LocalActionBundle(site, tuple(site_rule.values()))
+            order = (
+                tuple(sorted(self.fixed_allocation_modes))
+                if self.fixed_allocation_modes is not None
+                else tuple(
+                    key for key in group_order_for(snapshot, site, self.order_seed)
+                    if key in contexts
+                )
+            )
+            fallback = None
+            reason = str(error)
+            if supervised and domain is not None and monotonic() < decision_deadline:
+                try:
+                    candidate = domain.verified_fallback(site)
+                    if monotonic() <= decision_deadline:
+                        fallback = candidate
+                except ReservationUnavailable as fallback_error:
+                    reason = str(fallback_error)
+            if fallback is None:
+                verified = proposal
+                trace = SiteTrace(order, (), unresolved=True)
+                diagnostics = {
+                    "no_action": True,
+                    "verified": False,
+                    "status": "infeasible" if isinstance(error, ReservationInfeasible) else "unresolved",
+                    "reason": reason,
+                }
+            else:
+                verified = fallback
+                trace = SiteTrace(order, (), supervised=True)
+                diagnostics = {"supervised": True, "verified": True, "reason": reason}
+        elapsed = monotonic() - site_started
+        diagnostics.update(construction_seconds=elapsed, site_budget_reached=elapsed >= 5.0)
+        return proposal, verified, trace, diagnostics
 
     def replay(self, snapshot: InterfaceSnapshot, traces: Mapping[str, SiteTrace], *, include_kl=False):
         """Evaluate only sampled choices using the recorded order, mask and interval."""

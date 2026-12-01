@@ -261,11 +261,13 @@ def test_verified_fallback_does_not_train_on_a_solver_decision(tmp_path, monkeyp
     assert all(torch.equal(x, y) for x, y in zip(before, agent.actor.parameters()))
 
 
-def test_unresolved_initial_reservation_records_no_policy_action(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure_mode", ["no_action", "verified_fallback"])
+def test_unresolved_initial_reservation_records_no_policy_action(tmp_path, monkeypatch, failure_mode):
     from algorithms.ti_marl.runtime.reservation import SiteReservation
     from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
 
     agent, snapshot = storage_site(tmp_path)
+    agent.actor.reservation_failure = failure_mode
 
     def timeout(*args, **kwargs):
         raise ReservationUnavailable("synthetic initial timeout")
@@ -409,3 +411,100 @@ def test_ppo_preserves_an_interior_double_precision_ev_power_sample():
     assert ratio.item() == pytest.approx(1.0)
     (ratio + 0.01 * entropy).backward()
     assert torch.isfinite(parameters.grad).all()
+
+
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_site_decisions_overlap_and_are_independent_of_table_order(tmp_path, monkeypatch, deterministic):
+    from threading import Barrier, local
+
+    agent, base = storage_site(tmp_path)
+    sites = ("A", "B", "C", "D")
+    snapshot = replace(
+        base, agent_ids=sites,
+        action_groups=tuple(
+            replace(g, owner_agent_id=site, group_id=f"{site}:{g.module_id}")
+            for site in sites for g in base.action_groups
+        ),
+        observation_parts=tuple(
+            replace(p, owner_agent_id=site, part_id=f"{site}:{p.part_id}")
+            for site in sites for p in base.observation_parts
+        ),
+        constraints=tuple(replace(c, owner_agent_id=site) for site in sites for c in base.constraints),
+    )
+    actor = agent.actor
+    # Favour a charge without fixing the continuous allocation; verify PPO
+    # can replay the samples from each worker under the same distribution.
+    with torch.no_grad():
+        head = actor.mode_heads["stationary_storage"]
+        head.weight.zero_()
+        head.bias.copy_(head.bias.new_tensor([-30.0, 30.0, -30.0]))
+    barrier = Barrier(len(sites), timeout=3.0)
+    clock = local()
+    reserve = actor._site_reservation
+
+    def four_seconds(snapshot, site, budget, *args):
+        assert budget == 5.0
+        barrier.wait()
+        clock.now = 4.0
+        return reserve(snapshot, site, budget, *args)
+
+    monkeypatch.setattr(actor, "_site_reservation", four_seconds)
+    monkeypatch.setattr("algorithms.ti_marl.policy.joint.monotonic", lambda: getattr(clock, "now", 0.0))
+    with torch.no_grad():
+        outputs = []
+        for order in (sites, sites[::-1]):
+            torch.manual_seed(203)
+            frame = replace(snapshot, agent_ids=order)
+            result = actor(frame, deterministic=deterministic, decision_deadline=10.0)
+            assert tuple(bundle.agent_id for bundle in result.executed) == order
+            assert all(row["verified"] and row["construction_seconds"] == 4 for row in result.diagnostics.values())
+            assert all(trace.has_policy_decision for trace in result.traces.values())
+            for site, scores in actor.replay(frame, result.traces).items():
+                assert scores
+                for index, logp, _ in scores:
+                    assert float(logp) == pytest.approx(result.traces[site].choices[index].old_log_prob, abs=1e-5)
+            outputs.append({b.agent_id: [(d.mode, d.fraction) for d in b.decisions] for b in result.executed})
+        for site in sites:
+            assert [d[0] for d in outputs[0][site]] == [d[0] for d in outputs[1][site]]
+            assert [d[1] for d in outputs[0][site]] == pytest.approx([d[1] for d in outputs[1][site]])
+
+
+def test_actor_weights_choose_between_certified_allocations(tmp_path):
+    agent, snapshot = storage_site(tmp_path)
+    actor = agent.actor
+    head = actor.mode_heads["stationary_storage"]
+    with torch.no_grad():
+        head.weight.zero_()
+        for preferred in ("IDLE", "CHARGE_STATIONARY"):
+            modes = actor.group_modes["stationary_storage"]
+            head.bias.fill_(-20)
+            head.bias[modes.index(preferred)] = 20
+            result = actor(snapshot, deterministic=True)
+            assert result.diagnostics["Building_1"]["verified"]
+            assert not result.traces["Building_1"].supervised
+            decisions = result.executed[0].decisions
+            assert all(d.mode == preferred for d in decisions)
+            power = sum(d.fraction * 5 for d in decisions)
+            if preferred == "IDLE":
+                assert power == 0
+            else:
+                assert 0 < power <= 3.000001
+
+
+def test_site_budget_covers_neural_decoding_as_well_as_the_solver(tmp_path, monkeypatch):
+    agent, frame = storage_site(tmp_path)
+    now = 0.0
+    decode = agent.actor._decode_site
+
+    def delayed(*args, **kwargs):
+        nonlocal now
+        result = decode(*args, **kwargs)
+        now = 5.1
+        return result
+
+    monkeypatch.setattr("algorithms.ti_marl.policy.joint.monotonic", lambda: now)
+    monkeypatch.setattr(agent.actor, "_decode_site", delayed)
+    result = agent.actor(frame, deterministic=True, decision_deadline=10.0)
+    assert result.traces["Building_1"].unresolved
+    assert result.diagnostics["Building_1"]["site_budget_reached"]
+    assert not result.executed[0].decisions

@@ -57,15 +57,15 @@ class LevelEVActor(LongEVActor):
             return dist.probabilities.logits[index], dist.probabilities.entropy()
         return LongEVActor._score(dist, choice, ref)
 
-    def _choose(self, choice, group_context, state, deterministic):
+    def _choose(self, choice, group_context, state, deterministic, rng=None):
         if choice.stage != "power":
-            return super()._choose(choice, group_context, state, deterministic)
+            return super()._choose(choice, group_context, state, deterministic, rng)
         if not choice.sampled:
             (level,) = self.levels(choice)
             return replace(choice, fraction=level)
         dist = self._distribution(group_context, state, choice)
         index = int(
-            dist.probabilities.logits.argmax() if deterministic else dist.probabilities.sample()
+            self._draw(dist.probabilities, deterministic, rng)
         )
         fraction = dist.fractions[index]
         return replace(

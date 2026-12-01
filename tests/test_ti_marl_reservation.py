@@ -47,12 +47,19 @@ def test_softcps_reservation_uses_the_decision_interval_for_site_and_phase(tmp_p
 
     from algorithms.runtime.simulator import SimulatorAdapter
     from algorithms.ti_marl.contracts.enums import HealthState
-    from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle, LocalConstraint
+    from algorithms.ti_marl.contracts.models import (
+        ActionDecision,
+        LocalActionBundle,
+        LocalConstraint,
+    )
     from algorithms.ti_marl.operational import OperatingControl
     from algorithms.ti_marl.runtime.forecasts import ForecastInputs
     from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs
     from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
-    from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible, ReservationUnavailable
+    from algorithms.ti_marl.runtime.reservation_solver import (
+        ReservationInfeasible,
+        ReservationUnavailable,
+    )
     from tests.test_ti_marl_prefix import storage_site
 
     agent, base = storage_site(tmp_path)
@@ -881,3 +888,29 @@ def test_current_programme_preview_cannot_justify_delaying_a_certified_start():
     limit = PowerLimit("site", {"dryer": 1}, "import", 2.1, (2.1, 2.1, 2.1, 0.2), scope="site")
     domain = SiteReservation.plan(SiteInputs((unit,), (limit,)))
     assert domain.admissible_modes("dryer") == ("START",)
+
+
+def test_single_thread_site_models_can_hold_the_scheduler_together():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    import highspy
+
+    from algorithms.utils.highs_scheduler import highs_scheduler
+
+    ready = Barrier(2, timeout=2)
+
+    def verify_site():
+        with highs_scheduler(highspy, 1, timeout=1):
+            ready.wait()
+            model = highspy.Highs()
+            model.setOptionValue("output_flag", False)
+            model.setOptionValue("threads", 1)
+            model.addVar(1.0, 1.0)
+            assert model.run() == highspy.HighsStatus.kOk
+            assert model.getSolution().col_value == [1.0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(verify_site) for _ in range(2)]
+        for future in futures:
+            future.result()
