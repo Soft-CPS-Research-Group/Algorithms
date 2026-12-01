@@ -301,10 +301,10 @@ def prepare(
                 shutil.copyfile(confined_path(root, name), target)
             names = ["episode_step", *names]
             cfg = {"building": building}
-        from algorithms.configuration.common import ActionConversion
+        from algorithms.configuration.common import ActionConversion, converted_action
 
         conversions = {
-            name: ActionConversion.model_validate(value).model_dump()
+            name: ActionConversion.model_validate(value).model_dump(exclude_none=True)
             for name, value in (action_conversions or {}).items()
         }
         if set(conversions) - set(actions):
@@ -318,9 +318,7 @@ def prepare(
             raise ValueError("Each action needs one distinct destination equipment ID")
         physical_bounds = {
             key: [
-                float(v) * conversions[name]["positive_scale" if v >= 0 else "negative_scale"]
-                if name in conversions
-                else float(v)
+                converted_action(v, conversions[name]) if name in conversions else float(v)
                 for name, v in zip(actions, bound[key], strict=True)
             ]
             for key in ("low", "high")
@@ -362,6 +360,8 @@ def prepare(
                 ],
             },
         }
+        if env.get("seconds_per_time_step") is not None:
+            manifest["environment"]["seconds_per_time_step"] = env["seconds_per_time_step"]
         manifest["metadata"]["delivery_files"] = {}
         for p in sorted(package.rglob("*")):
             if p.is_file():

@@ -624,6 +624,32 @@ class ActionConversion(BaseModel):
     positive_scale: float = Field(gt=0, allow_inf_nan=False)
     negative_scale: float = Field(gt=0, allow_inf_nan=False)
 
+    positive_minimum: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    negative_minimum: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def valid_deadbands(self):
+        for minimum, maximum in (
+            (self.positive_minimum, self.positive_scale),
+            (self.negative_minimum, self.negative_scale),
+        ):
+            if minimum is not None and minimum > maximum:
+                raise ValueError("Charger minimum exceeds its directional rating")
+        return self
+
+
+def converted_action(value, spec):
+    direction = "positive" if value >= 0 else "negative"
+    scale = spec[direction + "_scale"]
+    requested = float(value) * scale
+    minimum = spec.get(direction + "_minimum") or 0
+    # SoftCPS accepts a float32 action that rounds just below the rated minimum.
+    if minimum and abs(requested) + 2**-23 * scale < minimum:
+        return 0.0
+    if minimum and requested:
+        return (1 if requested > 0 else -1) * max(abs(requested), minimum)
+    return requested
+
 
 class SiteDelivery(BaseModel):
     building: str = Field(min_length=1)

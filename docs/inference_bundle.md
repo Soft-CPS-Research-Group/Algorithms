@@ -141,6 +141,8 @@ bundle:
         negative_scale: 2
 ```
 
+For SoftCPS 2.2.0, AI Training can bind BESS nominal power or directional EV charger ratings from the selected house. Charger conversions can include `positive_minimum` and `negative_minimum` in target units to reproduce the physical minimum-power deadband. A proposal reports requested power. Applied power requires meter feedback. Without a verified conversion the receipt labels the value `model_unit`.
+
 The power ratings above are examples. Supply the installation's approved ratings. Omit conversions for outputs already expressed in the required units. For a completed job use `algorithms-inference BUNDLE NEW_DIRECTORY --building Member_001 --site-id my-installation`. The optional `--action-conversions FILE.json` takes the same mapping as the YAML. Register the generated manifest hash in the installation configuration and bind the declared channel names, units and directions to the site. Preparation checks the selected runtime before activation.
 
 Independent ONNX policies use the site's graph and declared encoders. The native backend replays the exported examples with the selected CPU or TensorRT provider. Executable BAU and local RBC policies use their original Algorithms implementation with only the selected observation row. Community rules and verified compositions retain their joint inputs. The CPU worker uses a pinned Algorithms environment and records the physical interval as `episode_step`. A repeated interval with identical values returns the previous action. After a restart, restore the sequence by replaying from its exported start. Names prefixed with `encoded/` identify policy-ready coordinates whose training transformation must be supplied upstream. The source bundle retains its reference samples, which can contain observations from all training sites.
@@ -171,15 +173,39 @@ algorithms-inference source-bundle house-bundle --building Building_1 --site-id 
 For every projected controller or historical reference, submit a batch to the authenticated
 `POST /admin/v1/policy/evaluations`. Send an individual interval to
 `POST /admin/v1/policy/sessions/{uuid}/steps` for durable bounded replay. Vector models take
-`features` keyed by their exported observation names. For `algorithms.entity_site.v1`, send the full decision inventory. Each frame supplies `site_id`, `sequence`,
+`features` keyed by their exported observation names. For `algorithms.entity_site.v1`, send the buildings listed in `execution.buildings`. Each frame supplies `site_id`, `sequence`,
 `observations[building][channel]` and `entity_frame`. The latter contains the current SoftCPS
 entity payload (tables, edges and metadata) and `episode_start_time_step`. Put issued curves in
 `payload.meta.ti_marl_forecasts`. LocalMPC takes `issued` and `appliance_tables` alongside the
 payload. GNN-DT takes `previous_feedback` from the second frame onwards. The source leaf's
-`references.json` contains examples with the actual dataset layout. Replay from the exported
+`references.json` contains examples with the original dataset layout. Replay from the exported
 initial interval. Output values retain their model units unless a signed conversion was supplied.
+
+Local RBC and issued-forecast LocalMPC publish `execution.entity_scope: local`.
+Supply the selected house's raw channels and the meter columns and row IDs in
+`execution.entity_tables`. Number edges within those local tables. At each
+interval, `payload.meta.local_ev_ids` gives the EV row order for connected or
+announced vehicles at that house's chargers (an empty list if there are none).
+Use local runtime status, equipment feedback and forecast records. For MPC,
+key `issued` and `appliance_tables` by that same building ID. Preparation
+checks the projected commands against the house's original evaluation row
+and records the sample count and maximum error in `execution.site_verification`.
+Commands carry `unit: model_unit` or the explicit conversion's target unit.
 
 To inspect a foresight method, pass `--recorded-reference` instead of an equipment mapping.
 Submit `{"site_id":"RH01","sequence":672}` for absolute dataset interval 672. The response
 contains the commands submitted at that interval in source action units. This route has no
 connection to a device command channel.
+
+
+### Packaging a matched runtime
+
+On a release or a push to main, `runtime-distribution` publishes the tested wheel and its SHA-256 inventory at `calof/opeva_simulator:algorithms-runtime-<commit>`. Its job summary supplies the immutable OCI **index** digest used by the Training and Inference release workflows. Set their shared organisation variable `ALGORITHMS_RUNTIME_DIGEST` to that value before releasing both services. The same wheel is installed in their private Python environments. For an unpublished checkout:
+
+```sh
+stage=$(mktemp -d)
+python -m pip wheel --no-deps --wheel-dir "$stage" .
+docker/runtime/package.sh "$stage"/energaize_algorithms-*.whl "$stage/distribution"
+```
+
+Pass `--build-context algorithms_release="$stage/distribution"` to either consumer build.

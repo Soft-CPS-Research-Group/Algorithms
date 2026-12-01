@@ -290,14 +290,16 @@ def run_episodes(
                     )
                 audit_record = audit.before(self, actions, time_step, period=period)
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
+            if recording is not None:
+                # The successor can already contain a different set of sites and actuators.
+                decision_buildings = tuple(self._resolve_building_names())
+                decision_labels = tuple(tuple(row) for row in self.action_names)
             simulator_step = self.simulator.step(env_actions)
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
             )
             if recording is not None:
-                recording.append(
-                    time_step, self._resolve_building_names(), self.action_names, actions
-                )
+                recording.append(time_step, decision_buildings, decision_labels, actions)
             self._last_step_duration_seconds = simulator_step.duration_seconds
             if should_profile_step:
                 runtime_profile_metrics["Runtime/env_step_seconds"] = (

@@ -90,13 +90,14 @@ def make_sequence(directory, checkpoint=None, device="cpu"):
         / "contracts/bundle/v2/fixtures/valid_policy/artifact_manifest.json"
     )
     manifest = json.loads(fixture.read_text())
+    identity = {"sites": [{"building_id": AGENT, "site_id": "house-demo"}]}
     manifest["agent"] = exported
     manifest.update(
         execution=exported["composition"],
         deployment=exported["deployment"],
         evidence={},
         algorithm={"name": "TIMARL"},
-        provenance={"identity_sha256": digest({})},
+        provenance={**identity, "identity_sha256": digest(identity)},
     )
     manifest["environment"]["building_names"] = [AGENT]
     manifest["files"] = {

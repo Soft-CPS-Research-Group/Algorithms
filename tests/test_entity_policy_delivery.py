@@ -30,13 +30,17 @@ from tests.ti_marl_fixtures import entity_payload, entity_specs, write_typed_int
         "padded-mappo",
         "mappo-lagrangian",
         "gnn-dt",
+        "gnn-dt-mid-episode",
         "paspo",
     ],
 )
 def test_entity_delivery_round_trip(tmp_path, recipe):
+    mid_episode = recipe == "gnn-dt-mid-episode"
+    if mid_episode:
+        recipe = "gnn-dt"
     ev_controller = recipe in ("paspo", "gnn-dt")
     sites = ["Building_1" if ev_controller else "Building_2"]
-    if recipe in ("mat", "community-rbc"):
+    if recipe in ("mat", "community-rbc", "local-rbc"):
         sites.append("Building_3")
     record = yaml.safe_load(
         (Path(__file__).parents[1] / "configs/templates/comparators" / f"{recipe}.yaml").read_text()
@@ -140,7 +144,11 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
     unit.on_episode_start(episode=0, training=False)
     begin_capture(unit, cfg)
     frames, outputs = [], []
-    for step in (0, 1):
+    for step in range(3 if mid_episode else 2):
+        if mid_episode and step == 1:
+            begin_capture(unit, cfg)
+            frames.clear()
+            outputs.clear()
         set_capture_step(unit, step)
         payload = entity_payload(sites, time_step=step)
         payload["tables"]["storage"] = np.column_stack(
@@ -224,9 +232,24 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
     prepare(
         root, delivery, sites[-1], "rh01", equipment_by_action={k: "device-" + k for k in labels}
     )
+    if recipe == "local-rbc":
+        from algorithms.export.local_entity import project_frame
+        from algorithms.export.portable import decode, encode
+
+        for frame in frames:
+            frame["observations"] = {sites[-1]: frame["observations"][sites[-1]]}
+            frame["entity_frame"] = encode(
+                project_frame(decode(frame["entity_frame"]), specs, sites[-1])
+            )
+        execution = json.loads((delivery / "artifact_manifest.json").read_text())["execution"]
+        assert execution["buildings"] == [sites[-1]]
+        assert execution["step_seconds"] == 900
+        assert execution["site_verification"]["samples"] == len(frames)
+        assert not (delivery / "interfaces" / (sites[0] + ".yaml")).exists()
+        assert "community_net_power_kw" not in execution["entity_tables"]["district"]["features"]
     commands = replay(delivery, frames)
     assert np.allclose([[c["value"] for c in row] for row in commands], outputs)
-    if len(sites) > 1:
+    if len(sites) > 1 and recipe != "local-rbc":
         with pytest.raises(ValueError, match="complete trained observation layout"):
             replay(
                 delivery,
@@ -354,3 +377,54 @@ def test_offline_trace_preserves_site_membership_and_source_clock(tmp_path):
     assert read_intervals(tmp_path, [{"site_id": "house", "sequence": 1003}]) == [{"ev": 0.7}]
     with pytest.raises(ValueError, match="no recorded action"):
         read_intervals(tmp_path, [{"site_id": "house", "sequence": 1004}])
+
+
+def test_local_mpc_frame_keeps_only_the_selected_charger_and_its_visiting_ev():
+    from algorithms.export.local_entity import project_frame
+
+    specs = {
+        "tables": {
+            "district": {"ids": ["district_0"], "features": ["hour", "community_import_power_kw"]},
+            "building": {"ids": ["A", "B"], "features": ["load"]},
+            "charger": {"ids": ["A/c", "B/c"], "features": ["soc"]},
+            "ev": {"ids": ["vehicle1", "vehicle2"], "features": ["capacity"]},
+        }
+    }
+    payload = {
+        "meta": {
+            "time_step": 8,
+            "runtime_status": {
+                "asset_availability": [
+                    {"target_id": "vehicle2"},
+                    {"building_id": "B", "target_id": "vehicle1"},
+                ]
+            },
+        },
+        "tables": {
+            "district": [[12, 21]],
+            "building": [[9], [3]],
+            "charger": [[0.3], [0.8]],
+            "ev": [[50], [40]],
+        },
+        "edges": {
+            "building_to_charger": [[0, 0], [1, 1]],
+            "charger_to_ev_connected": [[0, 1], [1, 0]],
+            "charger_to_ev_connected_mask": [1, 1],
+        },
+    }
+    source = {
+        "episode_start_time_step": 0,
+        "payload": payload,
+        "issued": {"A": 1, "B": 2},
+        "appliance_tables": {"A": {}, "B": {}},
+    }
+    frame = project_frame(source, specs, "B")
+    projected = frame["payload"]
+    assert projected["meta"]["local_ev_ids"] == ["vehicle1"]
+    assert projected["meta"]["runtime_status"]["asset_availability"] == [
+        {"building_id": "B", "target_id": "vehicle1"}
+    ]
+    assert projected["edges"]["charger_to_ev_connected"] == [[0, 0]]
+    assert projected["tables"]["ev"].tolist() == [[50]]
+    assert projected["tables"]["district"].tolist() == [[12]]
+    assert frame["issued"] == {"B": 2} and frame["appliance_tables"] == {"B": {}}

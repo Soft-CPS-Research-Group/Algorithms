@@ -428,6 +428,30 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path):
         runtime.predict([[]], entity_frame=decode(policy._export_references[0]["entity_frame"])),
         expected,
     )
+    # Exercise the actual site package with a visiting vehicle and no source datasets.
+    from algorithms.export.entity_delivery import EntityDelivery, prepare_entity
+    from algorithms.export.local_entity import project_frame
+
+    limits = {"low": [-1, 0], "high": [1, 1]}
+    labels = ["electrical_storage", "electric_vehicle_storage_c"]
+    source_manifest = {
+        "agent": exported, "algorithm": {"name": "LocalMPC"},
+        "execution": exported["composition"], "deployment": exported["deployment"],
+        "environment": {"building_names": ["A"], "action_names": labels, "action_bounds": [limits]},
+        "provenance": {},
+    }
+    (source / "artifact_manifest.json").write_text(json.dumps(source_manifest))
+    package = tmp_path / "local-mpc"
+    prepare_entity(source, package, source_manifest, "A", "house", "cpu",
+                   dict(zip(labels, ("battery", "charger"), strict=True)), {})
+    local = project_frame(decode(policy._export_references[0]["entity_frame"]),
+                          policy._attachment["metadata"]["entity_specs"], "A")
+    assert local["payload"]["meta"]["local_ev_ids"] == ["v"]
+    commands = EntityDelivery(package).predict({
+        "site_id": "house", "sequence": 0, "observations": {"A": {}}, "entity_frame": local,
+    })
+    np.testing.assert_allclose([c["value"] for c in commands], expected[0])
+    assert all(c["unit"] == "model_unit" for c in commands)
     (tmp_path / "load.parquet").touch()
 
     unit.live.status = {

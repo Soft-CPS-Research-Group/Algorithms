@@ -82,6 +82,37 @@ jobs:
       - name: Run consolidated agent job contracts
         run: pytest -o addopts="" tests/e2e/test_e2e_consolidated_agents.py tests/e2e/test_baseline_semantics.py tests/e2e/test_common_job_profiles.py tests/e2e/test_runtime_reliability.py tests/e2e/test_export_contract.py
 
+  runtime-distribution:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [configuration-install, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: algorithms-runtime-${{ github.sha }}
+          path: dist
+      - run: docker/runtime/package.sh dist/energaize_algorithms-*.whl runtime-context
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Publish the verified producer wheel for both services
+        id: runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: runtime-context
+          file: docker/runtime/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: calof/opeva_simulator:algorithms-runtime-${{ github.sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+      - name: Record the immutable consumer pin
+        env:
+          RUNTIME_DIGEST: ${{ steps.runtime.outputs.digest }}
+        run: echo "ALGORITHMS_RUNTIME_DIGEST=$RUNTIME_DIGEST (Algorithms $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+
   version:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest

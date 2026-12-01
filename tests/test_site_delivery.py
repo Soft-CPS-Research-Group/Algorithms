@@ -1,6 +1,7 @@
 """Delivery regressions use the immutable tiny bundle fixtures, without a simulator."""
 
 import json
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -36,6 +37,23 @@ def test_prepare_selected_site(tmp_path, fixture, backend):
     assert manifest["environment"]["action_bounds"] == [{"low": [-2], "high": [3]}]
     assert manifest["metadata"]["site_id"] == "house"
     assert manifest["agent"]["artifacts"][0]["path"] in manifest["metadata"]["delivery_files"]
+
+
+def test_vector_delivery_preserves_physical_interval(tmp_path):
+    root = tmp_path / "source"
+    shutil.copytree(FIXTURES / "valid_policy", root)
+    path = root / "artifact_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["environment"]["seconds_per_time_step"] = 900
+    path.write_text(json.dumps(manifest))
+    target = prepare(
+        root,
+        tmp_path / "delivery",
+        "SyntheticBuilding",
+        "house",
+        equipment_by_action={"action": "battery-id"},
+    )
+    assert json.loads(target.read_text())["environment"]["seconds_per_time_step"] == 900
 
 
 def test_unknown_site_leaves_no_delivery(tmp_path):
@@ -84,3 +102,45 @@ def test_typed_v2_actor_restores_without_a_simulator(tmp_path):
     with pytest.raises(ReservationUnavailable, match="capacity/SoC"):
         restored.propose(incomplete, issued_forecasts={}, pv_lag_steps=None)
     assert metadata["deployable"] is False
+
+
+def test_metered_charger_projection_preserves_its_minimum_power():
+    from algorithms.configuration.common import ActionConversion, converted_action
+
+    spec = ActionConversion(
+        source_unit="fraction",
+        target_unit="kW",
+        positive_scale=7,
+        negative_scale=3,
+        positive_minimum=1.4,
+        negative_minimum=0.6,
+    ).model_dump()
+    assert [converted_action(v, spec) for v in (0, 0.1, -0.1, 0.5, -0.5)] == [0, 0, 0, 3.5, -1.5]
+    assert converted_action(0.19999999, spec) == 1.4
+
+
+def test_native_solver_diagnostics_cannot_enter_worker_protocol():
+    import subprocess
+    import sys
+
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """import os
+from algorithms.export.worker_protocol import replies
+with replies() as send:
+    send({"ready": True})
+    os.write(1, b"native optimizer diagnostics\\n")
+    send({"commands": []})
+""",
+        ],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert [json.loads(line) for line in child.stdout.splitlines()] == [
+        {"ready": True},
+        {"commands": []},
+    ]
+    assert "native optimizer diagnostics" in child.stderr

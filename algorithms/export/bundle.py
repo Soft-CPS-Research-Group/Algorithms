@@ -373,10 +373,13 @@ def complete_manifest(manifest, context, wrapper):
             else []
             for index, building in enumerate(manifest["environment"].get("building_names", []))
         }
+        from algorithms.export.local_entity import LOCAL
+
+        local_entity = manifest["algorithm"]["name"] in LOCAL
         sites = manifest["environment"].get("building_names", [])
         manifest["site_delivery"]["inputs_by_building"] = {
             building: [building]
-            if _native_artifact(manifest, i) or local_rule_node(manifest)
+            if local_entity or _native_artifact(manifest, i) or local_rule_node(manifest)
             else sites
             for i, building in enumerate(sites)
         }

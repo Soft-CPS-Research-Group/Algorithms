@@ -139,7 +139,8 @@ def prepare_typed(root, destination, source, building, site_id, device, bindings
             "bindings": bindings.model_dump(),
         }
         # Validate actor, registry and mapping even on a CPU-only export host.
-        BoundSitePolicy(package, manifest, preparing=True)
+        verified = BoundSitePolicy(package, manifest, preparing=True)
+        manifest["execution"]["telemetry"] = verified.telemetry
         (package / "artifact_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         package.rename(destination)
     return destination / "artifact_manifest.json"
@@ -174,6 +175,32 @@ class BoundSitePolicy:
                 self.inputs[key] = obs
         if (self.bindings.observations.keys() | self.bindings.observation_sources.keys()) - paths:
             raise ValueError("Unknown trained observation mapping")
+        self.telemetry = {
+            "observations": {
+                key: {
+                    "path": obs.path,
+                    "source_feature": obs.source_feature,
+                    "unit": obs.unit,
+                    "required": obs.required,
+                }
+                for key, obs in self.inputs.items()
+            },
+            "forecasts": {name: {"required": False} for name in CHANNELS},
+            "actuators": {
+                a.actuator_id: {
+                    "entity_type": a.source_entity_type,
+                    "modes": [action.mode for action in a.actions],
+                    "action_upper_kw": {
+                        action.mode: action.upper_bound
+                        for action in a.actions
+                        if action.unit == "kW" and action.upper_bound > 0
+                    },
+                }
+                for a in interface.actuators
+            },
+        }
+        if "telemetry" in execution and execution["telemetry"] != self.telemetry:
+            raise ValueError("Telemetry contract differs from the resolved trained interface")
         self.outputs = {a.actuator_id: a.source_entity_type for a in interface.actuators}
         if self.outputs.keys() != self.bindings.actuators.keys():
             raise ValueError("Every typed actuator requires one installation equipment ID")

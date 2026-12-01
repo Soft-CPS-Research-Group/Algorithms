@@ -30,6 +30,8 @@ def capture_input(unit, observations, context):
     samples = getattr(unit, "_export_references", None)
     if samples is None or len(samples) >= unit._export_reference_limit:
         return None
+    if not samples and getattr(unit, "agent_name", None) == "GNNDT":
+        unit._export_gnn_history = unit.serving_history()
     if not samples and getattr(unit, "agent_name", None) in COORDINATORS:
         from algorithms.export.coordinator import capture
 

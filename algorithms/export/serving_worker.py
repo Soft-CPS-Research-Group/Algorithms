@@ -38,7 +38,7 @@ def projected_rule(root, source, node, index):
     return runtime
 
 
-def serve(root, building):
+def serve(root, building, reply):
     source = read_json(root / "artifact_manifest.json")
     index = source["environment"]["building_names"].index(building)
     layout, names, actions = site_layout(source, index)
@@ -99,13 +99,12 @@ def serve(root, building):
         reply({"values": row})
 
 
-def reply(value):
-    print(json.dumps(value, allow_nan=False), flush=True)
-
-
 if __name__ == "__main__":
-    try:
-        serve(Path(sys.argv[1]), sys.argv[2])
-    except Exception as exc:
-        reply({"error": str(exc)})
-        sys.exit(1)
+    from algorithms.export.worker_protocol import replies
+
+    with replies() as reply:
+        try:
+            serve(Path(sys.argv[1]), sys.argv[2], reply)
+        except Exception as exc:
+            reply({"error": str(exc)})
+            sys.exit(1)
