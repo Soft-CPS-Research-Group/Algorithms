@@ -178,6 +178,7 @@ def test_week_boundaries_bill_stock_and_same_service_cohort(tmp_path, monkeypatc
 
 def test_oracle_carries_resolved_and_running_requests():
     agent = object.__new__(MILPPolicy)
+    agent.annual = False
     agent._resolved_at_boundary, agent._started = set(), {}
     agent.forecast = NS(
         schema={

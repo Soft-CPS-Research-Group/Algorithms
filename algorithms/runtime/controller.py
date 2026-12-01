@@ -484,7 +484,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             self.encoders = self.set_encoders()
 
     def _initialize_entity_agent_state(self, env: CityLearnEnv) -> None:
-        self._bind_entity_environment(env)
+        self._bind_entity_environment(env, topology_mode=self._entity_topology_mode)
         initial_observations, _ = self.simulator.reset()
         self._apply_entity_layout(initial_observations, force_attach=False)
         # The bootstrap reset discovers metadata without consuming an episode.
@@ -502,16 +502,18 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         self.community_episode = opened
         self.simulator = opened.adapter
         try:
-            self._bind_entity_environment(opened.adapter.env)
+            self._bind_entity_environment(
+                opened.adapter.env, topology_mode=opened.metadata["topology_mode"]
+            )
             self._configured_render_enabled = bool(getattr(self.env, "render_enabled", False))
         except BaseException:
             previous.close_after_error()
             raise
         previous.close()
 
-    def _bind_entity_environment(self, env: CityLearnEnv) -> None:
+    def _bind_entity_environment(self, env: CityLearnEnv, *, topology_mode: str) -> None:
         self.env = env
-        self._entity_topology_mode = getattr(env, "topology_mode", self._entity_topology_mode)
+        self._entity_topology_mode = topology_mode
         self._entity_dynamic_mode = self._entity_topology_mode == "dynamic"
         self.observation_names = []
         self.action_names = []

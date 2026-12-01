@@ -12,7 +12,7 @@ from algorithms.registry import agent_spec, import_symbol
 
 
 def validate_environment_layout(
-    config: Mapping[str, Any], wrapper: Any, *, estimate_typed_replay: bool = False
+    config: Mapping[str, Any], wrapper: Any, *, estimate_replay: bool = False
 ) -> list[dict[str, Any]]:
     from algorithms.runtime.simulator import _resolve_agent_observation_dimensions
 
@@ -43,13 +43,13 @@ def validate_environment_layout(
                 "capabilities": asdict(cap),
             }
         )
-        if name == "MADDPG":
+        if estimate_replay and name == "MADDPG":
             from algorithms.utils.replay_memory import budget_for_stage
 
             reports[-1]["replay_memory"] = budget_for_stage(
                 stage, reports[-1]["observation_dimensions"], action_dims, wrapper.action_names
             )
-        elif estimate_typed_replay and name in {"ThesisMADDPG", "ThesisMATD3"}:
+        elif estimate_replay and name in {"ThesisMADDPG", "ThesisMATD3"}:
             from algorithms.comparators.hybrid_layout import InventoryLayout
             from algorithms.comparators.interface import ComparatorCompiler
             from algorithms.configuration.episodes import episode_plan
@@ -131,7 +131,7 @@ def preflight_job(config: Mapping[str, Any]) -> dict[str, Any]:
                             {
                                 **opened.metadata,
                                 "stages": validate_environment_layout(
-                                    checked, wrapper, estimate_typed_replay=True
+                                    checked, wrapper, estimate_replay=True
                                 ),
                             }
                         )
@@ -143,7 +143,7 @@ def preflight_job(config: Mapping[str, Any]) -> dict[str, Any]:
             else:
                 env = create_environment(checked, temporary)
                 wrapper = SimulationController(env, config=checked)
-                stages = validate_environment_layout(checked, wrapper, estimate_typed_replay=True)
+                stages = validate_environment_layout(checked, wrapper, estimate_replay=True)
             return {
                 "status": "environment_validated",
                 "schema_version": resolved["schema_version"],
