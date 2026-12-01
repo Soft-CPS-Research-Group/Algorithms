@@ -25,7 +25,7 @@ def check(width, seed):
     study_agent = load(width, seed, variant)
     base = torch.load(PRE / "models" / f"v2-{width}.pth", map_location="cpu", weights_only=False)
     flat = dict(base["configuration"]["algorithm"]["hyperparameters"]["actor"])
-    flat.update(variant="v2", group_context_kind="action_conditioned")
+    flat.update(variant="V5-Choice-Critic", group_context_kind="action_conditioned")
     weights = torch.load(HERE / (tag + "-1536.pth"), map_location="cpu", weights_only=True)["actor"]
     root = HERE / "models"
     root.mkdir(exist_ok=True)

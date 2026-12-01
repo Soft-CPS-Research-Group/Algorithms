@@ -221,7 +221,7 @@ class ComparatorView:
         )
         return LocalActionBundle(site, decisions, ({"reason": str(reason), "verified": False},))
 
-    def reservation(self, agent_id):
+    def reservation(self, agent_id, *, allow_partial_forecast_horizon=True):
         return SiteReservation.from_snapshot(
             self.snapshot,
             agent_id,
@@ -229,6 +229,7 @@ class ComparatorView:
             tolerance_soc=self.settings.ev_service_tolerance_ratio,
             reserve_programmes_in_certified_window=self.settings.reserve_programmes_in_certified_window,
             budget_seconds=self.settings.reservation_budget_seconds,
+            allow_partial_forecast_horizon=allow_partial_forecast_horizon,
         )
 
 

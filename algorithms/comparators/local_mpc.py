@@ -46,6 +46,7 @@ from algorithms.oracles.total_energy_milp import (
     TotalEnergyProblem,
 )
 from algorithms.ti_marl.runtime.forecasts import IssuedForecastArchive
+from algorithms.ti_marl.runtime.issued_forecasts import JoinedForecast
 
 ObservationRows = list[npt.NDArray[np.float64]]
 EntityIndices = dict[str, tuple[dict[str, int], dict[str, int]]]
@@ -445,14 +446,28 @@ class SiteMPC(MILPPolicy):
         passive_frame = None
 
         def received(channel: str, current: float, scale: float) -> list[float]:
-            if forecast["interval_seconds"] != 900:
+            sources = forecast.contributors if isinstance(forecast, JoinedForecast) else (forecast,)
+            if any(
+                row["interval_seconds"] != 900 or row["valid_from_seconds"] % 900 for row in sources
+            ):
                 raise ValueError("LocalMPC requires forecasts on the 15-minute grid")
             values = [current]
             for t in range(now + 1, end):
+                source = forecast
+                if channel == "expected_arrivals_kw" and isinstance(forecast, JoinedForecast):
+                    # The expected arrivals accompany the load revision selected for this delivery.
+                    delivery = t - int(forecast["valid_from_seconds"] // 900)
+                    load_sources = forecast.source_ids[1]
+                    source_id = load_sources[delivery] if 0 <= delivery < len(load_sources) else 0
+                    if not source_id:
+                        raise SiteUnavailable(
+                            f"{self.site}: missing load forecast for interval {t}"
+                        )
+                    source = forecast.contributors[source_id - 1]
                 ix = math.floor(
-                    (900 * t - forecast["valid_from_seconds"]) / forecast["interval_seconds"]
+                    (900 * t - source["valid_from_seconds"]) / source["interval_seconds"]
                 )
-                samples = forecast.get(channel, ())
+                samples = source.get(channel, ())
                 if ix < 0 or ix >= len(samples) or samples[ix] is None:
                     raise SiteUnavailable(
                         f"{self.site}: received {channel} does not cover interval {t}"
@@ -760,25 +775,37 @@ class LocalMPC(BaseAgent):
             self._issued_records = self.archive.at(now)
             self._issue_time = now
         record = self._issued_records.get(site)
-        if record and "mpc_calendar_origin_utc" in record:
-            if self.calendar_origin is None:
-                root = _dataset_root(self.forecast.schema_path, self.forecast.schema)
-                self.calendar_origin = calendar_origin(self.forecast.schema, root).isoformat()
-            if record["mpc_calendar_origin_utc"] != self.calendar_origin:
-                raise ValueError(f"{site}: issued MPC archive belongs to a different UTC calendar")
         if self._calibration_cutoff is None:
             self._calibration_cutoff = now
-        if record is not None and "calibration_error_kw" in record:
-            errors = tuple(float(v) for v in record["calibration_error_kw"])
-            cutoff = float(record.get("calibration_end_seconds", math.inf))
-            if (
-                len(errors) != 2
-                or not all(math.isfinite(v) and v >= 0 for v in errors)
-                or not math.isfinite(cutoff)
-                or cutoff > min(self._calibration_cutoff, record["issued_at_seconds"])
-                or self._frozen_errors.setdefault(site, errors) != errors
-            ):
-                raise ValueError(f"{site}: invalid or changing preparation calibration")
+        if record is None:
+            return None
+        sources = record.contributors if isinstance(record, JoinedForecast) else (record,)
+        for source in sources:
+            if "mpc_calendar_origin_utc" in source:
+                if self.calendar_origin is None:
+                    root = _dataset_root(self.forecast.schema_path, self.forecast.schema)
+                    self.calendar_origin = calendar_origin(self.forecast.schema, root).isoformat()
+                if source["mpc_calendar_origin_utc"] != self.calendar_origin:
+                    raise ValueError(
+                        f"{site}: issued MPC archive belongs to a different UTC calendar"
+                    )
+            if ("calibration_error_kw" in source) != ("calibration_error_kw" in record):
+                raise ValueError(f"{site}: inconsistent calibration in joined MPC deliveries")
+            if ("expected_arrivals_kw" in source) != ("expected_arrivals_kw" in record):
+                raise ValueError(
+                    f"{site}: incompatible EV arrival conventions in joined MPC deliveries"
+                )
+            if "calibration_error_kw" in source:
+                errors = tuple(float(v) for v in source["calibration_error_kw"])
+                cutoff = float(source.get("calibration_end_seconds", math.inf))
+                if (
+                    len(errors) != 2
+                    or not all(math.isfinite(v) and v >= 0 for v in errors)
+                    or not math.isfinite(cutoff)
+                    or cutoff > min(self._calibration_cutoff, source["issued_at_seconds"])
+                    or self._frozen_errors.setdefault(site, errors) != errors
+                ):
+                    raise ValueError(f"{site}: invalid or changing preparation calibration")
         return record
 
     def prepare_training(

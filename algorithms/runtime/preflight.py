@@ -125,8 +125,9 @@ def preflight_job(config: Mapping[str, Any]) -> dict[str, Any]:
                 for index in range(checked["simulator"]["episodes"]):
                     opened = source.open(index, training=index < len(calendar))
                     try:
-                        wrapper = SimulationController(opened.adapter.env, config=checked)
-                        wrapper.community_episode = opened
+                        wrapper = SimulationController(
+                            opened.adapter.env, config=checked, community_episode=opened
+                        )
                         cases.append(
                             {
                                 **opened.metadata,

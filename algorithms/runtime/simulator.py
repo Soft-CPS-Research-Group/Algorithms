@@ -21,12 +21,13 @@ class SimulatorAdapter:
 
     def __init__(self, env: Any):
         self.env = env
+        self._forecast_causes = None
 
     def reset(self, **kwargs: Any) -> tuple[Any, Mapping[str, Any]]:
         value = self.env.reset(**kwargs)
         if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], Mapping):
-            return value
-        return value, {}
+            return self._with_decision_evidence(value[0]), value[1]
+        return self._with_decision_evidence(value), {}
 
     def step(self, actions: Any) -> SimulatorStep:
         value = self.env.step(actions)
@@ -47,8 +48,168 @@ class SimulatorAdapter:
         if duration is not None and (not np.isfinite(duration) or duration <= 0):
             raise ValueError("Simulator step duration_seconds must be finite and positive")
         return SimulatorStep(
-            observations, rewards, bool(terminated), bool(truncated), info, duration
+            self._with_decision_evidence(observations),
+            rewards,
+            bool(terminated),
+            bool(truncated),
+            info,
+            duration,
         )
+
+    def _with_decision_evidence(self, observations):
+        observations = self._with_connected_sessions(observations)
+        if not isinstance(observations, Mapping):
+            return observations
+        meta = observations.get("meta", {})
+        if meta.get("spec_version") != "entity_v1":
+            return observations
+        env = getattr(self.env, "unwrapped", self.env)
+        disturbance = self._forecast_disturbances(env, meta)
+        if disturbance is not None:
+            meta = {**meta, "algorithms_forecast_disturbances": disturbance}
+            observations = {**observations, "meta": meta}
+        step = meta.get("time_step")
+        if "endogenous_time_step" not in meta or step is None:
+            return observations
+        buildings = getattr(env, "buildings", ())
+        signed_kw = {}
+        for building in buildings:
+            if (
+                not getattr(building, "electrical_service_enabled", False)
+                or getattr(building, "time_step", None) != step
+            ):
+                continue
+            ops = getattr(building, "_ops_service", None)
+            estimate = getattr(ops, "_estimate_non_controllable_base_power", None)
+            if not callable(estimate):
+                continue
+            # The dispatch uses this same baseline before inserting the
+            # requested charger, storage and programme-start commands.
+            try:
+                reading = estimate()
+            except (ArithmeticError, IndexError, KeyError, TypeError, ValueError) as error:
+                logger.debug(
+                    "Decision-time passive power unavailable for {}: {}", building.name, error
+                )
+                continue
+            if not isinstance(reading, tuple) or len(reading) != 2:
+                continue
+            total, phases = reading
+            signed_kw[str(building.name)] = {
+                **(phases if isinstance(phases, Mapping) else {}),
+                "total": total,
+            }
+        evidence = {"time_step": step, "signed_kw": signed_kw}
+        return {**observations, "meta": {**meta, "algorithms_decision_background": evidence}}
+
+    def _forecast_disturbances(self, env, meta):
+        service = getattr(env, "_robustness_service", None)
+        if not getattr(service, "enabled", False) or not service._module_enabled("forecast"):
+            return None
+        step = service._global_time_step()
+        fields = (
+            "event_id",
+            "target_type",
+            "target_id",
+            "target_feature",
+            "mode",
+            "value",
+            "std",
+            "min_value",
+            "max_value",
+        )
+        events = [
+            {key: getattr(event, key) for key in fields}
+            for event in service._active_events(step)
+            if event.module == "forecast"
+        ]
+        if not events:
+            return None
+        if self._forecast_causes is None:
+            self._forecast_causes = self._read_forecast_causes(env, service.events_file)
+        for event in events:
+            event["cause_id"] = self._forecast_causes.get(event["event_id"])
+        tables = env.entity_specs["tables"]
+        districts = tables.get("district", {}).get("ids", ())
+        config = meta.get("forecast_config", {})
+        return {
+            "time_step": step,
+            "seed": service.random_seed,
+            "district_id": str(districts[0]) if districts else "district_0",
+            "price_horizon_steps": config.get("price_horizon_steps", (1, 2, 3)),
+            "building_price_forecast": any(
+                name.startswith(("electricity_pricing_predicted_", "forecast_price_next_"))
+                for name in tables.get("building", {}).get("features", ())
+            ),
+            "native_baselines": self._forecast_baselines(env, meta, tables),
+            "events": events,
+        }
+
+    @staticmethod
+    def _read_forecast_causes(env, events_file):
+        # SoftCPS 2.2 retains the feature events but drops the optional common
+        # cause identifier when parsing the dataset.
+        if not events_file:
+            return {}
+        import pandas as pd
+
+        path = Path(events_file).expanduser()
+        if not path.is_absolute():
+            path = Path(getattr(env, "root_directory", "") or "") / path
+        columns = ["event_id", "cause_id"]
+        if path.suffix.lower() in {".parquet", ".pq"}:
+            table = pd.read_parquet(path)
+        else:
+            table = pd.read_csv(path, keep_default_na=False, usecols=lambda name: name in columns)
+        if "cause_id" not in table:
+            return {}
+        return {
+            str(event).strip(): str(cause).strip()
+            for event, cause in table[columns].itertuples(index=False, name=None)
+            if pd.notna(cause) and str(cause).strip()
+        }
+
+    @staticmethod
+    def _forecast_baselines(env, meta, tables):
+        from algorithms.ti_marl.runtime.forecast_disturbances import native_baselines
+
+        # SoftCPS returns copies of these same-step observation buffers, then
+        # applies events to the copies. Read only the causal forecast columns
+        # needed for replay of the selected outlook.
+        entity_service = getattr(env, "_entity_service", None)
+        if entity_service is None or meta.get("time_step") != getattr(env, "time_step", None):
+            return {}
+        return native_baselines(entity_service, tables, meta.get("forecast_config", {}))
+
+    def _with_connected_sessions(self, observations):
+        """Attach current SoftCPS session identities for the typed service ledger."""
+        env = getattr(self.env, "unwrapped", self.env)
+        if (
+            not isinstance(observations, Mapping)
+            or getattr(env, "topology_mode", None) != "dynamic"
+        ):
+            return observations
+        meta = observations.get("meta", {})
+        topology = getattr(env, "_topology_service", None)
+        step = meta.get("time_step")
+        if step is None or topology is None or "runtime_status" not in meta:
+            return observations
+        sessions = {}
+        for site in topology.active_member_ids_at(step):
+            for name, charger in topology.active_chargers_at(step, site).items():
+                if charger.connected_electric_vehicle is None:
+                    continue
+                history = getattr(charger.charger_simulation, "electric_vehicle_session_id", None)
+                session = (
+                    history[step] if history is not None and 0 <= step < len(history) else None
+                )
+                if (
+                    isinstance(session, str)
+                    and session.strip()
+                    and session.strip().lower() != "nan"
+                ):
+                    sessions[f"{site}/{name}"] = session.strip()
+        return {**observations, "meta": {**meta, "algorithms_connected_ev_sessions": sessions}}
 
     def close(self) -> None:
         close = getattr(self.env, "close", None)

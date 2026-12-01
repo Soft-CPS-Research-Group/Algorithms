@@ -1237,7 +1237,7 @@ CostPerKWh = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 class TIMARLRewardPenalties(BaseModel):
-    """Configurable EUR per kWh in the provisional chapter 7 operating objective."""
+    """Configurable EUR per kWh in the Chapter 7 operating objective."""
 
     proposal_exceedance_kwh: CostPerKWh = 60.0
     ev_deficit_kwh: CostPerKWh = 120.0
@@ -1249,34 +1249,82 @@ class TIMARLRewardPenalties(BaseModel):
     stationary_throughput_kwh: CostPerKWh = 0.01
 
 
-class TIMARLHierarchyConfig(BaseModel):
-    """Common community adjustment curve; local tariff settlement is unchanged."""
+def timarl_reward_penalties(settings, profile):
+    penalties = TIMARLRewardPenalties.model_validate(settings)
+    if profile == "thesis_common_reward_v1" and "ev_excess_kwh" not in penalties.model_fields_set:
+        return penalties.model_copy(update={"ev_excess_kwh": 0.05})
+    return penalties
 
-    signal: Literal["neutral", "rule", "learned"] = "neutral"
+
+TIMARLVariant = Literal[
+    "legacy",
+    "V1-Independent",
+    "V2-Site-Return",
+    "V3-Site-Critic",
+    "V4-Choice-Return",
+    "V5-Choice-Critic",
+]
+
+
+def canonical_timarl_variant(variant: str) -> str:
+    """Translate the former recipe and checkpoint names without renumbering them."""
+    return {
+        "v0": "V1-Independent",
+        "v1": "V2-Site-Return",
+        "v1c": "V3-Site-Critic",
+        "v2": "V5-Choice-Critic",
+    }.get(variant, variant)
+
+
+class TIMARLHierarchyConfig(BaseModel):
+    """Community incentives with independent or common adjustment curves."""
+
+    signal: Literal["neutral", "rule", "learned", "learned_common", "learned_per_site"] = "neutral"
     training_phase: Literal["local", "coordinator"] = "local"
     max_adjustment_eur_kwh: float = Field(default=0.05, gt=0, allow_inf_nan=False)
     peak_weight_per_kw: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     learning_rate: float = Field(default=3.0e-4, gt=0, allow_inf_nan=False)
     curve_knots: int = Field(default=8, ge=2, le=96)
+    forecast_sharing_sites: Optional[List[str]] = Field(
+        default=None,
+        description="Sites that may share demand and PV forecasts with the community coordinator.",
+    )
+    ppo_epochs: int = Field(default=4, ge=1)
+    clip_eps: float = Field(default=0.2, gt=0, lt=1)
+
+    @model_validator(mode="after")
+    def validate_signal_training(self):
+        if self.training_phase == "coordinator" and self.signal in {"neutral", "rule"}:
+            raise ValueError("Coordinator training requires a learned signal")
+        if self.signal in {"learned_common", "learned_per_site"}:
+            if "curve_knots" in self.model_fields_set and self.curve_knots != 96:
+                raise ValueError("The matched learned coordinator signals require 96 adjustments")
+            self.curve_knots = 96
+        return self
 
 
 class TIMARLHyperparameters(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     contract_version: Literal["ti_marl_v1"] = "ti_marl_v1"
-    method_variant: Literal["legacy", "v0", "v1", "v1c", "v2"] = "legacy"
+    method_variant: TIMARLVariant = "legacy"
+    evaluation_order_seed: int = Field(default=0, ge=0)
+    fixed_allocation_modes: dict[str, Literal["IDLE", "START", "CHARGE_EV"]] | None = None
+    charger_only_local_rule: RuleBasedHyperparameters | None = None
     hierarchy: Optional[TIMARLHierarchyConfig] = None
     operating_reward: Literal["environment", "thesis_common_reward_v1", "settlement_smoke"] = (
         "environment"
     )
     reward_penalties: TIMARLRewardPenalties = Field(default_factory=TIMARLRewardPenalties)
-    reference_sites: int = Field(default=30, ge=1)
+    reference_sites: Optional[int] = Field(default=None, ge=1)
     departure_margin_seconds: float = Field(default=0.0, ge=0, le=86400, allow_inf_nan=False)
+    reservation_failure: Literal["no_action", "verified_fallback"] = "no_action"
     use_partial_ev_outlook: bool = False
     reserve_programmes_in_certified_window: bool = False
     issued_forecasts_path: Optional[str] = Field(default=None, min_length=1)
     # Training-calibrated bound on error in forecast non-controllable net load.
     reservation_error_kw: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    adaptive_reservation_error: Optional[bool] = None
     metered_export_reserve: bool = False
     typed_interfaces_dir: str = Field(min_length=1)
     interface_polling: bool = False
@@ -1311,6 +1359,7 @@ class TIMARLHyperparameters(BaseModel):
     target_kl: Optional[float] = Field(default=0.03, gt=0)
     minibatch_steps: int = Field(default=32, ge=1)
     rollout_steps: int = Field(default=256, ge=1)
+    minibatch_steps: int = Field(default=32, ge=1)
     normalize_value_targets: bool = True
     value_target_scale_floor: float = Field(default=1.0, gt=0)
     critic_loss: Literal["mse", "huber"] = "huber"
@@ -1319,14 +1368,57 @@ class TIMARLHyperparameters(BaseModel):
     ev_planning: TIMARLEVPlanningConfig = TIMARLEVPlanningConfig()
     storage_planning: TIMARLStoragePlanningConfig = TIMARLStoragePlanningConfig()
 
+    @field_validator("method_variant", mode="before")
+    @classmethod
+    def resolve_method_variant(cls, value):
+        return canonical_timarl_variant(value) if isinstance(value, str) else value
+
     @model_validator(mode="after")
     def validate_learning_architecture(self) -> "TIMARLHyperparameters":
-        if self.actor.readout in {"household", "household_start"} and self.method_variant != "v2":
-            raise ValueError("The household readout requires TI-MARL V2")
+        fixed = self.fixed_allocation_modes
+        rule = self.charger_only_local_rule
+        if fixed is not None or rule is not None:
+            if self.hierarchy is not None or self.actor.readout != "standard":
+                raise ValueError(
+                    "Restricted comparisons require the standard actor and neutral signal"
+                )
+            if self.reservation_failure != "no_action":
+                raise ValueError("Restricted comparisons require reservation_failure=no_action")
+        if fixed is not None:
+            if self.method_variant not in {"V2-Site-Return", "V5-Choice-Critic"}:
+                raise ValueError("Fixed allocation requires V2-Site-Return or V5-Choice-Critic")
+            if (
+                rule is not None
+                or "CHARGE_EV" not in fixed.values()
+                or self.departure_margin_seconds
+            ):
+                raise ValueError(
+                    "Fixed allocation requires a charging slot and PASPO's service settings"
+                )
+        if rule is not None:
+            if self.method_variant != "V5-Choice-Critic":
+                raise ValueError("The charger-only comparison requires V5-Choice-Critic")
+            thresholds = rule.thesis_thresholds
+            if thresholds is None or thresholds.community_import_kw_per_member is not None:
+                raise ValueError("The charger-only comparison requires Local RBC thesis thresholds")
+            if rule.basic_price_policy != "forecast_relative" or rule.allow_v2g:
+                raise ValueError(
+                    "The charger-only rule uses forecast-relative prices with V2G disabled"
+                )
+            if not (rule.control_storage and rule.control_deferrables):
+                raise ValueError("Local RBC must control storage and deferrable programmes")
+        if (
+            self.actor.readout in {"household", "household_start"}
+            and self.method_variant != "V5-Choice-Critic"
+        ):
+            raise ValueError("The household readout requires V5-Choice-Critic")
         if self.method_variant != "legacy" and "operating_reward" not in self.model_fields_set:
             self.operating_reward = "thesis_common_reward_v1"
-        if self.hierarchy is not None and self.method_variant != "v2":
-            raise ValueError("TI-MARL V3 requires method_variant=v2")
+        self.reward_penalties = timarl_reward_penalties(
+            self.reward_penalties, self.operating_reward
+        )
+        if self.hierarchy is not None and self.method_variant != "V5-Choice-Critic":
+            raise ValueError("Community coordination requires method_variant=V5-Choice-Critic")
         if self.hierarchy is not None and self.operating_reward == "environment":
             raise ValueError(
                 "Community incentives require a named operating reward in EUR per reference member"

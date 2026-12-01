@@ -162,6 +162,10 @@ def canonical_unit(raw: str | None, name: str) -> str:
     if raw:
         return aliases.get(str(raw).strip().lower(), str(raw))
     key = str(name).lower()
+    if key == "dr_active":
+        return "boolean"
+    if key.endswith("_eur_per_kwh"):
+        return "EUR/kWh"
     if key.endswith("_power_kw") or key.endswith("_kw") or "headroom_kw" in key:
         return "kW"
     if key.endswith("_kwh") or key.endswith("_kwh_step") or "energy" in key:
@@ -182,6 +186,8 @@ def canonical_unit(raw: str | None, name: str) -> str:
 def channel_for(entity_type: str, feature: str) -> str:
     key = str(feature).lower()
     if entity_type == "district":
+        if key.startswith("dr_"):
+            return "service"
         if "price" in key or "pricing" in key:
             return "market"
         if "headroom" in key or "phase" in key or "loading" in key:
@@ -235,6 +241,8 @@ def semantic_type_for(
         token in key for token in ("forecast", "predicted", "next_")
     )
 
+    if entity_type == "district" and key.startswith("dr_"):
+        return "community_signal"
     if channel == "time":
         return "time_context"
     if "carbon_intensity" in key:

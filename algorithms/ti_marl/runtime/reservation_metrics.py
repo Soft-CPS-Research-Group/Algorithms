@@ -7,20 +7,21 @@ import re
 
 from algorithms.ti_marl.learning.operating_reward import proposal_exceedance_kwh
 
-from .reservation_inputs import live_rating_kw, physical_reading
+from .reservation_inputs import decision_background, live_rating_kw, physical_reading
 
 
 def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
     """Evaluate the raw proposal on the measured electrical state (§7.3.3).
 
-    Replace the previously applied controllable powers at each meter with the
-    new proposal. Running programmes remain in the baseline until they finish.
+    Add requested powers to the decision-time background. For records with a
+    shared clock, rebase earlier controllable setpoints on the signed meter.
     Return None for missing required meter/rating/phase membership instead of
     assuming a feasible proposal.
     """
     if not math.isfinite(step_seconds) or step_seconds <= 0:
         raise ValueError("Invalid physical duration for electrical exceedance")
     site = bundle.agent_id
+    background = decision_background(snapshot, site)
     groups = {g.group_id: g for g in snapshot.groups_for(site)}
     decisions = {d.group_id: d for d in bundle.decisions}
     public = getattr(snapshot, "electrical_declarations", None)
@@ -37,6 +38,11 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
     limits = [c for c in snapshot.constraints if c.owner_agent_id == site and c.active]
     changes, proposed = {}, {}
     for key, group in groups.items():
+        if getattr(group, "retired_pending_service", False):
+            if decisions[key].mode != "IDLE":
+                return None
+            changes[key] = proposed[key] = 0.0
+            continue
         if getattr(group, "output_unconfirmed", False):
             # A reservation uses worst-case watts here; an exact physical
             # reward requires downstream measurement of what happened.
@@ -53,7 +59,7 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
                 return None
             previous = 0.0
         else:
-            previous = readings.get((group.module_id, "last_applied_power_kw"))
+            previous = 0.0 if background is not None else readings.get((group.module_id, "last_applied_power_kw"))
             if previous is None:
                 return None
             rating = (
@@ -77,6 +83,10 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
         net = readings.get(("self", "net_power_kw"))
         if limit is None or net is None:
             return None
+        if background is not None:
+            net = background.get("total")
+            if net is None or not math.isfinite(net):
+                return None
         site_excess = max(site_excess, sign * (net + sum(changes.values())) - limit)
     if not any(k in declared for k in ("grid_import", "grid_export")):
         return None
@@ -110,6 +120,10 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
                 net = readings.get(("self", f"charging_phase_{phase}_power_kw"))
                 if net is None:
                     return None
+                if background is not None:
+                    net = background.get(phase)
+                    if net is None or not math.isfinite(net):
+                        return None
                 delta = sum(changes[k] * w.get(phase, 0.0) for k, w in routing.items())
                 phase_excess[phase] = max(
                     phase_excess.get(phase, 0.0), sign * (net + delta) - limit

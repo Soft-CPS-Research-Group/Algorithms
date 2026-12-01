@@ -174,8 +174,9 @@ class EVProbe:
             snapshot = self.snapshot(variable, first, t, stored, target)
             if manager is not None:
                 snapshot = replace(snapshot, measured_peak_kw=manager.peak.peak)
-                snapshot = replace(snapshot, incentive=manager.curve_for(snapshot, training=False))
-            signals.append(snapshot.incentive[0])
+                curves = manager.curves_for(snapshot, training=False)
+                snapshot = replace(snapshot, incentives_by_site=curves)
+            signals.append(snapshot.incentives_by_site.get(self.site, snapshot.incentive)[0])
             evaluation = actor(snapshot, deterministic=True)
             supervised += int(evaluation.traces[self.site].supervised)
             decision = evaluation.executed[0].decisions[0]

@@ -247,7 +247,10 @@ def test_comparator_switches_issued_archive_on_new_attachment(tmp_path):
     for site in ("A", "B"):
         path = tmp_path / (site + ".jsonl")
         path.write_text(
-            json.dumps({"site": site, "issued_at_seconds": 0, "received_at_seconds": 0}) + "\n"
+            json.dumps({
+                "site": site, "issued_at_seconds": 0, "received_at_seconds": 0,
+                "valid_from_seconds": 0, "interval_seconds": 900, "solar_kw": [1.0],
+            }) + "\n"
         )
         feeds.append(path)
     view = ComparatorView.__new__(ComparatorView)

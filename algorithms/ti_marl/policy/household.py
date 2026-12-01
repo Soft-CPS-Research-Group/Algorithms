@@ -11,6 +11,7 @@ from torch.distributions import Beta, Categorical
 
 from algorithms.ti_marl.policy.ev_dose import FEATURES, ContinuousDose, scalar_head
 from algorithms.ti_marl.policy.joint import JointActor
+from algorithms.ti_marl.runtime.forecasts import policy_forecast_series
 from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor
 
 
@@ -84,11 +85,11 @@ class HouseholdActor(JointActor):
 
     def _contexts(self, snapshot):
         contexts = JointActor._contexts(self, snapshot)
-        curves = {
-            c.site: np.asarray(c.values)
-            for c in snapshot.outlooks
-            if all(min(q) > 0 for q in c.quality)
-        }
+        curves = {}
+        for curve in snapshot.outlooks:
+            values, quality = policy_forecast_series(curve)
+            if all(min(channel) > 0 for channel in quality):
+                curves[curve.site] = np.asarray(values)
         self.household_inputs = {}
         for site in snapshot.agent_ids:
             obs = _parts_by_sensor(snapshot, site)

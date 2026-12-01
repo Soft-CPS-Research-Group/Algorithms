@@ -10,7 +10,26 @@ from algorithms.agents.baseline_policies import RBCCommunityPolicy, RBCSmartLoca
 from algorithms.agents.rbc_agent import ElectricalServiceInfo
 from algorithms.comparators.interface import ComparatorInterface
 from algorithms.configuration.comparators import ConstructorPriceSettings
-from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED
+from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED, policy_forecast_series
+
+
+class ChargerRule(RBCSmartLocalPolicy):
+    """Run the local rule after dispatching externally selected EV requests."""
+
+    defer_ev_on_reduction = False
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.charging = {}
+
+    def _apply_ev_dynamic_headroom_limit(self, value, *args, **kwargs):
+        # Account for the EV request before the RBC controls non-EV equipment.
+        # The network owns the charging proposal; SoftCPS owns its physical limiter.
+        super()._apply_ev_dynamic_headroom_limit(value, *args, **kwargs)
+        return value
+
+    def _compute_ev_action(self, agent_idx, obs, obs_map, charger_info, bounds, action_name=""):
+        return self.charging.get((self._agent_buildings[agent_idx], action_name), 0.0)
 
 
 class RuleInputs:
@@ -44,8 +63,9 @@ class RuleInputs:
         values = np.full((3, 95), np.nan)
         if curve is None:
             return values
-        array = np.asarray(curve.values)[:, 1:96]
-        quality = np.asarray(curve.quality)[:, 1:96]
+        series, quality = policy_forecast_series(curve)
+        array = np.asarray(series)[:, 1:96]
+        quality = np.asarray(quality)[:, 1:96]
         values[:, : array.shape[1]] = np.where(
             np.isin(quality, (ESTIMATED, PUBLISHED)), array, np.nan
         )
@@ -69,7 +89,12 @@ class RuleInputs:
             # typed observations, preserving the rule's original action binding.
             augmented = np.concatenate((np.full(len(row), np.nan), price, pv, load - pv))
             for part in snapshot.parts_for(site):
-                if not part.policy_input or not part.valid or len(part.values) != 1:
+                if (
+                    not part.policy_input
+                    or part.use == "trace_only"
+                    or not part.valid
+                    or len(part.values) != 1
+                ):
                     continue
                 field = part.observation_id
                 if part.sensor_type == "community_aggregate_service":
@@ -115,6 +140,11 @@ class RuleInputs:
     def predict(self, snapshot, raw):
         with self.current_service(snapshot):
             return self.rule.predict(self.observations(snapshot, raw), deterministic=True)
+
+    def typed_dispatch(self, snapshot, raw, codec, group_modes):
+        return codec.decode_teacher_actions(
+            snapshot, self.predict(snapshot, raw), group_modes=group_modes
+        )
 
 
 class ThesisRBC(ComparatorInterface):

@@ -228,6 +228,10 @@ def test_common_publisher_warms_tariffs_and_meters_and_keeps_frozen_margins(tmp_
     scenario, current = release(tmp_path / "now", "2025-01-01", 96, load=5)
     for path, model, base in ((history, historic, 100), (scenario, current, 1000)):
         model["simulation_end_time_step"] = 95
+        model["derived_forecasts"] = {
+            "price_source": "publication_aware_day_ahead_market_input",
+            "price_horizon_steps": [4, 24, 96],
+        }
         model["buildings"]["A"]["pricing"] = "tariff"
         path.write_text(json.dumps(model))
         tariffs = {"electricity_pricing": np.full(96, 7)}

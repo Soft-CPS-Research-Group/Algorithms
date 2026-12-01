@@ -8,17 +8,23 @@ from typing import Mapping
 
 import torch
 
+from algorithms.configuration.agents import canonical_timarl_variant
 from algorithms.ti_marl.learning.rollout import TypedRolloutBuffer
 
 
 def credit_for_stages(variant, values, target):
     """All credits are fixed while the actor is updated (ch. 6 and §7.2)."""
+    variant = canonical_timarl_variant(variant)
     values = values.detach()
-    if variant == "v2":
+    if variant == "V5-Choice-Critic":
         return values[1:] - values[:-1]
-    if variant == "v1c":
+    if variant == "V4-Choice-Return":
+        return torch.as_tensor(target, dtype=values.dtype, device=values.device).detach() - values[:-1]
+    if variant == "V3-Site-Critic":
         return (values[-1] - values[0]).expand(len(values) - 1)
-    return (target - values[0]).expand(len(values) - 1)
+    if variant in {"V1-Independent", "V2-Site-Return"}:
+        return (target - values[0]).expand(len(values) - 1)
+    raise ValueError(f"Unknown TI-MARL credit variant {variant!r}")
 
 
 @dataclass(frozen=True)
@@ -31,27 +37,33 @@ class PrefixStep:
     terminated: bool
     truncated: bool
     seconds: float
+    next_community_value: float | None = None
 
 
-def return_targets(steps, gamma_per_hour, timebase_seconds):
+def return_targets(steps, gamma_per_hour, timebase_seconds, *, include_community=False):
     """Bootstrap at rollout boundaries; do not cut the community return on site departure."""
     targets = [{} for _ in steps]
+    community_targets = [0.0 for _ in steps]
     community_tail = 0.0
     local_tail = {}
     for index in range(len(steps) - 1, -1, -1):
         step = steps[index]
         if index == len(steps) - 1 or step.terminated or step.truncated:
             bootstrap = {} if step.terminated else step.next_values
-            community_tail = sum(bootstrap.values()) / max(1, len(bootstrap))
+            if not step.terminated and step.next_community_value is not None:
+                community_tail = step.next_community_value
+            else:
+                community_tail = sum(bootstrap.values()) / max(1, len(bootstrap))
             local_tail = {site: value - community_tail for site, value in bootstrap.items()}
         discount = gamma_per_hour ** (step.seconds / timebase_seconds)
         community_tail = step.community_reward + discount * community_tail
+        community_targets[index] = community_tail
         local_tail = {
             site: step.local_adjustments.get(site, 0.0) + discount * local_tail.get(site, 0.0)
             for site in step.snapshot.agent_ids
         }
         targets[index] = {site: community_tail + value for site, value in local_tail.items()}
-    return targets
+    return (targets, community_targets) if include_community else targets
 
 
 class PrefixPPO:
@@ -61,14 +73,14 @@ class PrefixPPO:
         self.variant = actor.variant
         self.gamma_reference = float(hyper.get("gamma", 0.99))
         self.timebase = float(hyper.get("discount_timebase_seconds") or 3600.0)
-        self.minibatch_steps = int(hyper.get("minibatch_steps", 32))
-        self.target_kl = hyper.get("target_kl", 0.03) if self.variant == "v0" else None
         self.ppo_epochs = int(hyper.get("ppo_epochs", 4))
         self.clip_eps = float(hyper.get("clip_eps", 0.2))
         self.entropy_coeff = float(hyper.get("entropy_coeff", 0.01))
         self.max_grad_norm = float(hyper.get("max_grad_norm", 0.5))
         self.scale_floor = float(hyper.get("value_target_scale_floor", 1.0))
         self.rollout_steps = int(hyper.get("rollout_steps", 256))
+        self.minibatch_steps = int(hyper.get("minibatch_steps", 32))
+        self.target_kl = hyper.get("target_kl", 0.03)
         lr = float(hyper.get("learning_rate", 3e-4))
         self.actor_optimizer = torch.optim.Adam(actor.parameters(), lr=lr)
         self.critic_optimizer = torch.optim.Adam(critic.parameters(), lr=lr)
@@ -83,20 +95,19 @@ class PrefixPPO:
         # This branch uses bootstrapped Monte Carlo returns.
         self.gae_lambda = 1.0
 
-    def _minibatches(self, count):
-        if self.variant == "v0":
-            return torch.randperm(count).split(self.minibatch_steps)
-        # Joint TI-MARL variants retain the original chronological full-rollout update.
-        return (torch.arange(count),)
-
     def ready(self):
         return len(self.rollout) >= self.rollout_steps
+
+    def _minibatches(self, size):
+        return torch.randperm(size).split(self.minibatch_steps)
 
     def update(self, *, progress_callback=None):
         steps = self.rollout.steps
         if not steps:
             return {}
-        targets = return_targets(steps, self.gamma_reference, self.timebase)
+        targets, community_targets = return_targets(
+            steps, self.gamma_reference, self.timebase, include_community=True
+        )
         reference = next(self.critic.parameters())
         amounts = [value for target in targets for value in target.values()]
         scale = (
@@ -104,12 +115,18 @@ class PrefixPPO:
             if amounts
             else self.scale_floor
         )
-        site_count = sum(not trace.supervised for step in steps for trace in step.traces.values())
-        if not site_count:
+        if not any(
+            step.next_community_value is not None
+            or any(trace.has_policy_decision for trace in step.traces.values())
+            for step in steps
+        ):
             self.rollout.clear()
             return {"sampled_choices": 0.0}
-        self.actor.encoder.begin_replay_preparation_cache()
-        self.critic.encoder.begin_replay_preparation_cache()
+        # Restricted policy views are rebuilt on demand, so their identities
+        # cannot safely index the replay preparation cache.
+        if not (self.actor.fixed_allocation_modes is not None or self.actor.charger_only):
+            self.actor.encoder.begin_replay_preparation_cache()
+            self.critic.encoder.begin_replay_preparation_cache()
         try:
             for _ in range(self.ppo_epochs):
                 value_loss = 0.0
@@ -118,19 +135,25 @@ class PrefixPPO:
                     has_loss = False
                     for index in batch.tolist():
                         step, target = steps[index], targets[index]
-                        values = self.critic.prefix_values(step.snapshot, step.traces)
+                        if step.next_community_value is None:
+                            values = self.critic.prefix_values(step.snapshot, step.traces)
+                            base_loss = None
+                        else:
+                            values, base = self.critic.prefix_values(
+                                step.snapshot, step.traces, include_community=True
+                            )
+                            base_loss = (base - community_targets[index]).square()
                         terms = [
                             (value - target[site]).square().mean()
                             for site, value in values.items()
-                            if not step.traces[site].supervised
+                            if step.traces[site].has_policy_decision
                         ]
+                        if base_loss is not None and step.snapshot.agent_ids:
+                            terms.append(base_loss)
                         if terms:
                             loss = torch.stack(terms).sum()
-                            denominator = len(batch) if self.variant == "v0" else site_count
-                            (loss / denominator).backward()
-                            value_loss += float(loss.detach()) / (
-                                len(steps) if self.variant == "v0" else site_count
-                            )
+                            (loss / len(batch)).backward()
+                            value_loss += float(loss.detach()) / len(steps)
                             has_loss = True
                     if has_loss:
                         torch.nn.utils.clip_grad_norm_(
@@ -149,12 +172,13 @@ class PrefixPPO:
                         }
                     )
             policy_loss, sampled, conditional_kl = 0.0, 0, 0.0
+            incentivised_updates = 0
             stopped = False
             for epoch in range(self.ppo_epochs):
                 epoch_loss, epoch_sampled = 0.0, 0
                 for batch in self._minibatches(len(steps)):
                     self.actor_optimizer.zero_grad(set_to_none=True)
-                    loss, count, conditional_kl = self._actor_minibatch(steps, fixed, batch)
+                    loss, count, conditional_kl, incentivised = self._actor_minibatch(steps, fixed, batch)
                     if not count:
                         continue
                     if self.target_kl is not None and conditional_kl > self.target_kl:
@@ -165,6 +189,7 @@ class PrefixPPO:
                         self.actor.parameters(), self.max_grad_norm, error_if_nonfinite=True
                     )
                     self.actor_optimizer.step()
+                    incentivised_updates += int(incentivised)
                     epoch_loss += loss / len(steps)
                     epoch_sampled += count
                 if epoch_sampled:
@@ -181,6 +206,7 @@ class PrefixPPO:
                 "kl_stopped": float(stopped),
                 "rollout_steps": float(len(steps)),
                 "return_scale": scale,
+                "incentivised_updates": float(incentivised_updates),
             }
             self.rollout.clear()
             return metrics
@@ -190,11 +216,14 @@ class PrefixPPO:
 
     def _actor_minibatch(self, steps, fixed, batch):
         policy_loss, sampled, kl = 0.0, 0, 0.0
+        incentivised = False
         for index in batch.tolist():
             step, credits = steps[index], fixed[index]
             terms, divergences = [], []
-            for site, choices in self.actor.replay(step.snapshot, step.traces).items():
-                for k, log_prob, entropy in choices:
+            curves = getattr(step.snapshot, "incentives_by_site", {})
+            for site, choices in self.actor.replay(step.snapshot, step.traces, include_kl=True).items():
+                incentivised |= bool(choices) and any(curves.get(site, ()))
+                for k, log_prob, entropy, divergence in choices:
                     old = step.traces[site].choices[k].old_log_prob
                     log_ratio = log_prob - old
                     ratio = log_ratio.exp()
@@ -204,16 +233,14 @@ class PrefixPPO:
                         -torch.minimum(ratio * advantage, clipped * advantage)
                         - self.entropy_coeff * entropy
                     )
-                    if self.target_kl is not None:
-                        divergences.append(log_ratio.detach().expm1() - log_ratio.detach())
+                    divergences.append(divergence)
             if terms:
                 loss = torch.stack(terms).sum()
                 (loss / len(batch)).backward()
                 policy_loss += float(loss.detach())
                 sampled += len(terms)
-                if divergences:
-                    kl += float(torch.stack(divergences).sum())
-        return policy_loss, sampled, kl / sampled if sampled else 0.0
+                kl += float(torch.stack(divergences).sum())
+        return policy_loss, sampled, kl / sampled if sampled else 0.0, incentivised
 
     def state_dict(self):
         return {
@@ -226,5 +253,9 @@ class PrefixPPO:
         if restore_optimizers:
             self.actor_optimizer.load_state_dict(state["actor_optimizer"])
             self.critic_optimizer.load_state_dict(state["critic_optimizer"])
+            self.actor.forecasts.restore_optimizer_columns(self.actor_optimizer)
+            self.critic.forecasts.restore_optimizer_columns(self.critic_optimizer)
         if restore_rollout:
             self.rollout.load_state_dict(state["rollout"])
+        else:
+            self.rollout.clear()

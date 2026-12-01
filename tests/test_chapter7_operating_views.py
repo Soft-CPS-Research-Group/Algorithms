@@ -14,6 +14,7 @@ from algorithms.comparators.hybrid_layout import (
     InventoryLayout,
     Slot,
     group_features,
+    outlook_vector,
     topology_vector,
 )
 from algorithms.comparators.interface import ComparatorView
@@ -36,6 +37,19 @@ from tests.ti_marl_fixtures import (
     stuck_sensor_status,
     write_typed_interfaces,
 )
+
+
+def test_hybrid_forecasts_expose_only_values_admitted_to_the_policy():
+    curve = NS(
+        values=np.full((3, 96), 40.0), quality=np.ones((3, 96)),
+        policy_values=np.ones((3, 96)), policy_quality=np.ones((3, 96)),
+        issued_at_seconds=0.0, received_at_seconds=0.0,
+    )
+    before = outlook_vector(curve, 0)
+    curve.values *= 3
+    np.testing.assert_array_equal(outlook_vector(curve, 0), before)
+    curve.policy_quality[0, 0] = 0.0
+    assert before[0] != 0 and outlook_vector(curve, 0)[0] == 0
 
 
 def reading(sensor, kind, field, value, *, valid=True):

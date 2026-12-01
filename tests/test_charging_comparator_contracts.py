@@ -73,13 +73,17 @@ def test_gnndt_rejects_misbound_graphs_in_offline_archive(tmp_path, field, corru
 def test_paspo_rejects_an_ev_mode_on_a_stationary_battery_before_planning():
     group = SimpleNamespace(group_id="battery_1", group_type="stationary_storage")
     subject = SimpleNamespace(
-        settings=None,
+        settings=SimpleNamespace(
+            ev_service_tolerance_ratio=0.05,
+            reserve_programmes_in_certified_window=False,
+            reservation_budget_seconds=5,
+        ),
         gather=False,
         snapshot=SimpleNamespace(groups_for=lambda site: [group]),
         modes={"battery_1": "CHARGE_EV"},
     )
     with pytest.raises(ValueError, match="CHARGE_EV is incompatible with battery_1"):
-        PASPO._domain(subject, subject.snapshot, "home")
+        PASPO._domain(subject, "home")
 
 
 def test_paspo_kl_uses_the_same_joint_allocation_as_its_likelihood_ratio():

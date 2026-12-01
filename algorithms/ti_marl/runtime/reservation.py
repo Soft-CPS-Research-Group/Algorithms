@@ -96,21 +96,32 @@ class SiteReservation:
         reserve_programmes_in_certified_window=False,
         budget_seconds=5.0,
         envelopes=None,
+        allow_partial_forecast_horizon=True,
+        charging_rule_decisions=None,
     ):
+        deadline = monotonic() + budget_seconds
         inputs = read_site_inputs(snapshot, agent_id, step_seconds, tolerance_soc, envelopes)
+        order = group_order_for(snapshot, agent_id, order_seed)
+        if charging_rule_decisions:
+            order = tuple(sorted(order, key=lambda group: group not in charging_rule_decisions))
+        remaining = deadline - monotonic()
+        if remaining <= 0.0:
+            raise ReservationUnavailable("Site reservation time budget expired")
         return cls.plan(
             inputs,
             step_seconds=step_seconds,
             departure_margin_seconds=departure_margin_seconds,
             reserve_programmes_in_certified_window=reserve_programmes_in_certified_window,
-            group_order=group_order_for(snapshot, agent_id, order_seed),
-            budget_seconds=budget_seconds,
+            group_order=order,
+            budget_seconds=remaining,
+            allow_partial_forecast_horizon=allow_partial_forecast_horizon,
+            charging_rule_decisions=charging_rule_decisions,
             block_offset_seconds=getattr(snapshot, "clock_seconds", snapshot.timestamp_seconds)
             % 900.0,
         )
 
     @classmethod
-    def plan(cls, inputs, *, budget_seconds=5.0, **options):
+    def plan(cls, inputs, *, budget_seconds=5.0, allow_partial_forecast_horizon=True, **options):
         """Prefer a full witness. Reassess before an unavoidable forecast overload.
 
         Every retained row keeps its original physical bound. A new programme
@@ -124,8 +135,14 @@ class SiteReservation:
             try:
                 return cls(inputs, budget_seconds=remaining, _forecast_alert=alert, **options)
             except _UnavoidableForecastFlow as conflict:
-                # Each retry ends before a conflict strictly inside the last horizon.
-                alert = conflict
+                if not allow_partial_forecast_horizon:
+                    refined = _with_measured_running_tails(inputs)
+                    if refined is None:
+                        raise
+                    inputs = refined
+                else:
+                    # Each retry ends before a conflict strictly inside the last horizon.
+                    alert = conflict
             except ReservationInfeasible:
                 refined = _with_measured_running_tails(inputs)
                 if refined is None:
@@ -148,6 +165,8 @@ class SiteReservation:
         block_offset_seconds=0.0,
         departure_margin_seconds=0.0,
         reserve_programmes_in_certified_window=False,
+        declared_modes=None,
+        charging_rule_decisions=None,
         _forecast_alert=None,
     ):
         if not 0 < step_seconds <= 86400 or not math.isfinite(step_seconds):
@@ -204,11 +223,24 @@ class SiteReservation:
                 raise ReservationInfeasible("Forecast conflict within a committed interval")
             self.edges = self.edges[: self.edges.index(cut) + 1]
         self.n = len(self.edges) - 1
+        self.charging_rule_decisions = charging_rule_decisions
         for unit in inputs.equipment:
             self._build_equipment(unit)
         forecast_rows = {}
         for limit in inputs.limits:
             self._build_limit(limit, forecast_rows)
+        self.declared_modes = {}
+        if declared_modes is not None:
+            for key, requested in declared_modes.items():
+                self.declared_modes[key] = (
+                    requested if requested in self.equipment_modes(key) else "IDLE"
+                )
+                self._constrain_mode(key, self.declared_modes[key])
+            for (key, interval, mode), bit in self.binary.items():
+                if interval > 0 and mode != declared_modes[key]:
+                    self.model.row({bit: 1.0}, 0.0, 0.0)
+        if charging_rule_decisions is not None:
+            self._constrain_charging_dispatch(charging_rule_decisions)
         # Service optimisation fixes additional bounds. The diagnostic must
         # start from the original physical problem, before those priorities.
         initial_bounds = tuple(self.model.bounds) if forecast_rows else ()
@@ -307,6 +339,8 @@ class SiteReservation:
             for name, mode in modes.items():
                 if name == "IDLE":
                     continue
+                if t and self.charging_rule_decisions and key in self.charging_rule_decisions:
+                    continue
                 now_ok = mode.available_later if t else mode.available_now
                 if name == "START":
                     duration = len(unit.programme_kw) * unit.programme_step_seconds
@@ -325,11 +359,14 @@ class SiteReservation:
                     starts.append(bit)
                     self._add_programme(unit, lo, bit)
                 elif mode.direction:
-                    if not unit.battery or not now_ok:
+                    local = unit.local_charge_max_kw if t == 0 and name == "CHARGE_EV" else None
+                    if (not unit.battery and local is None) or not now_ok:
                         continue
                     if unit.deadline_seconds is not None and hi > unit.deadline_seconds + 1e-8:
                         continue
                     upper = mode.current_max_kw if t == 0 else mode.rating_kw
+                    if local is not None:
+                        upper = min(upper, local)
                     lower = mode.min_kw
                     if t == 0 and mode.forced_fraction is not None:
                         lower = upper = mode.forced_fraction * mode.current_max_kw
@@ -412,7 +449,7 @@ class SiteReservation:
         if unit.unconfirmed_service:
             # Preserve measured obligation when available. Missing telemetry
             # leaves its quantity unknown, without declaring a service deficit.
-            self.service_status[unit.key] = "actuation_unconfirmed"
+            self.service_status[unit.key] = unit.unconfirmed_service_reason
             self.ledger[unit.key] = unit.measured_request
             return
         if unit.running:
@@ -480,6 +517,8 @@ class SiteReservation:
                 unit = self.units[key]
                 unknown = unit.unconfirmed_import_kw if sign > 0 else unit.unconfirmed_export_kw
                 operating += factor * unknown
+                if t and self.charging_rule_decisions and key in self.charging_rule_decisions:
+                    operating += factor * self._rule_future_adverse_kw(unit, t, sign)
                 for bit, power in self.programmes[limit.direction, key, t].items():
                     if bit is None:
                         operating += sign * factor * power
@@ -502,6 +541,28 @@ class SiteReservation:
                 and limit.scope in {"site", "phase"}
             ):
                 forecast_rows[len(self.model.rows) - 1] = (lo, limit.key, limit.direction)
+
+    def _rule_future_adverse_kw(self, unit, interval, sign):
+        """Bound later independent rule actions without crediting them as controllable."""
+        mode = self.charging_rule_decisions[unit.key].mode
+        if unit.running or mode == "START":
+            # Running and just-started programmes already occupy their verified rows.
+            return 0.0
+        adverse = max(
+            (m.rating_kw for m in unit.modes if m.direction == sign),
+            default=0.0,
+        )
+        if sign < 0 or not unit.programme_kw:
+            return adverse
+        begin, end = self.edges[interval : interval + 2]
+        latest_end = unit.deadline_seconds or 0.0
+        duration = len(unit.programme_kw) * unit.programme_step_seconds
+        future_starts = (
+            start for start in self.edges[1:-1]
+            if start < end and start + duration > begin
+            and start >= unit.earliest_seconds and start + duration <= latest_end
+        )
+        return max(adverse, max(unit.programme_kw)) if any(True for _ in future_starts) else adverse
 
     def _forecast_causes_conflict(self, forecast_rows, initial_bounds, initial_rows):
         """Isolate the cause; no command from this diagnostic model is dispatched."""
@@ -633,8 +694,13 @@ class SiteReservation:
         if name in {"IDLE", "START"}:
             return (0.0, 0.0) if name == "IDLE" else (1.0, 1.0)
         unit = self.units[key]
-        if not mode.available_now or unit.battery is None or mode.current_max_kw <= 0:
+        if not mode.available_now or mode.current_max_kw <= 0:
             return (1.0, 0.0)
+        if unit.battery is None:
+            local = unit.local_charge_max_kw if name == "CHARGE_EV" else None
+            if local is None:
+                return (1.0, 0.0)
+            return mode.min_kw / mode.current_max_kw, local / mode.current_max_kw
         b = unit.battery
         upper_kw = mode.current_max_kw
         if mode.direction == 1:
@@ -679,8 +745,16 @@ class SiteReservation:
             return self.mode_cache[key]
         if key != self.group_order[len(self.fixed_modes)]:
             raise ValueError("Modes must follow the site decision order")
+        known = self.declared_modes.get(key)
+        if self.charging_rule_decisions is not None and key in self.charging_rule_decisions:
+            known = self.charging_rule_decisions[key].mode
+        if known is not None:
+            self.mode_cache[key] = (known,)
+            return self.mode_cache[key]
         allowed = []
         for name, mode in self.modes[key].items():
+            if self.charging_rule_decisions is not None and name == "DISCHARGE_EV":
+                continue
             if not mode.available_now or (name != "IDLE" and (key, 0, name) not in self.binary):
                 continue
             old = self._fix_mode(key, name)
@@ -930,20 +1004,43 @@ class SiteReservation:
         """
         if commands.keys() != self.units.keys():
             raise ReservationUnavailable("Requested actions do not cover the site's equipment")
+        self._constrain_request(commands)
+        self.witness = self.model.solve()
+
+    def _constrain_charging_dispatch(self, rule_decisions):
+        """Fix the rule's current commands and leave only EV charging choices open."""
+        commands = {}
+        for key in self.units:
+            if key in rule_decisions:
+                decision = rule_decisions[key]
+                mode = decision.mode
+                power = (
+                    decision.fraction * self.power_scale_kw(key, mode)
+                    if (key, 0, mode) in self.controls else 0.0
+                )
+                commands[key] = mode, power
+        for (key, _, mode), bit in self.binary.items():
+            if key not in rule_decisions and mode == "DISCHARGE_EV":
+                self.model.row({bit: 1.0}, 0.0, 0.0)
+        self._constrain_request(commands)
+
+    def _constrain_mode(self, key, mode):
+        for candidate in self.modes[key]:
+            bit = self.binary.get((key, 0, candidate))
+            if bit is not None:
+                selected = float(candidate == mode)
+                self.model.row({bit: 1.0}, selected, selected)
+
+    def _constrain_request(self, commands):
         for key, (mode, signed_kw) in commands.items():
             self._require_first_command(key, mode, abs(signed_kw))
-        self.model.solve()
 
     def _require_first_command(self, key, mode, power):
         if not math.isfinite(power):
             raise ReservationUnavailable(f"{key}: unknown requested power")
         if mode not in self.equipment_modes(key):
             raise ReservationInfeasible(f"{key}: requested mode is unavailable")
-        for candidate in self.modes[key]:
-            bit = self.binary.get((key, 0, candidate))
-            if bit is not None:
-                selected = float(candidate == mode)
-                self.model.row({bit: 1.0}, selected, selected)
+        self._constrain_mode(key, mode)
         col = self.controls.get((key, 0, mode))
         if col is not None:
             self.model.row({col: 1.0}, power, power)

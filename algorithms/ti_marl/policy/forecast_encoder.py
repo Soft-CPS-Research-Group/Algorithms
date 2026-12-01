@@ -1,4 +1,4 @@
-"""Preserve the order of the 24-hour operating and incentive curves."""
+"""Preserve the order and source timing of the 24-hour operating curves."""
 
 import numpy as np
 import torch
@@ -6,7 +6,9 @@ from torch import nn
 
 from algorithms.ti_marl.runtime.forecasts import (
     ELECTRICAL_BOUNDARIES,
+    BLOCK_SECONDS,
     HORIZON,
+    policy_forecast_series,
     PUBLISHED_FAULTS,
     physical_envelope_features,
     site_fault_indicators,
@@ -14,36 +16,82 @@ from algorithms.ti_marl.runtime.forecasts import (
 
 
 class ForecastEncoder(nn.Module):
+    legacy_width = 7 * HORIZON + 7
+    # Three clocks for each of the three channels, including a partial final quarter.
+    timing_width = 3 * 3 * (HORIZON + 1)
+
     def __init__(self, d_model: int, *, operating_bounds=False):
         super().__init__()
         self.operating_bounds = operating_bounds
-        width = 7 * HORIZON + 7
-        if operating_bounds:
-            width += len(ELECTRICAL_BOUNDARIES) * HORIZON * 2 + 8 + len(PUBLISHED_FAULTS)
-        self.projection = nn.Sequential(nn.Linear(width, d_model), nn.Tanh())
+        self.bounds_width = len(ELECTRICAL_BOUNDARIES) * HORIZON * 2 + 8 + len(PUBLISHED_FAULTS) if operating_bounds else 0
+        self.projection = nn.Sequential(
+            nn.Linear(self.legacy_width + self.timing_width + self.bounds_width, d_model), nn.Tanh()
+        )
+
+    def _expand_legacy_columns(self, tensor):
+        weight = self.projection[0].weight
+        if tensor.ndim == 2 and tensor.shape[0] == weight.shape[0]:
+            old_width = tensor.shape[1]
+            if old_width == self.legacy_width + self.bounds_width or old_width == self.legacy_width:
+                return torch.nn.functional.pad(tensor, (0, weight.shape[1] - old_width))
+            if self.bounds_width and old_width == self.legacy_width + self.timing_width:
+                # The earlier TI encoder placed timing immediately after the base view.
+                return torch.cat((tensor[:, :self.legacy_width], tensor.new_zeros((tensor.shape[0], self.bounds_width)), tensor[:, self.legacy_width:]), dim=1)
+        return tensor
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        key = prefix + "projection.0.weight"
+        if key in state_dict:
+            state_dict[key] = self._expand_legacy_columns(state_dict[key])
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def restore_optimizer_columns(self, optimizer):
+        state = optimizer.state.get(self.projection[0].weight, {})
+        for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+            if key in state:
+                state[key] = self._expand_legacy_columns(state[key])
 
     def forward(self, snapshot, agent_ids):
         reference = self.projection[0].weight
         by_site = {row.site: row for row in getattr(snapshot, "outlooks", ())}
-        incentive = getattr(snapshot, "incentive", ()) or (0.0,) * HORIZON
+        incentives = getattr(snapshot, "incentives_by_site", {})
+        common_incentive = getattr(snapshot, "incentive", ()) or (0.0,) * HORIZON
         if not agent_ids:
             return reference.new_zeros((0, reference.shape[0]))
         rows = []
         tails = []
         available = []
-        for site in agent_ids:
+        # An unknown clock is zero. Adding one to every known feature also
+        # distinguishes a just-received observation (age zero) from unknown.
+        timing = np.zeros((len(agent_ids), 3, HORIZON + 1, 3), dtype=np.float32)
+        for i, site in enumerate(agent_ids):
             curve = by_site.get(site)
-            available.append(curve is not None)
+            incentive = incentives.get(site, common_incentive)
+            available.append(curve is not None or any(incentive))
             if curve is None:
-                rows.append(((0.0,) * HORIZON,) * 7)
+                rows.append((*(((0.0,) * HORIZON,) * 6), incentive))
                 tails.append((0.0,) * 7)
             else:
-                channels = (*curve.values, *curve.quality)
+                values, quality = policy_forecast_series(curve)
+                channels = (*values, *quality)
                 rows.append((*[v[:HORIZON] for v in channels], incentive))
-                offset = (snapshot.clock_seconds % 900) / 900
+                offset = (snapshot.clock_seconds % BLOCK_SECONDS) / BLOCK_SECONDS
                 tails.append((*[v[HORIZON] if len(v) > HORIZON else 0.0 for v in channels], offset))
+                ids = getattr(curve, "delivery_source_ids", ())
+                if ids:
+                    lookup = [(0.0, 0.0, 0.0)]
+                    for issue, receipt, period in curve.delivery_timings:
+                        durations = np.array(
+                            [
+                                snapshot.clock_seconds - issue,
+                                snapshot.clock_seconds - receipt,
+                                period,
+                            ]
+                        )
+                        lookup.append(1.0 + np.log1p(durations / BLOCK_SECONDS))
+                    slots = np.asarray(ids)
+                    timing[i, :, : slots.shape[1], :] = np.asarray(lookup)[slots]
         batch = reference.new_tensor(rows)
-        # Only compress physical kW channels; preserve prices and offsets.
         batch[:, 1:3] = torch.log1p(batch[:, 1:3].clamp_min(0))
         tail = reference.new_tensor(tails)
         tail[:, 1:3] = torch.log1p(tail[:, 1:3].clamp_min(0))
@@ -81,4 +129,5 @@ class ForecastEncoder(nn.Module):
                     )
                 )
             values.append(reference.new_tensor(np.stack(records)))
+        values.append(reference.new_tensor(timing).flatten(1))
         return self.projection(torch.cat(values, dim=1)) * reference.new_tensor(available)[:, None]

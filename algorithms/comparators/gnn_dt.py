@@ -34,35 +34,36 @@ from algorithms.comparators.interface import (
     ComparatorInterface,
     preparation_artifact,
 )
-from algorithms.comparators.observation_features import READING_WIDTH
-from algorithms.comparators.reduced_views import (
-    CHARGER_FIELDS,
-    EV_FIELDS,
-    FAULT_MODES,
-    fault_flags,
-    meter_vector,
-    released_parts,
-    site_context,
-    site_fields,
-    site_width,
-)
-from algorithms.comparators.rule_inputs import RuleInputs
+from algorithms.comparators.reduced_views import site_fields
+from algorithms.comparators.rule_inputs import ChargerRule, RuleInputs
 from algorithms.configuration.comparators import GNNDTSettings
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.ti_marl.learning.operating_reward import operating_reward
+from algorithms.ti_marl.runtime.charging_view import (
+    CHARGER_FIELDS,
+    EV_FIELDS,
+    PANEL_FORECAST_SIZE,
+    PANEL_METER_SIZE,
+    SITE_FIELDS,
+    charger_capability_values,
+    forecast_vector,
+    meter_records,
+    meter_vector,
+    site_meter_records,
+)
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
 TEACHERS = {"bau", "local_rbc", "ideal_optimisation"}
-GRAPH_SCHEMA = "charging-graph-v3"
+GRAPH_SCHEMA = "charging-graph-v4"
 NODE_TYPES = 4  # Site, charger, connected EV and shared charging group.
 
 
 def feature_width(fields):
-    return NODE_TYPES + max(
-        site_width(fields) + 2,
-        len(CHARGER_FIELDS) * READING_WIDTH + len(FAULT_MODES) + 4,
-        len(EV_FIELDS) * READING_WIDTH + len(FAULT_MODES),
+    return (
+        NODE_TYPES
+        + PANEL_METER_SIZE * max(map(len, (fields, CHARGER_FIELDS, EV_FIELDS)))
+        + PANEL_FORECAST_SIZE
     )
 
 
@@ -205,7 +206,7 @@ def load_trajectories(
                 continue
             if row.get("graph_schema") != GRAPH_SCHEMA:
                 raise ValueError(
-                    "Regenerate the GNN-DT archive with the v3 public observation and source contract"
+                    "Regenerate the GNN-DT archive with the matched charging-panel observation and source contract"
                 )
             teacher = row["source"]
             if teacher not in TEACHERS or not rewards:
@@ -282,19 +283,6 @@ def load_trajectories(
     )
 
 
-class ChargerRule(RBCSmartLocalPolicy):
-    defer_ev_on_reduction = False
-
-    def _apply_ev_dynamic_headroom_limit(self, value, *args, **kwargs):
-        # Account for the EV request before the RBC controls non-EV equipment.
-        # The network owns the charging proposal; SoftCPS owns its physical limiter.
-        super()._apply_ev_dynamic_headroom_limit(value, *args, **kwargs)
-        return value
-
-    def _compute_ev_action(self, agent_idx, obs, obs_map, charger_info, bounds, action_name=""):
-        return self.charging.get((self._agent_buildings[agent_idx], action_name), 0.0)
-
-
 class GNNDT(ComparatorInterface):
     supports_dynamic_topology = True
     handles_cross_topology_transitions = True
@@ -303,7 +291,9 @@ class GNNDT(ComparatorInterface):
     def __init__(self, config):
         settings = GNNDTSettings.model_validate(config["algorithm"]["hyperparameters"])
         super().__init__(config, settings)
-        self.site_fields = site_fields(self.compiler.interface_registry)
+        self.site_fields = tuple(
+            dict.fromkeys((*SITE_FIELDS, *site_fields(self.compiler.interface_registry)))
+        )
         self.network = GraphDT(settings, self.site_fields)
         self.source_manifest = (
             read_sources(settings.archive_sources_path) if settings.phase != "evaluate" else None
@@ -437,7 +427,7 @@ class GNNDT(ComparatorInterface):
             )
 
     def _graph(self, site, curve):
-        shared, equipment = released_parts(self.snapshot, site)
+        values = meter_records(self.snapshot, site)
         features, edges, keys, active = [], [], {}, []
         limits = [
             limit
@@ -445,49 +435,42 @@ class GNNDT(ComparatorInterface):
             if limit.owner_agent_id == site and limit.active
         ]
 
-        def add(kind, readings):
-            item = np.zeros(feature_width(self.site_fields), dtype=np.float32)
+        site_columns = getattr(self, "site_fields", SITE_FIELDS)
+
+        def add(kind, readings, fields):
+            item = np.zeros(feature_width(fields=site_columns), dtype=np.float32)
             item[kind] = 1
-            item[NODE_TYPES : NODE_TYPES + len(readings)] = readings
+            for i, field in enumerate(fields):
+                offset = NODE_TYPES + PANEL_METER_SIZE * i
+                item[offset : offset + PANEL_METER_SIZE] = meter_vector(readings.get(field))
+            if kind == 0:
+                item[-PANEL_FORECAST_SIZE:] = forecast_vector(self.snapshot, site, curve)
             features.append(item)
             active.append(False)
             return len(features) - 1
 
-        ratings = {limit.constraint_type: limit.nameplate_kw for limit in limits}
-        add(
-            0,
-            [
-                *site_context(self.snapshot, site, curve, self.site_fields, shared),
-                *(
-                    np.arcsinh(ratings.get(kind) or 0.0)
-                    for kind in ("charging_headroom_kw", "export_headroom_kw")
-                ),
-            ],
-        )
+        site_readings = site_meter_records(values)
+        for limit in limits:
+            if limit.constraint_type == "charging_headroom_kw":
+                site_readings["site_import_rating_kw"] = limit.nameplate_kw
+            elif limit.constraint_type == "export_headroom_kw":
+                site_readings["site_export_rating_kw"] = limit.nameplate_kw
+        add(0, site_readings, site_columns)
         charger_nodes = {}
         for group in self.snapshot.groups_for(site):
             if group.group_type != "ev_session":
                 continue
-            parts = equipment.get(group.module_id, {})
-            flags = fault_flags(self.snapshot, site, parts)
-            weights = dict(group.phase_weights)
-            charger = add(
-                1,
-                [
-                    *meter_vector(parts, CHARGER_FIELDS),
-                    *flags,
-                    np.arcsinh(group.max_charge_power_kw),
-                    *(weights.get(phase, 0.0) for phase in ("L1", "L2", "L3")),
-                ],
-            )
+            reading = dict(values.get(group.module_id, {}))
+            reading.update(charger_capability_values(group))
+            charger = add(1, reading, CHARGER_FIELDS)
             charger_nodes[group.group_id] = charger
             edges.append((0, charger))
-            connection = parts.get("connected_state")
+            connection = reading.get("connected_state")
             if connection is not None and connection.valid and connection.values[0] > 0.5:
-                ev = add(2, [*meter_vector(parts, EV_FIELDS), *flags])
+                ev = add(2, reading, EV_FIELDS)
                 edges.append((charger, ev))
                 port = next((p for p in group.ports if p.mode == "CHARGE_EV"), None)
-                if port is not None and port.valid:
+                if group.enabled and port is not None and port.valid:
                     active[ev] = True
                     label = self.codec._flat_action_name(
                         "ev_session", group.adapter_target_entity_id or group.module_id
@@ -501,13 +484,7 @@ class GNNDT(ComparatorInterface):
                 if not limit.member_group_ids:
                     members = list(charger_nodes.values())
                 if members:
-                    cap = add(
-                        3,
-                        [
-                            np.arcsinh(limit.upper_bound or 0.0),
-                            float(limit.upper_bound is not None),
-                        ],
-                    )
+                    cap = add(3, {"limit_kw": limit.upper_bound}, ("limit_kw",))
                     edges.extend((cap, charger) for charger in members)
         return frame(
             np.stack(features),
@@ -515,7 +492,7 @@ class GNNDT(ComparatorInterface):
             [0.0] * len(features),
             active,
             self.remaining_target,
-            block_step=self.block_steps,
+            block_step=getattr(self, "block_steps", 0),
         ), keys
 
     @torch.no_grad()
@@ -551,7 +528,8 @@ class GNNDT(ComparatorInterface):
             self.rb.charging.update(
                 {(site, name): float(output[i]) for i, (name, _) in keys.items()}
             )
-        self.requested = self.rule_inputs.predict(self.snapshot, observations)
+        dispatch = self.rule_inputs.typed_dispatch(self.snapshot, observations, self.codec, MODES)
+        self.requested = self.codec.encode(self.snapshot, dispatch)
         return self.requested
 
     def set_entity_transition_context(self, *, observation_payload, next_observation_payload, info):
@@ -865,7 +843,7 @@ class GNNDT(ComparatorInterface):
             )
         if state.get("graph_schema") != GRAPH_SCHEMA:
             raise ValueError(
-                "Refit the GNN-DT checkpoint with v3 graph fields and reference return profiles"
+                "Refit the GNN-DT checkpoint with matched charging-panel fields and reference return profiles"
             )
         if (
             state["return_horizon_steps"] != self.settings.return_horizon_steps

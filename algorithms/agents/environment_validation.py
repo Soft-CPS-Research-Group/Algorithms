@@ -84,7 +84,9 @@ def validate_timarl(stage, wrapper):
         wrapper.env.entity_specs,
         seconds_per_time_step=wrapper.env.seconds_per_time_step,
     )
-    if stage["algorithm"] not in {"PaddedMAPPO", "MAPPOLagrangian"}:
+    if stage["algorithm"] == "TIMARL" and parameters.get("method_variant", "legacy") != "legacy":
+        validate_timarl_physical_layout(wrapper.env, wrapper.action_names)
+    elif stage["algorithm"] not in {"PaddedMAPPO", "MAPPOLagrangian"}:
         return
     specs = wrapper.env.entity_specs["tables"]["building"]
     required_sites = set(specs["ids"])
@@ -99,6 +101,28 @@ def validate_timarl(stage, wrapper):
     reference = parameters.get("reference_sites")
     if reference is not None and len(specs["ids"]) != reference:
         raise ValueError("reference_sites must match the initial active population")
+
+
+def validate_timarl_physical_layout(env, action_names):
+    from algorithms.ti_marl.runtime.codec import validate_reservation_action_slots
+
+    validate_reservation_action_slots(action_names)
+    for building in getattr(env, "buildings", ()):
+        for charger in getattr(building, "electric_vehicle_chargers", ()) or ():
+            for name, rating in (
+                ("charge_efficiency_curve", "max_charging_power"),
+                ("discharge_efficiency_curve", "max_discharging_power"),
+            ):
+                curve = getattr(charger, name, None)
+                if (
+                    curve is not None
+                    and getattr(charger, rating, 0) > 0
+                    and len(set(map(float, curve[1]))) != 1
+                ):
+                    raise ValueError(
+                        f"{building.name}/{charger.charger_id}: TIMARL reservation requires "
+                        f"a constant {name} or an explicitly modelled efficiency envelope"
+                    )
 
 
 def validate_chapter7(stage, wrapper):

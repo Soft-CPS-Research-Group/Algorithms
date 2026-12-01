@@ -83,7 +83,7 @@ def run_episodes(
         from algorithms.configuration.common import ActionAuditConfig
         from algorithms.runtime.action_audit import RequestedActionAudit
 
-        audit_view = ComparatorView(ActionAuditConfig.model_validate(audit_settings))
+        audit_config = ActionAuditConfig.model_validate(audit_settings)
 
     for episode in range(getattr(self, "_resume_episode", 0), episodes):
         self._at_episode_boundary = False
@@ -93,6 +93,10 @@ def run_episodes(
         )
         if getattr(self, "community_episode_source", None) is not None:
             self.select_community_episode(episode, training=not episode_deterministic)
+        if audit_settings and (audit_view is None or getattr(self, "community_episode", None)):
+            # A calendar can replace every site. Its first attachment selects the
+            # episode's forecast archive and commissioned service contracts.
+            audit_view = ComparatorView(audit_config)
         phase_name = "evaluation" if episode_deterministic else "training"
         logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
         next_log_at = 0.0
@@ -361,6 +365,8 @@ def run_episodes(
                 step_total=episode_step_total,
                 global_step_total=global_step_total,
             )
+            requested_exceedance = None
+            contract_issues = {}
             if audit:
                 period = "episode"
                 if comparison:
@@ -368,6 +374,20 @@ def run_episodes(
                         "scored_week" if time_step < comparison.start + WEEK else "service_followup"
                     )
                 audit_record = audit.before(self, actions, time_step, period=period)
+                contract_issues = {
+                    site: row["contract_rating_issue"]
+                    for site, row in audit_record["sites"].items()
+                    if row.get("contract_rating_issue")
+                }
+                excesses = [
+                    site["requested_exceedance_kwh"] for site in audit_record["sites"].values()
+                ]
+                if all(value is not None for value in excesses):
+                    requested_exceedance = math.fsum(excesses)
+            if requested_exceedance is None and not contract_issues:
+                measure_request = getattr(self.model, "operating_request_exceedance", None)
+                if callable(measure_request):
+                    requested_exceedance = measure_request(self.env, actions)
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             if parallel_training:
                 collector.dispatch()
@@ -403,6 +423,8 @@ def run_episodes(
             if self._entity_interface_mode:
                 self._entity_next_payload = next_observations_raw
                 self._entity_step_info = dict(step_info or {})
+                if simulator_step.duration_seconds is not None:
+                    self._entity_step_info["duration_seconds"] = simulator_step.duration_seconds
             self._write_phase_progress(
                 phase="env_step_end",
                 episode=episode,
@@ -481,28 +503,18 @@ def run_episodes(
                 feedback = getattr(self.model, "interval_reward_feedback", None)
                 if not callable(feedback) and score is not None:
                     feedback = score.feedback
+                if contract_issues:
+                    self._entity_step_info["contract_rating_issues"] = contract_issues
                 if callable(feedback):
-                    if audit:
+                    if requested_exceedance is not None:
                         from algorithms.ti_marl.runtime.reward_feedback import merge_reward_evidence
 
                         # Training charges the same pre-correction request measured
                         # for evaluation, including any site under BAU fallback.
-                        excess = [
-                            site["requested_exceedance_kwh"]
-                            for site in audit_record["sites"].values()
-                        ]
-                        contract_issues = {
-                            site: row["contract_rating_issue"]
-                            for site, row in audit_record["sites"].items()
-                            if row.get("contract_rating_issue")
-                        }
-                        if contract_issues:
-                            self._entity_step_info["contract_rating_issues"] = contract_issues
-                        if all(value is not None for value in excess):
-                            self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
-                                self._entity_step_info.get("thesis_reward_terms", {}),
-                                {"proposal_exceedance_kwh": math.fsum(excess)},
-                            )
+                        self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
+                            self._entity_step_info.get("thesis_reward_terms", {}),
+                            {"proposal_exceedance_kwh": requested_exceedance},
+                        )
                     self._entity_step_info.update(
                         feedback(self.env, time_step, self._entity_step_info)
                     )
@@ -983,6 +995,9 @@ def run_episodes(
                 rewards=last_rewards,
                 force=True,
             )
+        objective = getattr(self.model, "episode_objective", None)
+        if callable(objective):
+            self._episode_execution_history[-1].update(objective())
         boundary_training_metrics = self._consume_model_training_metrics()
         if boundary_training_metrics:
             if metrics_active(mlflow):

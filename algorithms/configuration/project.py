@@ -125,19 +125,26 @@ class ProjectConfig(BaseModel):
                 )
         if self.training.community_episodes is not None:
             stage = self.pipeline[0]
+            if isinstance(stage, TIMARLStageConfig):
+                supports_calendar = stage.hyperparameters.method_variant != "legacy"
+            else:
+                supports_calendar = (
+                    stage.algorithm in {"PaddedMAPPO", "MAPPOLagrangian"}
+                    and stage.hyperparameters.reference_sites is None
+                )
             if (
                 self.job.profile != "train"
                 or len(self.pipeline) != 1
-                or stage.algorithm not in {"PaddedMAPPO", "MAPPOLagrangian"}
                 or stage.frozen
-                or stage.hyperparameters.reference_sites is not None
+                or not supports_calendar
                 or self.simulator.interface != "entity"
                 or self.simulator.central_agent
                 or self.training.simulators != 1
             ):
                 raise ValueError(
-                    "community_episodes requires one trainable PaddedMAPPO or MAPPOLagrangian "
-                    "with per-site entity actions and reference_sites=null"
+                    "community_episodes requires one trainable thesis TIMARL stage or a "
+                    "PaddedMAPPO or MAPPOLagrangian with reference_sites=null, using one "
+                    "simulator and per-site entity actions"
                 )
             if self.checkpointing.resume_mode == "episode":
                 raise ValueError(
@@ -159,6 +166,17 @@ class ProjectConfig(BaseModel):
                 raise ValueError(
                     "A community calendar evaluates one window with at least one transition"
                 )
+        if (
+            self.checkpointing.resume_training
+            and self.checkpointing.resume_mode == "weights"
+            and self.checkpointing.restore_replay_buffer is True
+            and any(
+                isinstance(stage, TIMARLStageConfig)
+                and stage.hyperparameters.method_variant != "legacy"
+                for stage in self.pipeline
+            )
+        ):
+            raise ValueError("TI-MARL weights resume requires an empty trajectory buffer")
         if self.training.simulators > 1:
             stage = self.pipeline[0]
             if (
@@ -242,6 +260,15 @@ class ProjectConfig(BaseModel):
                     raise ValueError("TIMARL requires simulator.interface='entity'")
                 if self.simulator.central_agent:
                     raise ValueError("TIMARL requires simulator.central_agent=false")
+                hierarchy = stage.hyperparameters.hierarchy
+                if hierarchy is not None and hierarchy.training_phase == "coordinator":
+                    if not self.checkpointing.resume_training or not (
+                        self.checkpointing.checkpoint_local_path
+                        or self.checkpointing.checkpoint_run_id
+                    ):
+                        raise ValueError(
+                            "The TI-MARL coordinator requires a prepared site-policy checkpoint"
+                        )
 
             if isinstance(stage, TransformerMATD3StageConfig):
                 if self.simulator.interface != "entity":

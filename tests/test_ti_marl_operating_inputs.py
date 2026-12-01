@@ -1,14 +1,21 @@
 """Causal forecasts, two physical clocks and the two economic accounts."""
 
 import json
+from copy import deepcopy
 from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 
 from algorithms.configuration.agents import TIMARLHierarchyConfig, TIMARLHyperparameters
 from algorithms.ti_marl.agent import TIMARL
-from algorithms.ti_marl.learning.community_signal import CommunitySignal, ImportPeak
+from algorithms.ti_marl.learning.community_signal import (
+    CommunitySignal,
+    ImportPeak,
+    community_input,
+    site_forecast_inputs,
+)
 from algorithms.ti_marl.policy.forecast_encoder import ForecastEncoder
 from algorithms.ti_marl.runtime.forecasts import (
     ESTIMATED,
@@ -17,7 +24,7 @@ from algorithms.ti_marl.runtime.forecasts import (
     ForecastInputs,
     IssuedForecastArchive,
 )
-from tests.test_ti_marl_policy_runtime import compile_snapshot
+from tests.test_ti_marl_policy_runtime import agent_config, compile_snapshot
 
 
 def issued(site, **changes):
@@ -55,13 +62,39 @@ def test_delivery_clock_revision_and_unknown_are_preserved(tmp_path):
     curve = frame.outlooks[0]
     assert curve.values[0][:2] == (0.30, 0.10)
     assert curve.quality[0][0] == PUBLISHED and curve.quality[0][95] == ESTIMATED
-    shifted = replace(curve, values=(curve.values[0][::-1], *curve.values[1:]))
+    shifted = replace(curve, policy_values=(curve.policy_values[0][::-1], *curve.policy_values[1:]))
     encoder = ForecastEncoder(16)
     before = encoder(frame, [site])
     after = encoder(replace(frame, outlooks=(shifted,)), [site])
     assert not torch.allclose(before, after)
     missing = ForecastInputs(15).snapshot(replace(snapshot, observation_parts=()), {}, 18)
     assert sum(sum(row) for row in missing.outlooks[0].quality) == 0
+
+
+def test_safety_only_forecast_does_not_change_actor_or_coordinator_inputs(tmp_path):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    template = next(part for part in base.parts_for(site) if part.sensor_type == "building_meter")
+    forecast = replace(
+        template, part_id="native-pv", observation_id="forecast_pv_next_1h",
+        source_entity_id=site, values=(3.0,), valid=True, policy_input=False, use="safety_dependency",
+    )
+
+    def snapshot(value, allowed=False):
+        source = replace(forecast, values=(value,), policy_input=allowed)
+        return ForecastInputs(900).snapshot(
+            replace(base, observation_parts=(*base.observation_parts, source)), {}, 0
+        )
+
+    low, high, admitted = snapshot(3.0), snapshot(99.0), snapshot(99.0, allowed=True)
+    assert low.outlooks[0].values[2][4] == 3.0
+    assert high.outlooks[0].values[2][4] == 99.0
+    encoder = ForecastEncoder(8)
+    assert torch.equal(encoder(low, (site,)), encoder(high, (site,)))
+    assert not torch.equal(encoder(low, (site,)), encoder(admitted, (site,)))
+    for features in (lambda frame: site_forecast_inputs(frame, (site,)), community_input):
+        np.testing.assert_array_equal(features(low), features(high))
+        assert not np.array_equal(features(low), features(admitted))
 
 
 @pytest.mark.parametrize("dt", [15, 60, 900])
@@ -94,6 +127,141 @@ def test_partial_quarter_is_not_a_peak_and_new_day_resets():
     assert peak.observe(172800, 900, 0.5) == pytest.approx(2.0)
 
 
+def test_per_site_coordinator_keeps_site_identity_and_replays_its_distribution(tmp_path):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1", "Building_2"))
+    frame = ForecastInputs(900).snapshot(base, {}, 0)
+    first, second = frame.outlooks
+    second = replace(
+        second, policy_values=(second.policy_values[0], (7.0,) * 96, second.policy_values[2]),
+        policy_quality=(second.policy_quality[0], (2,) * 96, second.policy_quality[2]),
+    )
+    frame = replace(frame, outlooks=(first, second))
+    options = TIMARLHierarchyConfig(signal="learned_per_site").model_dump()
+    manager = CommunitySignal(options, 16, "cpu", 21, 0.99)
+    curves = manager.curves_for(frame, training=True)
+    assert set(curves) == set(frame.agent_ids)
+    assert all(len(curve) == 96 for curve in curves.values())
+    assert curves[first.site] != curves[second.site]
+    swapped = replace(frame, agent_ids=frame.agent_ids[::-1], outlooks=(second, first))
+    assert manager.curves_for(swapped, training=True) == curves
+    assert not manager.decisions
+
+    options["training_phase"] = "coordinator"
+    manager = CommunitySignal(options, 16, "cpu", 21, 0.99)
+    curves = manager.curves_for(frame, training=False)
+    manager.reset()
+    assert manager.curves_for(swapped, training=False) == curves
+    assert curves[first.site] != curves[second.site]
+    manager.reset()
+    manager.curves_for(frame, training=True)
+    decision = manager.decisions[0]
+    with torch.no_grad():
+        distribution, _ = manager.network(torch.as_tensor(decision.inputs))
+        scores = distribution.log_prob(torch.as_tensor(decision.raw)).sum(-1)
+    assert scores.tolist() == pytest.approx(decision.old_log_prob.tolist())
+    manager.observe_reward(-0.2, 900)
+    following = replace(frame, clock_seconds=900, agent_ids=(first.site,), outlooks=(first,))
+    assert set(manager.curves_for(following, training=True)) == {first.site}
+    manager.observe_reward(0.7, 900)
+    assert manager.finish()["TI_MARL/manager_blocks"] == 2
+
+
+def test_coordinator_receives_only_forecasts_from_permitted_live_links(tmp_path):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1", "Building_2"))
+    forecast = {site: issued(site, received_at_seconds=0, solar_kw=[7.0] * HORIZON) for site in base.agent_ids}
+    frame = ForecastInputs(900).snapshot(base, forecast, 0)
+    first, second = frame.agent_ids
+    community_parts = tuple(
+        replace(part, valid=part.owner_agent_id == first) if part.scope == "community" else part
+        for part in frame.observation_parts
+    )
+    frame = replace(frame, observation_parts=community_parts)
+    controller = object.__new__(TIMARL)
+    controller.forecast_sharing_sites = None
+    visible = controller._coordinator_snapshot(frame)
+    assert visible.agent_ids == (first,)
+    assert tuple(row.site for row in visible.outlooks) == (first,)
+    assert visible.outlooks[0].values[2][4] == 7.0
+    controller.forecast_sharing_sites = [second]
+    withheld = controller._coordinator_snapshot(frame)
+    assert withheld.agent_ids == (first,)
+    assert tuple(row.site for row in withheld.outlooks) == (first,)
+    assert not hasattr(withheld, "observation_parts")
+    one = site_forecast_inputs(withheld, (first,)).reshape(1, 6, HORIZON)
+    assert np.count_nonzero(one[:, (1, 2, 4, 5)]) == 0
+    assert np.count_nonzero(one[:, 3]) > 0  # The common tariff remains available.
+    assert frame.outlooks[0].policy_values[2][4] == 7.0  # The local actor keeps its own outlook.
+    assert len(frame.outlooks) == 2
+    diagnostics_only = replace(frame, observation_parts=tuple(
+        replace(part, valid=True, use="trace_only") if part.scope == "community" else part
+        for part in frame.observation_parts
+    ))
+    assert controller._coordinator_snapshot(diagnostics_only).agent_ids == ()
+
+
+@pytest.mark.parametrize("kind", ["learned_per_site", "learned_common"])
+def test_coordinator_withdraws_held_curves_after_link_loss(tmp_path, kind):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1", "Building_2"))
+    frame = ForecastInputs(900).snapshot(base, {}, 0)
+    first, second = frame.agent_ids
+    config = agent_config(tmp_path / "controller")
+    config["algorithm"]["hyperparameters"].update(
+        method_variant="V5-Choice-Critic",
+        hierarchy={"signal": kind, "forecast_sharing_sites": []},
+    )
+    controller = TIMARL(config)
+    linked = replace(frame, incentive=(0.1,) * HORIZON)
+    first_signal = controller._signal_snapshot(linked, training=True)
+    assert set(first_signal.incentives_by_site) == {first, second}
+    assert len(controller.manager.decisions) == 0
+    disconnected = replace(linked, clock_seconds=60, observation_parts=tuple(
+        replace(part, valid=False) if part.owner_agent_id == second and part.scope == "community" else part
+        for part in linked.observation_parts
+    ))
+    next_signal = controller._signal_snapshot(disconnected, training=True)
+    assert next_signal.incentives_by_site == {first: first_signal.incentives_by_site[first]}
+    assert next_signal.incentive == ()  # No common signal to fall back to for the disconnected site.
+    assert not controller.manager.decisions
+    returned = controller._signal_snapshot(replace(linked, clock_seconds=900), training=True)
+    assert set(returned.incentives_by_site) == {first, second}
+
+
+def test_coordinator_checkpoint_switch_preserves_the_prepared_site_policy(tmp_path):
+    config = agent_config(tmp_path / "agent")
+    config["algorithm"]["hyperparameters"].update(
+        method_variant="V5-Choice-Critic", hierarchy={"signal": "learned_per_site"}
+    )
+    prepared = TIMARL(config)
+    path = prepared.save_checkpoint(str(tmp_path / "prepared"), 0)
+    coordinator_config = deepcopy(config)
+    coordinator_config["algorithm"]["hyperparameters"]["hierarchy"]["training_phase"] = "coordinator"
+    coordinator = TIMARL(coordinator_config)
+    with pytest.raises(RuntimeError, match="prepared site-policy"):
+        coordinator.on_episode_start(episode=0, training=True)
+    coordinator.load_checkpoint(path)
+    with pytest.raises(RuntimeError, match="prepared site-policy"):
+        coordinator.on_episode_start(episode=0, training=True)
+    prepared._latest_training_metrics["TI_MARL/train_incentivised_updates"] = 1.0
+    prepared._record_site_preparation()
+    coordinator.load_checkpoint(prepared.save_checkpoint(str(tmp_path / "prepared"), 1))
+    with pytest.raises(RuntimeError, match="trained coordinator"):
+        coordinator.on_episode_start(episode=0, training=False)
+    coordinator.on_episode_start(episode=0, training=True)
+    _, base = compile_snapshot(tmp_path / "frame", buildings=("Building_1",))
+    frame = ForecastInputs(900).snapshot(base, {}, 0)
+    coordinator.manager.curves_for(frame, training=True)
+    coordinator.manager.observe_reward(1.0, 900)
+    coordinator.on_episode_end(episode=0, training=True)
+    restored = TIMARL(coordinator_config)
+    restored.load_checkpoint(coordinator.save_checkpoint(str(tmp_path / "manager"), 1))
+    restored.on_episode_start(episode=1, training=False)
+    for key, weight in prepared.actor.state_dict().items():
+        assert torch.equal(restored.actor.state_dict()[key], weight)
+    assert restored.manager.curves_for(frame, training=False) == coordinator.manager.curves_for(
+        replace(frame, clock_seconds=900), training=False
+    )
+
+
 def test_local_virtual_cost_is_incremental_and_manager_settles_real_tariff():
     from types import SimpleNamespace
 
@@ -106,19 +274,132 @@ def test_local_virtual_cost_is_incremental_and_manager_settles_real_tariff():
         "reward_components": {
             "community": {"community_settlement_cost_total": 0.4},
             "per_agent": [
-                {"net_electricity_consumption": 2.0, "battery_throughput": 0},
-                {"net_electricity_consumption": -1.0, "battery_throughput": 0},
+                {"community_grid_import_energy": 2.0, "battery_throughput": 0},
+                {"community_grid_import_energy": 1.0, "battery_throughput": 0},
             ],
         }
     }
     controller._latest_diagnostics = {}
     controller._pending = None
     controller.realised_reward = None
-    current = SimpleNamespace(incentive=(0.05,), agent_ids=("A", "B"))
+    current = SimpleNamespace(incentives_by_site={"A": (0.05,), "B": (-0.02,)}, agent_ids=("A", "B"))
     real, shaping = controller._thesis_rewards(current, [-0.4, 0])
-    assert real == -0.2 and shaping == {"A": -0.05, "B": 0.0}
+    assert real == -0.2 and shaping == {"A": -0.05, "B": 0.01}
     controller.manager.phase = "coordinator"
     assert controller._thesis_rewards(current, [-0.4, 0]) == (real, {})
+
+
+def test_native_settlement_has_priority_and_incentives_bind_by_site():
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
+
+    controller = object.__new__(TIMARL)
+    controller.reward_profile = "settlement_smoke"
+    controller.reward_penalties = None
+    controller.reference_sites = 3
+    controller.manager = SimpleNamespace(phase="local")
+    controller._transition_info = {
+        "reward_components": {
+            "community": {"community_settlement_cost_total": 0.0},
+            "per_agent": [
+                {"community_grid_import_energy": 0.5, "battery_throughput": 0},
+                {"community_grid_import_energy": 0.5, "battery_throughput": 0},
+            ],
+        },
+    }
+    native = SimpleNamespace(
+        time_step=1, topology_mode="static", buildings=[],
+        _community_market_settlement_history=[[
+            {"building": "B", "grid_import_kwh": 1.0, "grid_export_kwh": 0.0, "settled_cost_eur": 0.0},
+            {"building": "A", "grid_import_kwh": 0.0, "grid_export_kwh": 2.0, "settled_cost_eur": -0.2},
+        ]],
+    )
+    controller._transition_info.update(SoftCPSRewardFeedback().transition_info(native, 0, {}))
+    controller._latest_diagnostics = {}
+    controller._pending = controller.realised_reward = None
+    current = SimpleNamespace(
+        incentives_by_site={"A": (0.06,), "B": (0.06,)}, agent_ids=("A", "B"),
+    )
+    real, shaping = controller._thesis_rewards(current, [])
+    assert real == pytest.approx(0.2 / 3)
+    assert shaping == pytest.approx({"A": 0.0, "B": -0.02})
+
+
+def test_common_coordinator_matches_per_site_inputs_and_resolution(tmp_path):
+    _, base = compile_snapshot(tmp_path)
+    snapshot = ForecastInputs(900).snapshot(base, {}, 0)
+    common, per_site = (
+        CommunitySignal(
+            TIMARLHierarchyConfig(signal=kind, training_phase="coordinator").model_dump(),
+            16, "cpu", 22, 0.99,
+        )
+        for kind in ("learned_common", "learned_per_site")
+    )
+    common.network.load_state_dict(per_site.network.state_dict())
+    shared = common.curves_for(snapshot, training=True)
+    per_site.curves_for(snapshot, training=True)
+    assert set(shared) == set(snapshot.agent_ids)
+    assert len(set(shared.values())) == 1
+    assert len(next(iter(shared.values()))) == 96
+    assert common.decisions[0].raw.shape == (96,)
+    assert per_site.decisions[0].raw.shape == (len(snapshot.agent_ids), 96)
+    assert (common.decisions[0].inputs == per_site.decisions[0].inputs).all()
+
+
+def test_export_fallback_uses_rated_solar_at_missing_lead(tmp_path):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook, reservation_envelopes
+    from algorithms.ti_marl.runtime.reservation import SiteReservation
+    from algorithms.ti_marl.runtime.reservation_inputs import PowerLimit, SiteInputs
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible
+    from tests.test_ti_marl_reservation import example
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    export = LocalConstraint("export", site, "export_headroom_kw", upper_bound=3.0)
+    missing = SiteOutlook(site, ((0.0, 0.0),) * 3, ((0, 0),) * 3)
+    frame = replace(ForecastInputs(900).snapshot(base, {}, 0), constraints=(export,), outlooks=(missing,))
+    registry = SimpleNamespace(for_agent=lambda _: SimpleNamespace(
+        constraints={"grid_export": {"max": 3.0}, "pv_generation": {"max": 8.0}},
+    ))
+    bounds = reservation_envelopes(frame, registry, None)["export"]
+    assert bounds == (-5.0, -5.0)
+    car = replace(example().equipment[0], deadline_seconds=1800)
+    limits = (
+        PowerLimit("import", {"A": 1.0}, "import", 7.0, (7.0, 0.0)),
+        PowerLimit("export", {"A": 1.0}, "export", 3.0, bounds, scope="site"),
+    )
+    with pytest.raises(ReservationInfeasible):
+        SiteReservation.plan(SiteInputs((car,), limits), allow_partial_forecast_horizon=False)
+
+
+def test_missing_passive_import_is_uncertified_without_a_declared_bound(tmp_path):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook, reservation_envelopes
+    from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    limits = (LocalConstraint("import", site, "charging_headroom_kw", upper_bound=7.0),)
+    missing = SiteOutlook(site, ((0.0, 0.0),) * 3, ((0, 0),) * 3)
+    frame = replace(
+        ForecastInputs(900).snapshot(base, {}, 0),
+        action_groups=(), constraints=limits, outlooks=(missing,),
+    )
+    declarations = {"grid_import": {"max": 7.0}}
+    registry = SimpleNamespace(for_agent=lambda _: SimpleNamespace(constraints=declarations))
+    frame = replace(frame, reservation_envelopes=reservation_envelopes(frame, registry, None))
+    limit = read_site_inputs(frame, site, 900, 0.05).limits[0]
+    with pytest.raises(ReservationUnavailable, match="passive import"):
+        limit.at(900)
+    declarations["non_controllable_demand"] = {"max": 8.0}
+    assert reservation_envelopes(frame, registry, None)["import"] == (-1.0, -1.0)
 
 
 def test_net_quarter_hour_counts_export_before_setting_peak():
@@ -209,7 +490,8 @@ def test_archive_is_published_only_after_complete_generation(tmp_path):
 
 
 @pytest.mark.parametrize("dt", [15, 60, 900])
-def test_measured_forecast_error_widens_a_calibrated_reservation(tmp_path, dt):
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_measured_forecast_error_is_logged_with_frozen_or_adaptive_reservations(tmp_path, dt, adaptive):
     from types import SimpleNamespace
 
     from algorithms.ti_marl.contracts.models import LocalConstraint
@@ -244,7 +526,8 @@ def test_measured_forecast_error_widens_a_calibrated_reservation(tmp_path, dt):
         calibration_error_kw=[0.1, 0.2],
         calibration_end_seconds=0,
     )
-    feed = ForecastInputs(dt)
+    feed = ForecastInputs(dt, adaptive_reservation_error=adaptive)
+    expected_margin = (3.0, 2.0) if adaptive else (0.5, 0.5)
     for now in range(0, 3 * 900 + 1, dt):
         demand = 4.0
         # Metered values vary within the quarter. Their time average is 4 kW.
@@ -276,14 +559,13 @@ def test_measured_forecast_error_widens_a_calibrated_reservation(tmp_path, dt):
             assert row.residual_block_start_seconds == start
             assert row.prediction_as_of_seconds == start - dt
             assert row.residual_kw == pytest.approx((3.0, -2.0))
-            assert row.calibration_error_kw == pytest.approx((3.0, 2.0))
-            # The new 4 kW forecast with 3 kW uncertainty and zero guaranteed PV.
-            assert reservation_envelopes(snapshot, registry, None)["site_import"][
-                0
-            ] == pytest.approx(5.0)
+            assert row.calibration_error_kw == pytest.approx(expected_margin)
+            assert reservation_envelopes(snapshot, registry, None)["site_import"][0] == pytest.approx(
+                5.0 if adaptive else 8.0
+            )
         elif now == 3 * start:
             assert row.residual_kw == pytest.approx((0.0, 0.0))
-            assert row.calibration_error_kw == pytest.approx((3.0, 2.0))
+            assert row.calibration_error_kw == pytest.approx(expected_margin)
 
 
 def test_no_physical_feedback_from_missing_measurements_or_predictions(tmp_path):
@@ -739,3 +1021,240 @@ def test_programme_envelope_uses_pre_issue_labels_and_widens_after_meter_miss():
     assert model.forecast(record(end + 1), end + 1, -99, 0.1) == after
     first["programme_meter_envelope"]["fit_end"] = end * 900
     assert model.forecast(first, end, None, 0) == ()
+
+
+def test_live_issues_survive_subsequent_observations_and_compose_with_archive(tmp_path):
+    from algorithms.ti_marl.runtime.issued_forecasts import LiveForecasts
+
+    site = "Building_1"
+    path = tmp_path / "issued.jsonl"
+    original = issued(site, received_at_seconds=0)
+    # This tariff-only issue was delayed and arrives after a newer PV update.
+    tariff = issued(site, issued_at_seconds=200, received_at_seconds=600,
+                    non_shiftable_kw=[], solar_kw=[], price_eur_per_kwh=[0.99] * HORIZON)
+    path.write_text("\n".join(map(json.dumps, (tariff, original))))
+    archive = IssuedForecastArchive(path)
+    live = LiveForecasts()
+    solar = issued(site, issued_at_seconds=400, received_at_seconds=500,
+                   price_eur_per_kwh=[], non_shiftable_kw=[], solar_kw=[8.0, None])
+    assert live.at(499, archive, {site: solar})[site]["solar_kw"][0] == 0.0
+    for now in (500, 600, 900):
+        selected = live.at(now, archive, {site: solar} if now == 500 else {})[site]
+        slot = 0
+        assert selected["price_eur_per_kwh"][slot] == (0.99 if now >= 600 else 0.30)
+        assert selected["non_shiftable_kw"][slot] == 2.0
+        assert selected["solar_kw"][slot] == (8.0 if now < 900 else 0.0)
+    # Each newly reset episode owns a fresh live inbox.
+    assert LiveForecasts().at(500, archive, {})[site] == original
+
+
+def test_forecast_encoder_exposes_effective_receipt_age_and_resolution_and_migrates_weights(tmp_path):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    def make_frame(receipt, period):
+        feed = issued(site, issued_at_seconds=0, received_at_seconds=receipt, valid_from_seconds=7200,
+                      interval_seconds=period, price_eur_per_kwh=[0.25] * HORIZON,
+                      published_price=[True] * HORIZON)
+        return ForecastInputs(900).snapshot(base, {site: feed}, 7200)
+
+    frames = [make_frame(receipt, period) for receipt, period in ((0, 900), (7200, 900), (0, 3600))]
+    assert all(f.outlooks[0].policy_values == frames[0].outlooks[0].policy_values for f in frames)
+    encoder = ForecastEncoder(8)
+    with torch.no_grad():
+        encoded = [encoder(f, [site]) for f in frames]
+        assert all(not torch.equal(encoded[0], other) for other in encoded[1:])
+        original = torch.nn.Linear(encoder.legacy_width, 8)
+        encoder.load_state_dict({f"projection.0.{k}": v for k, v in original.state_dict().items()})
+        assert torch.equal(encoder.projection[0].weight[:, :encoder.legacy_width], original.weight)
+        assert not encoder.projection[0].weight[:, encoder.legacy_width:].any()
+        assert all(torch.equal(encoder(f, [site]), encoder(frames[0], [site])) for f in frames[1:])
+    optimizer = torch.optim.Adam(encoder.parameters())
+    moment = torch.ones_like(original.weight)
+    optimizer.state[encoder.projection[0].weight] = {"exp_avg": moment, "exp_avg_sq": moment}
+    encoder.restore_optimizer_columns(optimizer)
+    restored = optimizer.state[encoder.projection[0].weight]["exp_avg"]
+    assert torch.equal(restored[:, :encoder.legacy_width], moment)
+    assert restored.shape == encoder.projection[0].weight.shape
+    assert not restored[:, encoder.legacy_width:].any()
+
+
+@pytest.mark.parametrize("kind", ["live", "archive"])
+def test_published_tariff_survives_new_estimate_until_a_new_publication(tmp_path, kind):
+    from algorithms.ti_marl.runtime.issued_forecasts import LiveForecasts
+
+    site = "Building_1"
+    original = issued(site, received_at_seconds=0, published_price=[True, False],
+                      price_eur_per_kwh=[0.1, 0.16])
+    estimate = issued(site, issued_at_seconds=120, received_at_seconds=130,
+                      price_eur_per_kwh=[0.8] * HORIZON, published_price=[False] * HORIZON,
+                      non_shiftable_kw=[5.0] * HORIZON)
+    corrected = issued(site, issued_at_seconds=200, received_at_seconds=240,
+                       price_eur_per_kwh=[0.12], published_price=[True], solar_kw=[],
+                       non_shiftable_kw=[])
+    rows = (original, estimate, corrected)
+    archive = None
+    if kind == "archive":
+        path = tmp_path / "issued.jsonl"
+        path.write_text("\n".join(map(json.dumps, reversed(rows))))
+        archive = IssuedForecastArchive(path)
+    inbox = LiveForecasts()
+    _, base = compile_snapshot(tmp_path, buildings=(site,))
+    feed = ForecastInputs(900)
+    for now, expected, receipt in ((0, 0.1, 0), (130, 0.1, 0), (240, 0.12, 240)):
+        incoming = {site: next(r for r in rows if r["received_at_seconds"] == now)} if kind == "live" else {}
+        frame = feed.snapshot(base, inbox.at(now, archive, incoming), now)
+        curve = frame.outlooks[0]
+        assert curve.policy_values[0][0] == expected
+        assert curve.policy_quality[0][0] == PUBLISHED
+        assert curve.delivery_timings[curve.delivery_source_ids[0][0] - 1][1] == receipt
+        if now >= 130:
+            assert curve.policy_values[0][1] == 0.8
+            assert curve.policy_quality[0][1] == ESTIMATED
+            assert curve.policy_values[1][0] == 5.0
+
+
+def test_five_minute_deliveries_preserve_energy_and_bound_intraperiod_power(tmp_path):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.forecasts import reservation_envelopes
+
+    site = "Building_1"
+    _, base = compile_snapshot(tmp_path, buildings=(site,))
+    base = replace(base, constraints=tuple(
+        LocalConstraint(side, site, kind) for side, kind in
+        (("import", "charging_headroom_kw"), ("export", "export_headroom_kw"))
+    ))
+    registry = SimpleNamespace(for_agent=lambda _: SimpleNamespace(
+        constraints={"grid_import": {"max": 10.0}, "grid_export": {"max": 10.0}}
+    ))
+    record = issued(site, received_at_seconds=0, interval_seconds=300,
+                    price_eur_per_kwh=[0.1, 0.4, 0.1] * 96, published_price=[True] * 288,
+                    non_shiftable_kw=[0.0, 12.0, 0.0] * 96, solar_kw=[6.0, 0.0, 9.0] * 96)
+    frame = ForecastInputs(100).snapshot(base, {site: record}, 100, error_kw=0.0)
+    row = frame.outlooks[0]
+    assert row.policy_values[1][:2] == pytest.approx((4.5, 4.0))
+    assert row.policy_values[2][:2] == pytest.approx((4.875, 5.0))
+    assert row.policy_values[0][1] == pytest.approx(0.2)
+    assert row.policy_quality[0][1] == PUBLISHED
+    assert row.delivery_timings[row.delivery_source_ids[1][1] - 1][-1] == 300
+    bounds = reservation_envelopes(frame, registry, None)
+    assert bounds["import"][:2] == (-2.0, -2.0)
+    assert bounds["export"][:2] == (1.0, 1.0)
+
+
+def test_partial_quarter_requires_coverage_across_received_revisions(tmp_path):
+    site = "Building_1"
+    _, base = compile_snapshot(tmp_path, buildings=(site,))
+    old = issued(site, issued_at_seconds=0, received_at_seconds=0, interval_seconds=900,
+                 non_shiftable_kw=[6.0]*HORIZON, published_price=[True]*HORIZON)
+    new = issued(site, issued_at_seconds=60, received_at_seconds=75, interval_seconds=300,
+                 price_eur_per_kwh=[0.9, 0.6, 0.9] * 96, published_price=[False, True, False] * 96,
+                 non_shiftable_kw=[0.0, None, 12.0]*96, solar_kw=[])
+    partial = ForecastInputs(75).snapshot(base, {site: new}, 75).outlooks[0]
+    assert partial.policy_quality[1][1] == 0
+    assert partial.delivery_source_ids[1][1] == 0
+    path = tmp_path / "issued.jsonl"
+    path.write_text("\n".join(map(json.dumps, [old, new])))
+    archive = IssuedForecastArchive(path)
+    for now in (74, 75):
+        row = ForecastInputs(75).snapshot(base, archive.at(now), now).outlooks[0]
+        if now == 74:
+            assert row.policy_values[1][1] == 6 and row.policy_values[0][1] == 0.1
+        else:
+            assert row.policy_values[1][1] == pytest.approx((0+6+12)/3)
+            assert row.physical_max_kw[0][1] == 12
+            assert row.policy_values[0][1] == pytest.approx((0.1+0.6+0.1)/3)
+            assert row.policy_quality[0][1] == PUBLISHED
+
+
+def test_calendar_reuses_unchanged_archive_index_and_resets_live_receipts(tmp_path):
+    import os
+    from types import SimpleNamespace
+
+    from tests.test_ti_marl_policy_runtime import attach_agent
+
+    site = "Building_1"
+    first, other = tmp_path / "first.jsonl", tmp_path / "other.jsonl"
+    row = issued(site, received_at_seconds=0)
+    first.write_text(json.dumps(row) + "\n")
+    other.write_text(json.dumps(row) + "\n")
+    cfg = agent_config(tmp_path / "agent")
+    cfg["algorithm"]["hyperparameters"].update(method_variant="V5-Choice-Critic", issued_forecasts_path=str(first))
+    agent = TIMARL(cfg)
+
+    def episode(index, path):
+        def attach(**bindings):
+            bindings["metadata"]["community_episode"] = {
+                "calendar_episode": index, "issued_forecasts_path": str(path), "dataset_path": "",
+            }
+            agent.attach_environment(**bindings)
+        attach_agent(SimpleNamespace(attach_environment=attach), (site,))
+        agent.on_episode_start(episode=index, training=False)
+        return agent.archive.timelines
+
+    initial = agent.archive.timelines
+    assert episode(0, first) is initial
+    live = issued(site, issued_at_seconds=1, received_at_seconds=1, solar_kw=[8.0] * HORIZON)
+    assert agent.forecasts.live.at(1, agent.archive, {site: live})[site]["solar_kw"][0] == 8
+    episode(1, other)
+    assert episode(2, first) is initial
+    assert agent.forecasts.live.at(1, agent.archive, {})[site]["solar_kw"][0] == 0
+
+    # Atomic replacement can preserve both the file size and modification time.
+    revised = issued(site, received_at_seconds=0, solar_kw=[5.0] * HORIZON)
+    replacement = tmp_path / "replacement.jsonl"
+    replacement.write_text(json.dumps(revised) + "\n")
+    assert replacement.stat().st_size == first.stat().st_size
+    stamp = first.stat()
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(first)
+    replaced = episode(3, first)
+    assert replaced is not initial and agent.archive.at(1)[site]["solar_kw"][0] == 5
+
+    with first.open("a") as out:
+        out.write(json.dumps(live) + "\n")
+    assert episode(4, first) is not replaced
+    assert agent.archive.at(1)[site]["solar_kw"][0] == 8
+
+
+@pytest.mark.parametrize("rewrites", [1, 2])
+def test_archive_reorders_lines_in_place_during_selection(tmp_path, monkeypatch, rewrites):
+    path = tmp_path / "changing.jsonl"
+    rows = [issued("A"), issued("B")]
+
+    def write_rows():
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    write_rows()
+    archive = IssuedForecastArchive(path)
+    index = archive._ensure_index
+    remaining = rewrites
+
+    def rewrite_after_index(source):
+        nonlocal remaining
+        index(source)
+        if remaining:
+            remaining -= 1
+            rows.reverse()
+            write_rows()
+
+    monkeypatch.setattr(archive, "_ensure_index", rewrite_after_index)
+    if rewrites == 2:
+        with pytest.raises(ValueError, match="changed repeatedly"):
+            archive.at(10)
+    selected = archive.at(10)
+    assert {site: row["site"] for site, row in selected.items()} == {"A": "A", "B": "B"}
+
+
+def test_cached_record_detects_value_change_with_identical_filesystem_timestamps(tmp_path, monkeypatch):
+    path = tmp_path / "issued.jsonl"
+    row = issued("A", solar_kw=[2.0] * HORIZON)
+    path.write_text(json.dumps(row))
+    archive = IssuedForecastArchive(path)
+    assert archive.at(10)["A"]["solar_kw"][0] == 2.0
+    version = archive.file_version
+    monkeypatch.setattr(archive, "_version", lambda source: version)
+    row["solar_kw"][0] = 3.0
+    path.write_text(json.dumps(row))
+    assert archive.at(10)["A"]["solar_kw"][0] == 3.0

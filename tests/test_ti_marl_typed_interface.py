@@ -25,6 +25,25 @@ def _write(path: Path, payload) -> Path:
     return path
 
 
+def test_demand_response_request_uses_typed_community_service_fields():
+    from algorithms.ti_marl.contracts.profile_registry import CapabilityProfileRegistry, channel_for
+
+    profiles = CapabilityProfileRegistry()
+    for field, unit in (
+        ("dr_active", "boolean"),
+        ("dr_target_power_kw", "kW"),
+        ("dr_activation_price_eur_per_kwh", "EUR/kWh"),
+    ):
+        channel = channel_for("district", field)
+        assert channel == "service"
+        defaults = profiles.observation_defaults(
+            sensor_type="community_aggregate_service", channel=channel,
+            observation=field, scope="community", unit=None,
+        )
+        assert defaults["semantic_type"] == "community_signal"
+        assert defaults["unit"] == unit and defaults["policy_input"]
+
+
 def test_per_agent_interface_is_human_readable_and_compiles(tmp_path):
     directory = write_typed_interfaces(tmp_path / "interfaces", ("Building_1", "Building_2"))
     definition = TypedAgentInterface.load(directory / "Building_1.yaml")
@@ -198,6 +217,82 @@ def test_generator_preserves_charger_minimum_and_maximum_power_bounds():
 
     assert actions["charge"]["parameter"]["bounds"] == [1.4, 11.0]
     assert actions["discharge"]["parameter"]["bounds"] == [0.8, 7.2]
+
+
+def test_generator_uses_joining_sites_own_inventory_limits_and_bindings():
+    from scripts.generate_typed_interfaces import generate_simulator_bindings
+
+    def building(import_kw, charger, charge_kw):
+        return {
+            "electrical_service": {"mode": "single_phase", "limits": {"total": {"import_kw": import_kw}}},
+            "chargers": {charger: {"attributes": {"max_charging_power": charge_kw}}},
+        }
+
+    schema = {"buildings": {
+        "Building_1": building(13.8, "charger_1", 11.0),
+        "Building_9": building(4.0, "wallbox", 3.0),
+    }}
+    specs = entity_specs(("Building_1",))
+    payload = entity_payload(("Building_1",))
+    interfaces, _ = generate(specs, payload, schema)
+    joining = interfaces["Building_9"]
+    assert joining["constraints"]["grid_import"]["max"] == 4.0
+    assert set(joining["actuators"]) == {"charger_1"}
+    assert joining["actuators"]["charger_1"]["actions"]["charge"]["parameter"]["bounds"] == [0, 3.0]
+    bindings = generate_simulator_bindings(specs, payload, interfaces, schema=schema)
+    assert bindings["agents"]["Building_9"]["actuators"]["charger_1"]["entity_id"] == "Building_9/wallbox"
+
+
+def test_generator_reuses_a_returning_charger_and_keeps_a_clones_wiring():
+    from scripts.generate_typed_interfaces import augment_dynamic_assets, generate_simulator_bindings
+
+    sites = ("Building_1", "Building_2")
+    source, receiving = sites
+    topology = {"mode": "three_phase"}
+    schema = {
+        "buildings": {
+            source: {
+                "electrical_service": topology,
+                "chargers": {"charger_1": {"attributes": {
+                    "phase_connection": "L2", "max_charging_power": 7.0,
+                }}},
+            },
+            receiving: {"electrical_service": topology},
+        },
+        "topology_events": [
+            {"operation": "remove_asset", "target_member_id": source, "target_asset_type": "charger", "target_asset_id": "charger_1"},
+            {"operation": "add_asset", "target_member_id": source, "target_asset_type": "charger", "target_asset_id": "charger_1"},
+            {"operation": "add_asset", "target_member_id": receiving, "target_asset_type": "charger",
+             "target_asset_id": "wallbox", "source_member_id": source, "source_asset_id": "charger_1",
+             "overrides": {"max_charging_power": 11.0}},
+        ],
+    }
+    specs, payload = entity_specs(sites), entity_payload(sites)
+    interfaces, _ = generate(specs, payload, schema)
+    additional = augment_dynamic_assets(interfaces, schema, specs)
+    bindings = generate_simulator_bindings(specs, payload, interfaces, additional, schema=schema)
+    assert set(bindings["agents"][source]["actuators"]) == {"battery_1", "charger_1", "deferrable_1"}
+    assert bindings["agents"][receiving]["actuators"]["charger_1"]["entity_id"] == f"{receiving}/wallbox"
+    assert interfaces[receiving]["actuators"]["charger_1"]["phase_weights"] == {"L1": 0.0, "L2": 1.0, "L3": 0.0}
+    action = interfaces[receiving]["actuators"]["charger_1"]["actions"]["charge"]
+    assert action["parameter"]["bounds"] == [0.0, 11.0]
+
+
+def test_phase_limit_aliases_are_canonical_in_generated_and_authored_interfaces(tmp_path):
+    from scripts.generate_typed_interfaces import _building_constraints
+
+    site = "Building_1"
+    schema = {"buildings": {site: {"electrical_service": {
+        "mode": "three_phase",
+        "limits": {"per_phase": {"l2": {"import_kw": 1.0}, "phase_3": {"export_kw": 2.0}}},
+    }}}}
+    constraints = _building_constraints(schema, site)
+    assert constraints["phase_import"]["max"] == {"L2": 1.0}
+    assert constraints["phase_export"]["max"] == {"L3": 2.0}
+    payload = typed_interface_payload(site)
+    payload["constraints"]["phase_import"] = {"unit": "kW", "max": {"phase_2": 1.0}}
+    parsed = TypedAgentInterface.load(_write(tmp_path / f"{site}.yaml", payload))
+    assert parsed.constraints["phase_import"]["max"] == {"L2": 1.0}
 
 
 def test_public_yaml_contains_no_simulator_contract_section(tmp_path):
