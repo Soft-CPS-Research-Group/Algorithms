@@ -277,13 +277,15 @@ class RequestedActionAudit:
         self.episode = episode
         self.layout = None
         self.periods = defaultdict(Counter)
-        self.independent = controller.config["pipeline"][0]["algorithm"] in {
+        algorithm = controller.config["pipeline"][0]["algorithm"]
+        self.independent = algorithm in {
             "MAT",
             "ThesisMAPPO",
             "PaddedMAPPO",
             "ThesisMADDPG",
             "ThesisMATD3",
         }
+        self.has_decision_frame = self.independent or algorithm == "ConstructorPriceRule"
         self.seconds = float(controller.env.seconds_per_time_step)
         self.live = {}
         stream = "evaluation" if deterministic else "training"
@@ -373,7 +375,7 @@ class RequestedActionAudit:
         proposal = original() if callable(original) else raw
         if proposal is None:
             proposal = [None] * len(self.view.codec.building_names)
-        frame = getattr(controller.model, "frame", None) if self.independent else None
+        frame = getattr(controller.model, "frame", None) if self.has_decision_frame else None
         frame = frame if isinstance(frame, dict) else {}
         uncovered = set(frame.get("uncovered", ()))
         buildings = {b.name: b for b in controller.env.buildings}
@@ -382,6 +384,9 @@ class RequestedActionAudit:
             str(event.get("target_id"))
             for event in health.get("asset_availability", ())
             if event.get("availability") == "UNAVAILABLE"
+        }
+        interventions = {
+            b.agent_id: b.interventions for b in frame.get("bundles", ()) if b.interventions
         }
         checks = {}
         self.live = {}
@@ -441,6 +446,7 @@ class RequestedActionAudit:
                 "requested": actions,
                 "changed_by_controller": changed,
                 "reconciliation": reconciliation,
+                "controller_interventions": interventions.get(site, ()),
                 "clipped_by_wrapper": actions != before_clip,
                 "grid_outage": bool(building.power_outage),
                 "disturbed_assets": sorted(

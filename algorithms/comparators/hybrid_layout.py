@@ -1,14 +1,36 @@
 """Fixed inventory rows, their mixed action masks and the shared reconciliation."""
 
-import math
 from dataclasses import dataclass
 
 import numpy as np
 
 from algorithms.comparators.constructor import MODES
+from algorithms.comparators.observation_features import (
+    EMPTY_READING,
+    FORECAST_WIDTH,
+    READING_WIDTH,
+    reading_features,
+)
 from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
 
-KINDS = tuple(sorted(MODES))
+OUTLOOK_WIDTH = 3 * 96 * FORECAST_WIDTH + 4
+# Closed ports and unconfirmed commands remain observable even for idle equipment.
+GROUP_WIDTH = 8
+
+
+def group_features(group):
+    if group is None:
+        return (0.0,) * GROUP_WIDTH
+    available = {port.mode for port in group.ports if port.valid}
+    modes = MODES[group.group_type]
+    return (
+        1.0,
+        float(group.enabled),
+        float(group.output_unconfirmed),
+        float(group.forced_mode is not None),
+        float(group.degraded_mode is not None),
+        *(float(i < len(modes) and modes[i] in available) for i in range(3)),
+    )
 
 
 @dataclass(frozen=True)
@@ -55,7 +77,11 @@ class InventoryLayout:
 
     def _set_dimensions(self):
         self.action_slots = max(1, max(map(len, self.slots.values())))
-        self.input_size = max(map(len, self.features.values())) * 2 + 3 * 96 * 2
+        self.input_size = (
+            max(map(len, self.features.values())) * READING_WIDTH
+            + self.action_slots * GROUP_WIDTH
+            + OUTLOOK_WIDTH
+        )
         self.signature = tuple(
             (site, tuple((s.group_id, s.kind) for s in self.slots[site]), self.features[site])
             for site in self.sites
@@ -92,30 +118,44 @@ class InventoryLayout:
         for i, site in enumerate(self.sites):
             values = readings(snapshot, site)
             for j, key in enumerate(self.features[site]):
-                result[i, 2 * j : 2 * j + 2] = values.get(key, (0, 0))
-            result[i, -576:] = outlook_vector(curves.get(site))
+                start = READING_WIDTH * j
+                result[i, start : start + READING_WIDTH] = values.get(key, EMPTY_READING)
+            groups = {g.group_id: g for g in snapshot.groups_for(site)}
+            start = self.input_size - OUTLOOK_WIDTH - self.action_slots * GROUP_WIDTH
+            for slot in self.slots[site]:
+                result[i, start : start + GROUP_WIDTH] = group_features(groups.get(slot.group_id))
+                start += GROUP_WIDTH
+            result[i, -OUTLOOK_WIDTH:] = outlook_vector(
+                curves.get(site), getattr(snapshot, "clock_seconds", 0.0)
+            )
         return result
 
 
 def readings(snapshot, site):
     result = {}
     for part in snapshot.parts_for(site):
-        if part.policy_input and part.valid:
-            for i, value in enumerate(part.values):
-                if math.isfinite(value):
-                    key = part.sensor_id, part.channel_id, part.observation_id, i
-                    result[key] = math.copysign(math.log1p(abs(value)), value), 1.0
+        if part.policy_input:
+            for i in range(len(part.values)):
+                key = part.sensor_id, part.channel_id, part.observation_id, i
+                result[key] = reading_features(part, i)
     return result
 
 
-def outlook_vector(curve):
-    result = np.zeros((3, 96, 2), dtype=np.float32)
-    if curve is not None:
-        values = np.asarray(curve.values, dtype=float)[:, :96]
-        valid = (np.asarray(curve.quality)[:, :96] > 0) & np.isfinite(values)
-        result[:, : values.shape[1], 0] = np.where(valid, np.arcsinh(values), 0.0)
-        result[:, : values.shape[1], 1] = valid
-    return result.reshape(-1)
+def outlook_vector(curve, clock_seconds):
+    result = np.zeros(OUTLOOK_WIDTH, dtype=np.float32)
+    if curve is None:
+        return result
+    readings = result[:-4].reshape(3, 96, FORECAST_WIDTH)
+    values = np.asarray(curve.values, dtype=float)[:, :96]
+    quality = np.asarray(curve.quality)[:, :96]
+    valid = (quality > 0) & np.isfinite(values)
+    readings[:, : values.shape[1], 0] = np.where(valid, np.arcsinh(values), 0.0)
+    readings[:, : values.shape[1], 1] = np.where(valid, quality, 0)
+    for i, stamp in enumerate((curve.issued_at_seconds, curve.received_at_seconds)):
+        if stamp is not None:
+            result[-4 + 2 * i] = np.log1p(max(clock_seconds - stamp, 0.0))
+            result[-3 + 2 * i] = 1.0
+    return result
 
 
 def inventory_masks(domains, sites, slots, width):
@@ -181,11 +221,14 @@ class PaddedInventory:
         self.spec = {kind: tuple(sorted(keys)) for kind, keys in fields.items()}
         self.action_slots = sum(self.counts.values())
         self.input_size = (
-            2 * len(self.spec["site"])
+            READING_WIDTH * len(self.spec["site"])
             + 1
-            + 2 * len(self.spec["pv"])
-            + sum(n * (1 + 2 * len(self.spec[kind])) for kind, n in self.counts.items())
-            + 576
+            + READING_WIDTH * len(self.spec["pv"])
+            + sum(
+                n * (GROUP_WIDTH + READING_WIDTH * len(self.spec[kind]))
+                for kind, n in self.counts.items()
+            )
+            + OUTLOOK_WIDTH
         )
         self.signature = tuple(self.counts.items()), tuple(self.spec.items())
 
@@ -216,7 +259,7 @@ class PaddedInventory:
             }
             observed = {"site": {}, "pv": {}}
             for part in snapshot.parts_for(site):
-                if not part.policy_input or not part.valid:
+                if not part.policy_input:
                     continue
                 if len(part.values) != 1:
                     raise ValueError(
@@ -229,22 +272,17 @@ class PaddedInventory:
                 else:
                     kind = by_module.get(part.sensor_id, "site")
                 key = self.field_key(kind, part.sensor_id, part.channel_id, part.observation_id)
-                value = part.values[0]
-                if math.isfinite(value):
-                    pool = (
-                        observed[kind]
-                        if kind in {"site", "pv"}
-                        else observed.setdefault(part.sensor_id, {})
-                    )
-                    normalised = (
-                        value if part.normalisation in {"none", "identity"} else np.arcsinh(value)
-                    )
-                    pool[key] = (normalised, 1.0)
+                pool = (
+                    observed[kind]
+                    if kind in {"site", "pv"}
+                    else observed.setdefault(part.sensor_id, {})
+                )
+                pool[key] = reading_features(part)
             row = []
 
             def append(names, source):
                 for name in names:
-                    row.extend(source.get(name, (0.0, 0.0)))
+                    row.extend(source.get(name, EMPTY_READING))
 
             append(self.spec["site"], observed["site"])
             row.append(float(bool(panels)))
@@ -254,12 +292,12 @@ class PaddedInventory:
                 ranked = sorted(groups[kind], key=lambda key: orders(site, kind, key))
                 for j in range(count):
                     group = groups[kind][ranked[j]] if j < len(ranked) else None
-                    row.append(float(group is not None))
+                    row.extend(group_features(group))
                     append(
                         self.spec[kind], {} if group is None else observed.get(group.module_id, {})
                     )
                     allocated.append(None if group is None else Slot(group.group_id, kind))
-            row.extend(outlook_vector(curves.get(site)))
+            row.extend(outlook_vector(curves.get(site), getattr(snapshot, "clock_seconds", 0.0)))
             sites.append(site)
             rows.append(row)
             slots[site] = tuple(allocated)

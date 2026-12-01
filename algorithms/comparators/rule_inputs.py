@@ -11,9 +11,8 @@ from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED
 
 
 class RuleInputs:
-    def __init__(self, rule, *, shared=False):
+    def __init__(self, rule):
         self.rule = rule
-        self.shared = shared
 
     def attach(self, **kwargs):
         self.rule.attach_environment(**kwargs)
@@ -30,8 +29,6 @@ class RuleInputs:
 
     def column_names(self):
         channels = ["price", "pv", "net"]
-        if self.shared:
-            channels += ["community_net", "community_pv"]
         return tuple(
             f"forecast_{channel}_next_{quarter * 15}m"
             for channel in channels
@@ -53,13 +50,6 @@ class RuleInputs:
     def observations(self, snapshot, raw):
         issued = {c.site: self.curves(c) for c in snapshot.outlooks}
         absent = self.curves(None)
-        if self.shared:
-            enabled = snapshot.agent_ids
-            shared = (
-                np.sum([issued.get(site, absent)[1:] for site in enabled], axis=0)
-                if enabled
-                else np.full((2, 95), np.nan)
-            )
         rows = []
         missing = {}
         for fault in snapshot.fault_evidence:
@@ -77,12 +67,36 @@ class RuleInputs:
         for site, row, index in zip(self.names, raw, self.rule._obs_index, strict=True):
             price, load, pv = issued.get(site, absent)
             features = [price, pv, load - pv]
-            if self.shared:
-                features.extend((shared[0] - shared[1], shared[1]))
             augmented = np.concatenate((row, *features))
             for key in missing.get(site, ()):
                 if key in index:
                     augmented[index[key]] = np.nan
+            # Rebuild programme urgency from the announced window and site clock.
+            now = snapshot.clock_seconds / (3600 * self.rule.step_hours)
+            for prefix in self.rule._deferrable_observation_prefixes(index):
+
+                def field(key):
+                    return self.rule._get_deferrable_value(
+                        augmented, index, prefix, key, default=np.nan
+                    )
+
+                first, last = field("earliest_start_time_step"), field("latest_start_time_step")
+                slack = max(last - now, 0) if np.isfinite(last) and last >= 0 else np.nan
+                ratio = np.clip(slack / max(last - first, 1), 0, 1) if first >= 0 else np.nan
+                for field_name, measured in (
+                    ("slack_steps", slack),
+                    ("slack_ratio", ratio),
+                    ("urgency_ratio", 1 - ratio),
+                    ("hours_until_latest_start", slack * self.rule.step_hours),
+                    (
+                        "hours_until_deadline",
+                        (field("deadline_time_step") - now) * self.rule.step_hours,
+                    ),
+                    ("must_start_now", float(slack == 0)),
+                ):
+                    for key in (f"{prefix}::{field_name}", f"{prefix}_{field_name}"):
+                        if key in index:
+                            augmented[index[key]] = measured
             rows.append(augmented)
         return rows
 
@@ -108,7 +122,7 @@ class ThesisRBC(ComparatorInterface):
                 },
             }
         )
-        self.rule_inputs = RuleInputs(self.rule, shared=shared)
+        self.rule_inputs = RuleInputs(self.rule)
 
     def attach_environment(self, **kwargs):
         super().attach_environment(**kwargs)

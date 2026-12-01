@@ -10,7 +10,13 @@ from algorithms.ti_marl.operational import OperatingControl
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
 from algorithms.ti_marl.runtime.forecasts import ForecastInputs, IssuedForecastArchive
 from algorithms.ti_marl.runtime.reservation import SiteReservation, group_order_for
-from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor, _profiles
+from algorithms.ti_marl.runtime.reservation_inputs import (
+    Equipment,
+    PowerMode,
+    _parts_by_sensor,
+    _profiles,
+)
+from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
 
 
 def policy_meter_values(snapshot, site):
@@ -37,12 +43,23 @@ class IndividualDomain:
         obs = _parts_by_sensor(snapshot, site)
         self.group_order = group_order_for(snapshot, site, seed)
         self.dt = seconds
-        self.units = {
-            g.group_id: _profiles(g, obs.get(g.module_id, {}), seconds, tolerance, [])
-            for g in snapshot.groups_for(site)
-        }
+        self.units = {}
+        unavailable = {}
+        for group in snapshot.groups_for(site):
+            try:
+                unit = _profiles(group, obs.get(group.module_id, {}), seconds, tolerance, [])
+            except ReservationUnavailable as exc:
+                # A missing equipment reading precludes a new discretionary command.
+                # Physical output and running jobs remain the simulator's responsibility.
+                unit = Equipment(group.group_id, (PowerMode("IDLE", 0, 0.0, 0.0, 0.0),))
+                unavailable[group.group_id] = str(exc)
+            self.units[group.group_id] = unit
         self.modes = {key: {m.name: m for m in unit.modes} for key, unit in self.units.items()}
-        self.diagnostics = {"verified": False, "reconciled": False}
+        self.diagnostics = {
+            "verified": False,
+            "reconciled": False,
+            "unavailable_inputs": unavailable,
+        }
 
     def equipment_modes(self, key):
         options = []
@@ -59,13 +76,57 @@ class IndividualDomain:
         return bundle
 
 
+class ComparatorCompiler(TypedInterfaceCompiler):
+    """Compile the operating view of §7.7 with only announced disturbances."""
+
+    def compile(self, payload):
+        meta = payload.get("meta", {})
+        status = meta.get("runtime_status", {})
+
+        # SoftCPS exposes an event ledger to auditors. The same perturbed
+        # reading must reach the policy without diagnosing a stuck meter,
+        # clipped sensor, measurement noise, forecast bias or schedule error.
+        def announced(record, domain):
+            mode = record.get("fault_mode")
+            if mode is None:
+                return True  # A measured connection/quality flag has no simulator event cause.
+            mode = str(mode).lower()
+            return (
+                mode in {"missing", "unavailable", "outage", "power_outage", "grid_outage"}
+                or domain == "ACTUATOR_CHANNEL"
+                and mode in {"dropout", "delay", "stuck"}
+            )
+
+        filtered = dict(status)
+        collections = {
+            "active_events": None,
+            "asset_connections": "ASSET_CONNECTION",
+            "asset_availability": "ASSET_AVAILABILITY",
+            "sensor_channels": "SENSOR_CHANNEL",
+            "actuator_channels": "ACTUATOR_CHANNEL",
+            "communication_links": "COMMUNICATION_LINK",
+            "value_quality": "VALUE_QUALITY",
+        }
+        active = {r.get("event_id"): r for r in status.get("active_events", ())}
+        for collection, domain in collections.items():
+            kept = []
+            for row in status.get(collection, ()) or ():
+                event_id = row.get("event_id") or next(iter(row.get("event_ids") or ()), None)
+                event = active.get(event_id, {})
+                metadata = {**event, **row}
+                if announced(metadata, metadata.get("event_domain", domain)):
+                    kept.append(row)
+            filtered[collection] = kept
+        return super().compile({**payload, "meta": {**meta, "runtime_status": filtered}})
+
+
 class ComparatorView:
     """Decision-time observations and reservations shared by actors and the passive audit."""
 
     def __init__(self, settings):
         self.settings = settings
         self._attachment = None
-        self.compiler = TypedInterfaceCompiler(
+        self.compiler = ComparatorCompiler(
             contract_version="ti_marl_v1",
             typed_interfaces_dir=settings.typed_interfaces_dir,
             simulator_bindings_path=settings.simulator_bindings_path,
@@ -99,7 +160,7 @@ class ComparatorView:
         )
         if self.forecasts is None or self.forecasts.step_seconds != seconds:
             self.forecasts = ForecastInputs(
-                seconds, metered_export_reserve=self.metered_export_reserve
+                seconds, metered_export_reserve=self.metered_export_reserve, frozen_calibration=True
             )
 
     def snapshot_topology_state(self):
@@ -118,7 +179,9 @@ class ComparatorView:
         self.next_snapshot = self.following = None
         if self.forecasts is not None:
             self.forecasts = ForecastInputs(
-                self.forecasts.step_seconds, metered_export_reserve=self.metered_export_reserve
+                self.forecasts.step_seconds,
+                metered_export_reserve=self.metered_export_reserve,
+                frozen_calibration=True,
             )
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
@@ -143,6 +206,29 @@ class ComparatorView:
                     f"reference_sites must match the initial active population ({population})"
                 )
             self.initial_population = population
+
+    def reconcile_site(self, bundle):
+        try:
+            domain = self.reservation(bundle.agent_id)
+        except ReservationUnavailable as exc:
+            return self.isolate_site(bundle.agent_id, exc)
+        try:
+            return domain.reconcile(bundle)
+        except ReservationUnavailable as exc:
+            try:
+                return domain.verified_fallback(bundle.agent_id, cause=exc)
+            except ReservationUnavailable:
+                return self.isolate_site(bundle.agent_id, exc)
+
+    def isolate_site(self, site, reason):
+        """Suppress new discretionary commands when the local domain cannot be certified."""
+        from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
+
+        decisions = tuple(
+            ActionDecision(group.group_id, "IDLE", 0.0, 0)
+            for group in self.snapshot.groups_for(site)
+        )
+        return LocalActionBundle(site, decisions, ({"reason": str(reason), "verified": False},))
 
     def reservation(self, agent_id):
         return SiteReservation.from_snapshot(

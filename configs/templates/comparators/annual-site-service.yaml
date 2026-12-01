@@ -1,0 +1,52 @@
+# Mount the generated Stage 4 community and keep the full 2025 calendar.
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: Chapter 7 comparators
+  run_name: annual-site-service
+job:
+  profile: evaluate
+tracking:
+  action_audit:
+    typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
+    simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+  mlflow_enabled: false
+simulator:
+  dataset_name: stage4_limits_l3_tight
+  dataset_path: ./datasets/thesis/stage4_limits_l3_tight/schema.json
+  interface: entity
+  topology_mode: static
+  central_agent: false
+  random_seed: 22
+  building_ids: null
+  reward_function: RewardFunction
+  community_market:
+    enabled: true
+    local_price_ratio_to_grid_import: 0.8
+    grid_export_price: 0
+  simulation_start_time_step: 0
+  simulation_end_time_step: 35040
+  episode_time_steps: 35041
+  terminal_observation_padding: true
+  export:
+    profile: final
+    mode: end
+    include_business_as_usual: false
+training:
+  episodes: 0
+  seed: 22
+  steps_between_training_updates: 1
+evaluation:
+  episodes: 1
+pipeline:
+- algorithm: MILP
+  count: 1
+  hyperparameters:
+    forecast: annual_site_service
+    restricted_sites_file: events/restricted_limits.csv
+    time_limit_seconds: 3600
+    mip_relative_gap: 0.0
+outputs:
+  model_artifacts: bundle
+bundle:
+  require_deployable: false

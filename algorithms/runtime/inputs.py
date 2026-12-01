@@ -18,7 +18,14 @@ import pandas as pd
 from algorithms.configuration.assets import configuration_asset
 from algorithms.runtime.atomic import atomic_json, file_hash
 
-TIME_SERIES = {"energy_simulation", "weather", "pricing", "carbon_intensity", "charger_simulation"}
+TIME_SERIES = {
+    "energy_simulation",
+    "weather",
+    "pricing",
+    "carbon_intensity",
+    "charger_simulation",
+    "available_grid_power",
+}
 FILE_KEYS = TIME_SERIES | {
     "filename",
     "parameters_filename",
@@ -74,7 +81,7 @@ def references(value, prefix=""):
             yield from references(child, f"{prefix}[{index}]")
 
 
-def validate_table(path, *, required_end=None, seconds=3600, contract=None):
+def validate_table(path, *, required_end=None, seconds=3600, contract=None, clock_table=False):
     contract = contract or {}
     if path.suffix.lower() == ".csv":
         with path.open(newline="", encoding="utf-8-sig") as handle:
@@ -128,9 +135,10 @@ def validate_table(path, *, required_end=None, seconds=3600, contract=None):
     calendar = {"kind": "indexed", "timezone": None, "absolute_dates": "not_declared"}
     column = contract.get("timestamp_column")
     if column is None:
-        column = next(
-            (name for name in ("timestamp", "datetime", "date_time") if name in columns), None
-        )
+        candidates = ("timestamp", "datetime", "date_time")
+        if clock_table:
+            candidates = ("timestamp_utc", *candidates)
+        column = next((name for name in candidates if name in columns), None)
     if column:
         if column not in columns:
             raise ValueError(f"Missing timestamp column {column} in {path}")
@@ -144,6 +152,7 @@ def validate_table(path, *, required_end=None, seconds=3600, contract=None):
             raise ValueError(f"Timestamp gaps or resolution mismatch in {path}")
         calendar = {
             "kind": "timestamp",
+            "column": column,
             "timezone": timezone,
             "start": str(dates.iloc[0]),
             "end": str(dates.iloc[-1]),
@@ -175,6 +184,7 @@ def validated_agent_assets(config):
         "issued_forecasts_path",
         "samples_path",
         "archive_path",
+        "archive_sources_path",
         "validation_archive_path",
         "training_tariffs_path",
         "bau_result_path",
@@ -186,7 +196,7 @@ def validated_agent_assets(config):
                 if key in asset_keys and isinstance(child, str) and child:
                     path = (
                         configuration_asset(child)
-                        if key == "tokenizer_config_path"
+                        if key in {"tokenizer_config_path", "archive_sources_path"}
                         else Path(child)
                     )
                     yield f"{label}.{key}", path.expanduser().resolve()
@@ -200,10 +210,10 @@ def validated_agent_assets(config):
     for index, stage in enumerate(config.get("pipeline", [])):
         parameters = stage.get("hyperparameters") or {}
         ignored = set()
-        if stage.get("algorithm") == "GNNDT" and parameters.get("phase") != "fit":
-            ignored.update(("archive_path", "validation_archive_path"))
-        if stage.get("algorithm") == "PASPO" and parameters.get("phase") != "train":
-            ignored.add("samples_path")
+        if stage.get("algorithm") == "GNNDT" and parameters.get("phase") == "evaluate":
+            ignored.update(("archive_path", "validation_archive_path", "archive_sources_path"))
+        if stage.get("algorithm") == "PASPO" and parameters.get("phase") == "evaluate":
+            ignored.update(("samples_path", "archive_sources_path"))
         for label, path in agent_assets(stage, f"pipeline[{index}]"):
             if label.rsplit(".", 1)[-1] not in ignored:
                 assets.append((label, path))
@@ -216,6 +226,7 @@ def validated_agent_assets(config):
         "simulator_bindings_path",
         "samples_path",
         "archive_path",
+        "archive_sources_path",
         "validation_archive_path",
         "training_tariffs_path",
         "bau_result_path",
@@ -235,6 +246,22 @@ def validated_agent_assets(config):
         detail = "\n".join(f"  {label}: {path}" for path, label in missing.items())
         raise FileNotFoundError(f"Missing agent input mounts:\n{detail}")
     return assets
+
+
+def dataset_digest(inputs):
+    # Stable across mounts, episode windows, teachers and algorithms. Includes the source
+    # schema and actual CSV/parquet bytes for every simulator data dependency.
+    files = sorted(
+        (ref, item["sha256"])
+        for item in inputs["files"]
+        for ref in item["references"]
+        if not ref.startswith(("pipeline[", "evaluation.", "tracking."))
+    )
+    if not any(ref == "simulator.dataset_path" for ref, _ in files):
+        raise ValueError("A local simulator dataset and its input integrity report are required")
+    return hashlib.sha256(
+        json.dumps(files, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
 
 
 def validate_inputs(config, schema):
@@ -296,6 +323,7 @@ def validate_inputs(config, schema):
                 record["table"] = validate_table(
                     path,
                     required_end=required_end,
+                    clock_table=kind in TIME_SERIES or kind == "calendar_file",
                     seconds=seconds,
                     contract=contracts.get("files", {}).get(filename),
                 )

@@ -83,6 +83,12 @@ def proposal_exceedance_kwh(
     return excess_kw * seconds / 3600.0
 
 
+class MissingRewardEvidence(ValueError):
+    def __init__(self, profile, terms):
+        self.terms = tuple(terms)
+        super().__init__(f"{profile} lacks physical reward terms: {', '.join(terms)}")
+
+
 def operating_reward(
     info: Mapping,
     *,
@@ -125,7 +131,7 @@ def operating_reward(
         required += tuple(key for key in OPTIONAL_TERMS if getattr(penalties, key) > 0)
     unavailable = [name for name in required if name not in terms]
     if unavailable:
-        raise ValueError(f"{profile} lacks physical reward terms: {', '.join(unavailable)}")
+        raise MissingRewardEvidence(profile, unavailable)
     weights = TERM_WEIGHTS if penalties is None else {**TERM_WEIGHTS, **penalties.model_dump()}
     reward = -math.fsum(weights[name] * terms[name] for name in required) / reference_sites
     return OperatingReward(value=reward, profile=profile, terms=terms, missing_terms=missing)

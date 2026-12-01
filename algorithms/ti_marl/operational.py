@@ -131,7 +131,8 @@ class OperatingControl:
             snapshot, records, now, error_kw=self.reservation_error, pv_lag_steps=pv_lag_steps
         )
         bounds = reservation_envelopes(
-            enriched, self.compiler.interface_registry, self.reservation_error
+            enriched, self.compiler.interface_registry, self.reservation_error,
+            frozen_calibration=self.forecasts.frozen_calibration,
         )
         return replace(enriched, reservation_envelopes=bounds)
 

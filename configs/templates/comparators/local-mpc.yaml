@@ -43,7 +43,7 @@ pipeline:
   hyperparameters:
     forecast_candidate: previous_day
     issued_forecasts_path: ./datasets/thesis-controller-inputs/mpc-previous-day.jsonl
-    forecast_error_kw: 0.0
+    # Load and PV margins come from the frozen reservation calibration in this archive.
     time_limit_seconds: 10
     mip_relative_gap: 0.01
     demand_and_solar: issued

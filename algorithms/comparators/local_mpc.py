@@ -400,6 +400,7 @@ class SiteMPC(MILPPolicy):
                 "flexibility_schedule_file": handle,
             }
         running: RunningCycles = {}
+        passive_frame = None
 
         def received(channel: str, current: float, scale: float) -> list[float]:
             if forecast["interval_seconds"] != 900:
@@ -423,6 +424,7 @@ class SiteMPC(MILPPolicy):
             return values
 
         def reader(root: Path, filename: Any) -> pd.DataFrame:
+            nonlocal passive_frame
             name = str(filename)
             if name == str(definition["energy_simulation"]):
                 if stage.demand_and_solar == "perfect":
@@ -439,8 +441,9 @@ class SiteMPC(MILPPolicy):
                     if not pv_active:
                         data["solar_generation"] = 0.0
                     data.loc[0, ["non_shiftable_load", "solar_generation"]] = [load_now, pv_now]
+                    passive_frame = data
                     return data
-                return pd.DataFrame(
+                passive_frame = pd.DataFrame(
                     {
                         "non_shiftable_load": received("non_shiftable_kw", load_now, 0.25),
                         "solar_generation": received("solar_kw", pv_now, 0.25)
@@ -448,6 +451,7 @@ class SiteMPC(MILPPolicy):
                         else np.zeros(size),
                     }
                 )
+                return passive_frame
             if name == str(definition["pricing"]):
                 return pd.DataFrame(
                     {"electricity_pricing": received("price_eur_per_kwh", price_now, 1)}
@@ -560,11 +564,27 @@ class SiteMPC(MILPPolicy):
                     ),
                 )
             )
+        # A separate nonnegative envelope for each primitive matches the
+        # reservation constructor. In darkness PV cannot fall below zero.
+        margin = forecast.get("calibration_error_kw")
+        if margin is None:
+            if stage.forecast_error_kw is None:
+                raise ValueError("LocalMPC needs frozen preparation errors for load and PV")
+            margin = (stage.forecast_error_kw, stage.forecast_error_kw)
+        if passive_frame is None:
+            raise RuntimeError("The site problem did not request its passive load")
+        error_load, error_pv = (max(float(x), stage.forecast_error_kw or 0.0) for x in margin)
+        load = np.asarray(passive_frame["non_shiftable_load"], dtype=float) / problem.timestep_hours
+        pv = np.asarray(passive_frame["solar_generation"], dtype=float) / problem.timestep_hours
+        import_reserve = error_load + np.minimum(pv, error_pv)
+        export_reserve = error_pv + np.minimum(load, error_load)
+        import_reserve[0] = export_reserve[0] = 0.0
         return replace(
             problem,
             stationary_storage=storage,
             ev_sessions=tuple(sessions),
-            future_passive_error_kw=stage.forecast_error_kw,
+            import_reserve_kw=tuple(import_reserve),
+            export_reserve_kw=tuple(export_reserve),
             metadata={
                 **problem.metadata,
                 "source_start_time_step": now,
@@ -633,6 +653,8 @@ class LocalMPC(BaseAgent):
         self.settings = LocalMPCSettings.model_validate(config["algorithm"]["hyperparameters"])
         self.archive = IssuedForecastArchive(self.settings.issued_forecasts_path)
         self._issue_time: int | None = None
+        self._calibration_cutoff: int | None = None
+        self._frozen_errors: dict[str, tuple[float, ...]] = {}
         self._issued_records: dict[str, dict[str, Any]] = {}
         self.sites: dict[str, SiteMPC] = {}
         self.log_dir: Path | None = None
@@ -654,7 +676,21 @@ class LocalMPC(BaseAgent):
         if self._issue_time != now:
             self._issued_records = self.archive.at(now)
             self._issue_time = now
-        return self._issued_records.get(site)
+        record = self._issued_records.get(site)
+        if self._calibration_cutoff is None:
+            self._calibration_cutoff = now
+        if record is not None and "calibration_error_kw" in record:
+            errors = tuple(float(v) for v in record["calibration_error_kw"])
+            cutoff = float(record.get("calibration_end_seconds", math.inf))
+            if (
+                len(errors) != 2
+                or not all(math.isfinite(v) and v >= 0 for v in errors)
+                or not math.isfinite(cutoff)
+                or cutoff > min(self._calibration_cutoff, record["issued_at_seconds"])
+                or self._frozen_errors.setdefault(site, errors) != errors
+            ):
+                raise ValueError(f"{site}: invalid or changing preparation calibration")
+        return record
 
     def prepare_training(
         self, output_dir: str | Path, context: dict[str, Any] | None = None

@@ -28,6 +28,7 @@ def controller(recipe, family):
     torch.nn.Module.__init__(agent)
     agent.settings = settings(recipe)
     agent.family = family
+    agent.seed = agent.checkpoint_training_seed = 22
     agent.padded = family == "PaddedMAPPO"
     agent.off_policy = family in {"ThesisMADDPG", "ThesisMATD3"}
     agent.warmup = agent.off_policy and agent.settings.warmup_steps > 0
@@ -83,7 +84,9 @@ def test_adjacent_joint_replay_uses_the_same_immutable_successor(recipe, family,
     assert agent.frame["inputs"][0][0, 0].item() == 3
     path = agent.save_checkpoint(tmp_path, 1)
     restored, _ = controller(recipe, family)
+    restored.checkpoint_training_seed = 81
     restored.load_checkpoint(path)
+    assert restored.checkpoint_training_seed == 22
     for before, after in zip(
         agent.network.parameters(), restored.network.parameters(), strict=True
     ):

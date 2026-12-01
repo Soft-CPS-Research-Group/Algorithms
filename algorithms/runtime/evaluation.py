@@ -71,6 +71,21 @@ def policy_digest(unit):
             getattr(unit, "config", {}).get("algorithm", {}), sort_keys=True, default=str
         ).encode()
     )
+    # Some inventory-dependent actors can load weights before their modules
+    # exist. The supplied names, bindings and tensors must be identical after
+    # the first observation materialises the selected policy.
+    state_hook = getattr(unit, "evaluation_policy_state", None)
+    if callable(state_hook):
+        supplied = state_hook()
+        if supplied is None:
+            return None  # An untrained lazy policy will first materialise at prediction.
+        identity, state = supplied
+        digest.update(json.dumps(identity, sort_keys=True).encode())
+        for name, tensor in sorted(state.items()):
+            value = tensor.detach().cpu().contiguous()
+            digest.update(f"{name}:{value.dtype}:{tuple(value.shape)}".encode())
+            digest.update(value.reshape(-1).view(torch.uint8).numpy().tobytes())
+        return digest.hexdigest()
     seen = set()
     for module in model_modules(unit):
         for name, tensor in list(module.named_parameters(recurse=False)) + list(

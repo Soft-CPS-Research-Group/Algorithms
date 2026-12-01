@@ -104,6 +104,7 @@ def test_comparator_inputs_cover_phase_specific_mounts_before_simulator_startup(
         **shared,
         "phase": "fit",
         "archive_path": str(tmp_path / "train.jsonl"),
+        "archive_sources_path": str(tmp_path / "stage1-sources.json"),
         "validation_archive_path": str(tmp_path / "validation.jsonl"),
     }
     job = {
@@ -113,6 +114,7 @@ def test_comparator_inputs_cover_phase_specific_mounts_before_simulator_startup(
     with pytest.raises(FileNotFoundError) as failure:
         validated_agent_assets(job)
     assert str(failure.value).count("forecast.jsonl") == 1
+    assert "stage1-sources.json" in str(failure.value)
     assert "train.jsonl" in str(failure.value) and "validation.jsonl" in str(failure.value)
     (tmp_path / "forecast.jsonl").touch()
     settings["phase"] = "evaluate"

@@ -111,6 +111,18 @@ def _parts_by_sensor(snapshot, agent):
     return result
 
 
+def live_rating_kw(meters, declared, *, export, phase=None):
+    """Recover the rating from SoftCPS's signed headroom and the matching meter."""
+    prefix = f"charging_phase_{phase}" if phase else "charging_building"
+    headroom = meters.get(prefix + ("_export" if export else "") + "_headroom_kw")
+    net = (meters.get(f"charging_phase_{phase}_power_kw") if phase
+           else meters.get("charging_total_service_power_kw", meters.get("net_power_kw")))
+    if net is None or headroom is None:
+        return declared
+    rating = max(0.0, headroom + (-net if export else net))
+    return rating if declared is None else min(declared, rating)
+
+
 def _running_tail_max_kw(values, steps, dt, first_kw, peak_kw):
     """Cap each future nonnegative slot by the total energy left after this one."""
     remaining = values.get("remaining_energy_kwh")
@@ -407,8 +419,13 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
         if not future and not constant:
             diagnostics.append(f"{limit.constraint_id}:future_flexible_headroom_reserved_at_zero")
         current = limit.upper_bound
-        if limit.nameplate_kw is not None:
-            phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id)
+        phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id)
+        measured = by_sensor.get("self", {})
+        rating = live_rating_kw(
+            measured, limit.nameplate_kw, export=direction == "export",
+            phase=phase_match[1] if phase_match else None,
+        ) if not constant else None
+        if rating is not None:
             meter = f"charging_phase_{phase_match[1]}_power_kw" if phase_match else "net_power_kw"
             net = by_sensor.get("self", {}).get(meter)
             if net is None:
@@ -438,7 +455,7 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
             # directional headroom can otherwise allow too much import just
             # after a battery discharge, or too much export after charging.
             sign = 1.0 if direction == "import" else -1.0
-            current = limit.nameplate_kw - sign * (net - previous)
+            current = rating - sign * (net - previous)
         scope = "group" if constant else "phase" if "_phase_" in kind else "site"
         limits.append(
             PowerLimit(limit.constraint_id, coeff, direction, current, future, constant, scope)

@@ -15,12 +15,28 @@ from torch.nn import functional as F
 
 from algorithms.agents.baseline_policies import NormalTargetPolicy, RBCSmartLocalPolicy
 from algorithms.agents.milp_policy import MILPPolicy
+from algorithms.comparators.archive_source import (
+    check_source,
+    civil_interval,
+    collect_source,
+    read_sources,
+)
 from algorithms.comparators.constructor import MODES
-from algorithms.comparators.hybrid_layout import outlook_vector
 from algorithms.comparators.interface import (
     ComparatorInterface,
-    policy_meter_values,
     preparation_artifact,
+)
+from algorithms.comparators.observation_features import READING_WIDTH
+from algorithms.comparators.reduced_views import (
+    CHARGER_FIELDS,
+    EV_FIELDS,
+    FAULT_MODES,
+    fault_flags,
+    meter_vector,
+    released_parts,
+    site_context,
+    site_fields,
+    site_width,
 )
 from algorithms.comparators.rule_inputs import RuleInputs
 from algorithms.configuration.comparators import GNNDTSettings
@@ -30,44 +46,16 @@ from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_k
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
 TEACHERS = {"bau", "local_rbc", "ideal_optimisation"}
-GRAPH_SCHEMA = "charging-graph-v2"
-SITE_FIELDS = (
-    "electricity_pricing",
-    "non_shiftable_load",
-    "pv_power_kw",
-    "net_power_kw",
-    "community_import_power_kw",
-    "community_export_power_kw",
-    "community_pv_power_kw",
-    "community_net_power_kw",
-    "charging_building_headroom_kw",
-    "charging_building_export_headroom_kw",
-    "charging_phase_L1_headroom_kw",
-    "charging_phase_L2_headroom_kw",
-    "charging_phase_L3_headroom_kw",
-    "charging_phase_L1_export_headroom_kw",
-    "charging_phase_L2_export_headroom_kw",
-    "charging_phase_L3_export_headroom_kw",
-    "site_import_rating_kw",
-    "site_export_rating_kw",
-)
-CHARGER_FIELDS = (
-    "last_applied_power_kw",
-    "connected_state",
-    "hours_until_departure",
-    "rated_charge_kw",
-    "phase_L1_share",
-    "phase_L2_share",
-    "phase_L3_share",
-)
-EV_FIELDS = (
-    "connected_ev_soc",
-    "connected_ev_required_soc_departure",
-    "connected_ev_battery_capacity_kwh",
-    "hours_until_departure",
-)
+GRAPH_SCHEMA = "charging-graph-v3"
 NODE_TYPES = 4  # Site, charger, connected EV and shared charging group.
-FEATURES = NODE_TYPES + 2 * max(map(len, (SITE_FIELDS, CHARGER_FIELDS, EV_FIELDS))) + 3 * 96 * 2
+
+
+def feature_width(fields):
+    return NODE_TYPES + max(
+        site_width(fields) + 2,
+        len(CHARGER_FIELDS) * READING_WIDTH + len(FAULT_MODES) + 4,
+        len(EV_FIELDS) * READING_WIDTH + len(FAULT_MODES),
+    )
 
 
 @dataclass
@@ -78,9 +66,10 @@ class GraphFrame:
     active: torch.Tensor
     rtg: float
     targets: torch.Tensor
+    block_step: int
 
 
-def frame(features, edges, actions, active, rtg, targets=None):
+def frame(features, edges, actions, active, rtg, targets=None, *, block_step=0):
     x = torch.as_tensor(features, dtype=torch.float32)
     a = torch.eye(len(x))
     for i, j in edges:
@@ -95,19 +84,26 @@ def frame(features, edges, actions, active, rtg, targets=None):
         torch.as_tensor(active, dtype=torch.bool),
         rtg,
         torch.as_tensor(actions if targets is None else targets, dtype=torch.float32),
+        block_step,
     )
 
 
 class GraphDT(nn.Module):
     """State and action GCNs, causal temporal attention and node-wise dot-product outputs."""
 
-    def __init__(self, settings):
+    def __init__(self, settings, fields):
         super().__init__()
         width = settings.width
-        self.states = nn.ModuleList([nn.Linear(FEATURES, width), nn.Linear(width, width)])
-        self.actions = nn.ModuleList([nn.Linear(2, width), nn.Linear(width, width)])
+        self.node_embeddings = nn.ModuleList(
+            nn.Linear(feature_width(fields), width) for _ in range(NODE_TYPES)
+        )
+        self.states = nn.ModuleList(nn.Linear(width, width) for _ in range(3))
+        self.actions = nn.ModuleList(
+            [nn.Linear(1, width), nn.Linear(width, width), nn.Linear(width, width)]
+        )
         self.returns = nn.Linear(1, width)
-        self.positions = nn.Embedding(settings.context_steps, width)
+        self.positions = nn.Embedding(settings.return_horizon_steps, width)
+        self.input_norm = nn.LayerNorm(width)
         self.modality = nn.Parameter(torch.zeros(3, width))
         layer = nn.TransformerEncoderLayer(
             width, settings.heads, width * 4, dropout=0, batch_first=True
@@ -117,19 +113,30 @@ class GraphDT(nn.Module):
 
     @staticmethod
     def _gcn(layers, nodes, adjacency):
-        for layer in layers:
-            nodes = F.relu(layer(adjacency @ nodes))
+        for i, layer in enumerate(layers):
+            nodes = layer(adjacency @ nodes)
+            if i + 1 < len(layers):
+                nodes = F.relu(nodes)
         return nodes
 
     def forward(self, sequence):
         states, tokens = [], []
-        for t, sample in enumerate(sequence):
-            nodes = self._gcn(self.states, sample.features, sample.adjacency)
+        for sample in sequence:
+            kinds = sample.features[:, :NODE_TYPES].argmax(dim=1)
+            embedded = sample.features.new_zeros((len(kinds), self.positions.embedding_dim))
+            for kind, layer in enumerate(self.node_embeddings):
+                mask = kinds == kind
+                embedded[mask] = F.relu(layer(sample.features[mask]))
+            nodes = self._gcn(self.states, embedded, sample.adjacency)
             states.append(nodes)
-            actions = torch.stack((sample.actions, sample.active.float()), dim=-1)
             ai = sample.active.nonzero().flatten()
             if len(ai):
-                act = self._gcn(self.actions, actions, sample.adjacency)[ai].mean(0)
+                # The published action GCN connects every pair of active EVs. Its
+                # symmetrically normalised adjacency has entries 1 / n, independent
+                # of the physical state graph or the ordering of the chargers.
+                actions = sample.actions[ai, None]
+                action_adjacency = actions.new_full((len(ai), len(ai)), 1.0 / len(ai))
+                act = self._gcn(self.actions, actions, action_adjacency).mean(0)
             else:
                 act = nodes.new_zeros(nodes.shape[-1])
             tokens.extend(
@@ -140,10 +147,9 @@ class GraphDT(nn.Module):
                 )
             )
         tokens = torch.stack(tokens)
-        pos = self.positions(torch.arange(len(sequence), device=tokens.device)).repeat_interleave(
-            3, dim=0
-        )
-        tokens = tokens + pos + self.modality.repeat(len(sequence), 1)
+        steps = torch.tensor([sample.block_step for sample in sequence], device=tokens.device)
+        pos = self.positions(steps).repeat_interleave(3, dim=0)
+        tokens = self.input_norm(tokens + pos + self.modality.repeat(len(sequence), 1))
         mask = torch.ones(len(tokens), len(tokens), dtype=torch.bool, device=tokens.device).triu(1)
         encoded = self.temporal(tokens.unsqueeze(0), mask=mask)[0, 1::3]
         return [
@@ -152,24 +158,39 @@ class GraphDT(nn.Module):
         ]
 
 
-def load_trajectories(path, gamma, *, horizon, total=None, balanced=False):
+def load_trajectories(
+    path, gamma, *, horizon, manifest, split, fields, reward_contract, total=None, balanced=False
+):
     """One JSONL episode per line, with an explicit raw graph and reward at each interval."""
     windows, counts, intervals = [], Counter(), Counter()
     information_intervals = set()
     episode_counts = Counter()
     full_block_returns = []
+    source_records = []
+    unique_episodes = set()
     with Path(path).open(encoding="utf-8") as source:
         for line in source:
             row = json.loads(line)
             if row.get("graph_schema") != GRAPH_SCHEMA:
                 raise ValueError(
-                    "Regenerate the GNN-DT archive with v2 readings and validity flags"
+                    "Regenerate the GNN-DT archive with the v3 public observation and source contract"
                 )
             teacher = row["source"]
             if teacher not in TEACHERS or not row["steps"]:
                 raise ValueError("Invalid GNN-DT source or empty trajectory")
+            origin = row["provenance"]
+            check_source(origin, manifest, teacher=teacher)
+            if row.get("reward_contract") != reward_contract:
+                raise ValueError("GNN-DT collected and fitted reward definitions differ")
+            if row["split"] != split or tuple(row["site_fields"]) != tuple(fields):
+                raise ValueError("GNN-DT archive split or observation contract differs")
+            source_records.append(origin)
             steps = row["steps"]
             source_indices = [int(step["absolute_time_step"]) for step in steps]
+            identity = (origin["producer"], origin["input_identity"], source_indices[0])
+            if identity in unique_episodes:
+                raise ValueError("GNN-DT archive repeats a teacher episode")
+            unique_episodes.add(identity)
             if source_indices != list(range(source_indices[0], source_indices[0] + len(steps))):
                 raise ValueError("GNN-DT intervals must be chronological and consecutive")
             if not (
@@ -188,12 +209,17 @@ def load_trajectories(path, gamma, *, horizon, total=None, balanced=False):
             ):
                 raise ValueError("Ideal-information archive requires the teacher commitment tail")
             episode_counts[teacher] += 1
-            information_intervals.update(
-                range(source_indices[0], row["continuation_end_exclusive"])
-            )
+            civil_times = [
+                civil_interval(origin, t, split, continuation=t > source_indices[-1])
+                for t in range(source_indices[0], row["continuation_end_exclusive"])
+            ]
+            information_intervals.update(civil_times)
             counts[teacher] += len(steps)
-            intervals.update((teacher, t) for t in source_indices)
+            intervals.update((teacher, t) for t in civil_times[: len(steps)])
+            if any(set(step["site_graphs"]) != set(origin["members"]) for step in steps):
+                raise ValueError("Teacher trajectories must cover the declared Stage 1 sites")
             rtg, trajectories = 0.0, {}
+            block = [0.0] * horizon
             for index in range(len(steps) - 1, -1, -1):
                 step = steps[index]
                 block_end = (index + 1) % horizon == 0
@@ -202,8 +228,9 @@ def load_trajectories(path, gamma, *, horizon, total=None, balanced=False):
                 rtg = float(step["reward"]) + gamma * rtg
                 if not math.isfinite(rtg):
                     raise ValueError("Invalid GNN-DT reward in the trajectory")
+                block[index % horizon] = rtg
                 if index % horizon == 0 and index + horizon <= len(steps):
-                    full_block_returns.append(rtg)
+                    full_block_returns.append(tuple(block))
                 for site, graph in step["site_graphs"].items():
                     timeline = trajectories.setdefault(site, [])
                     if timeline and (
@@ -218,10 +245,11 @@ def load_trajectories(path, gamma, *, horizon, total=None, balanced=False):
                         graph["active"],
                         rtg,
                         graph["targets"],
+                        block_step=index % horizon,
                     )
                     if (
                         value.features.ndim != 2
-                        or value.features.shape[-1] != FEATURES
+                        or value.features.shape[-1] != feature_width(fields)
                         or value.actions.shape != (len(value.features),)
                         or value.active.shape != value.actions.shape
                         or value.targets.shape != value.actions.shape
@@ -244,11 +272,25 @@ def load_trajectories(path, gamma, *, horizon, total=None, balanced=False):
         raise ValueError("GNN-DT archive transition count differs from the common training budget")
     if balanced and (set(counts) != TEACHERS or len(set(counts.values())) != 1):
         raise ValueError("GNN-DT needs equal transition counts from all three teachers")
-    return windows, counts, intervals, information_intervals, episode_counts, full_block_returns
+    return (
+        windows,
+        counts,
+        intervals,
+        information_intervals,
+        episode_counts,
+        full_block_returns,
+        source_records,
+    )
 
 
 class ChargerRule(RBCSmartLocalPolicy):
     defer_ev_on_reduction = False
+
+    def _apply_ev_dynamic_headroom_limit(self, value, *args, **kwargs):
+        # Account for the EV request before the RBC controls non-EV equipment.
+        # The network owns the charging proposal; SoftCPS owns its physical limiter.
+        super()._apply_ev_dynamic_headroom_limit(value, *args, **kwargs)
+        return value
 
     def _compute_ev_action(self, agent_idx, obs, obs_map, charger_info, bounds, action_name=""):
         return self.charging.get((self._agent_buildings[agent_idx], action_name), 0.0)
@@ -262,10 +304,19 @@ class GNNDT(ComparatorInterface):
     def __init__(self, config):
         settings = GNNDTSettings.model_validate(config["algorithm"]["hyperparameters"])
         super().__init__(config, settings)
-        self.network = GraphDT(settings)
+        self.site_fields = site_fields(self.compiler.interface_registry)
+        self.network = GraphDT(settings, self.site_fields)
+        self.source_manifest = (
+            read_sources(settings.archive_sources_path) if settings.phase != "evaluate" else None
+        )
         self.ready = False
+        self.checkpoint_training_seed = config["training"]["seed"]
         self.target = settings.return_target
         self.penalties = settings.reward_penalties
+        self.reward_contract = {
+            "reference_sites": settings.reference_sites,
+            "penalties": self.penalties.model_dump(),
+        }
         self.interval_reward_feedback = SoftCPSRewardFeedback(
             measure_ev_excess=self.penalties.ev_excess_kwh > 0,
             measure_terminal_stock=self.penalties.stationary_terminal_deficit_kwh > 0,
@@ -371,6 +422,10 @@ class GNNDT(ComparatorInterface):
             header = {
                 "graph_schema": GRAPH_SCHEMA,
                 "source": self.source,
+                "provenance": self.provenance,
+                "site_fields": self.site_fields,
+                "reward_contract": self.reward_contract,
+                "split": self.settings.archive_split,
                 "eligible_start": self.settings.eligible_start,
                 "eligible_end_exclusive": self.settings.eligible_end_exclusive,
                 "continuation_end_exclusive": self.collection_end,
@@ -381,56 +436,54 @@ class GNNDT(ComparatorInterface):
             )
 
     def _graph(self, site, curve):
-        values = policy_meter_values(self.snapshot, site)
+        shared, equipment = released_parts(self.snapshot, site)
         features, edges, keys, active = [], [], {}, []
-        shared = {
-            part.observation_id: part.values[0]
-            for part in self.snapshot.parts_for(site)
-            if part.scope == "community"
-            and part.policy_input
-            and part.valid
-            and len(part.values) == 1
-        }
         limits = [
             limit
             for limit in self.snapshot.constraints
             if limit.owner_agent_id == site and limit.active
         ]
 
-        def add(kind, readings, fields, forecast=None):
-            item = np.zeros(FEATURES, dtype=np.float32)
+        def add(kind, readings):
+            item = np.zeros(feature_width(self.site_fields), dtype=np.float32)
             item[kind] = 1
-            for i, field in enumerate(fields):
-                value = readings.get(field)
-                if value is not None and math.isfinite(value):
-                    offset = NODE_TYPES + 2 * i
-                    item[offset : offset + 2] = np.arcsinh(value), 1.0
-            if forecast is not None:
-                item[-576:] = outlook_vector(forecast)
+            item[NODE_TYPES : NODE_TYPES + len(readings)] = readings
             features.append(item)
             active.append(False)
             return len(features) - 1
 
-        site_readings = {**values.get("self", {}), **shared}
-        for limit in limits:
-            if limit.constraint_type == "charging_headroom_kw":
-                site_readings["site_import_rating_kw"] = limit.nameplate_kw
-            elif limit.constraint_type == "export_headroom_kw":
-                site_readings["site_export_rating_kw"] = limit.nameplate_kw
-        add(0, site_readings, SITE_FIELDS, curve)
+        ratings = {limit.constraint_type: limit.nameplate_kw for limit in limits}
+        add(
+            0,
+            [
+                *site_context(self.snapshot, site, curve, self.site_fields, shared),
+                *(
+                    np.arcsinh(ratings.get(kind) or 0.0)
+                    for kind in ("charging_headroom_kw", "export_headroom_kw")
+                ),
+            ],
+        )
         charger_nodes = {}
         for group in self.snapshot.groups_for(site):
             if group.group_type != "ev_session":
                 continue
-            reading = dict(values.get(group.module_id, {}))
-            reading["rated_charge_kw"] = group.max_charge_power_kw
-            for phase, share in group.phase_weights:
-                reading[f"phase_{phase}_share"] = share
-            charger = add(1, reading, CHARGER_FIELDS)
+            parts = equipment.get(group.module_id, {})
+            flags = fault_flags(self.snapshot, site, parts)
+            weights = dict(group.phase_weights)
+            charger = add(
+                1,
+                [
+                    *meter_vector(parts, CHARGER_FIELDS),
+                    *flags,
+                    np.arcsinh(group.max_charge_power_kw),
+                    *(weights.get(phase, 0.0) for phase in ("L1", "L2", "L3")),
+                ],
+            )
             charger_nodes[group.group_id] = charger
             edges.append((0, charger))
-            if reading.get("connected_state", 0) > 0.5:
-                ev = add(2, reading, EV_FIELDS)
+            connection = parts.get("connected_state")
+            if connection is not None and connection.valid and connection.values[0] > 0.5:
+                ev = add(2, [*meter_vector(parts, EV_FIELDS), *flags])
                 edges.append((charger, ev))
                 port = next((p for p in group.ports if p.mode == "CHARGE_EV"), None)
                 if port is not None and port.valid:
@@ -447,10 +500,21 @@ class GNNDT(ComparatorInterface):
                 if not limit.member_group_ids:
                     members = list(charger_nodes.values())
                 if members:
-                    cap = add(3, {"limit_kw": limit.upper_bound}, ("limit_kw",))
+                    cap = add(
+                        3,
+                        [
+                            np.arcsinh(limit.upper_bound or 0.0),
+                            float(limit.upper_bound is not None),
+                        ],
+                    )
                     edges.extend((cap, charger) for charger in members)
         return frame(
-            np.stack(features), edges, [0.0] * len(features), active, self.remaining_target
+            np.stack(features),
+            edges,
+            [0.0] * len(features),
+            active,
+            self.remaining_target,
+            block_step=self.block_steps,
         ), keys
 
     @torch.no_grad()
@@ -496,27 +560,28 @@ class GNNDT(ComparatorInterface):
     def observe_transition(self, *, actions, **kwargs):
         # Dynamics and return conditioning follow physical dispatch, while
         # training uses the teacher-requested action as the prediction target.
-        info = dict(self.info)
-        terms = dict(info.get("thesis_reward_terms", {}))
-        if terms.get("proposal_exceedance_kwh") is None:
-            bundles = self.decision_codec.decode_teacher_actions(
-                self.snapshot, self.requested, group_modes=MODES
-            )
-            powers = [
-                prelimit_exceedance_kwh(
-                    self.snapshot,
-                    b,
-                    step_seconds=900,
-                    declared=self.compiler.interface_registry.for_agent(b.agent_id).constraints,
+        if self.teacher is not None:
+            info = dict(self.info)
+            terms = dict(info.get("thesis_reward_terms", {}))
+            if terms.get("proposal_exceedance_kwh") is None:
+                bundles = self.decision_codec.decode_teacher_actions(
+                    self.snapshot, self.requested, group_modes=MODES
                 )
-                for b in bundles
-            ]
-            if all(value is not None for value in powers):
-                terms["proposal_exceedance_kwh"] = math.fsum(powers)
-        info["thesis_reward_terms"] = terms
-        reward = operating_reward(
-            info, reference_sites=self.settings.reference_sites, penalties=self.penalties
-        ).value
+                powers = [
+                    prelimit_exceedance_kwh(
+                        self.snapshot,
+                        b,
+                        step_seconds=900,
+                        declared=self.compiler.interface_registry.for_agent(b.agent_id).constraints,
+                    )
+                    for b in bundles
+                ]
+                if all(value is not None for value in powers):
+                    terms["proposal_exceedance_kwh"] = math.fsum(powers)
+            info["thesis_reward_terms"] = terms
+            reward = operating_reward(
+                info, reference_sites=self.settings.reference_sites, penalties=self.penalties
+            ).value
         feedback = self.info.get("entity_action_execution") or {}
         applied_kw = {
             (row["agent_id"], row["owner_module_id"]): row.get("applied_power_kw")
@@ -540,7 +605,16 @@ class GNNDT(ComparatorInterface):
             if self.teacher is None:
                 self.history[site].append(graph)
         if self.teacher is not None:
-            clock = self.collection_start + self.snapshot.time_step
+            clock = int(self.snapshot.clock_seconds // 900)
+            expected = self.collection_start + self.snapshot.time_step
+            if clock != expected or set(self.current) != set(self.provenance["members"]):
+                raise ValueError("Teacher episode clock or active members differ from its source")
+            civil_interval(
+                self.provenance,
+                clock,
+                self.settings.archive_split,
+                continuation=clock >= self.archive_end,
+            )
             if clock < self.archive_end:
                 graphs = {
                     site: {
@@ -566,10 +640,7 @@ class GNNDT(ComparatorInterface):
                 self.remaining_target = self.target
                 self.history.clear()
             else:
-                residual = (self.remaining_target - reward) / self.gamma
-                # A realised reward can put the residual outside all offline examples.
-                lower, upper = self.return_range
-                self.remaining_target = min(max(residual, lower), upper)
+                self.remaining_target = self.target_profile[self.block_steps]
 
     def update(self, *args, **kwargs):
         raise ValueError("GNN-DT learns through prepare_training, from an offline archive")
@@ -587,6 +658,18 @@ class GNNDT(ComparatorInterface):
             folder = Path(output_dir)
             folder.mkdir(parents=True, exist_ok=True)
             self.archive_output = folder / "gnn-dt-trajectories.jsonl"
+            self.provenance = collect_source(
+                context["config"], self.source_manifest, teacher=self.source
+            )
+            if self.source == "local_rbc":
+                self.provenance["teacher_parameters"] = self.settings.local_rule.model_dump(
+                    mode="json", exclude_none=True
+                )
+            elif self.source == "ideal_optimisation":
+                self.provenance["teacher_parameters"] = self.settings.teacher_solver.model_dump(
+                    mode="json"
+                )
+            check_source(self.provenance, self.source_manifest, teacher=self.source)
             self.teacher.prepare_training(output_dir, context=context)
         if self.settings.phase != "fit":
             return
@@ -595,23 +678,44 @@ class GNNDT(ComparatorInterface):
             raise ValueError(
                 "GNN-DT fit requires training and validation archives and the transition budget"
             )
-        train, counts, timestamps, train_intervals, episode_counts, block_returns = (
+        train, counts, timestamps, train_intervals, episode_counts, block_returns, origins = (
             load_trajectories(
                 s.archive_path,
                 self.gamma,
                 horizon=s.return_horizon_steps,
                 total=s.archive_transitions,
                 balanced=True,
+                manifest=self.source_manifest,
+                split="train",
+                fields=self.site_fields,
+                reward_contract=self.reward_contract,
             )
         )
-        validation, _, _, validation_intervals, _, _ = load_trajectories(
-            s.validation_archive_path, self.gamma, horizon=s.return_horizon_steps
+        validation, _, _, validation_intervals, _, _, val_origins = load_trajectories(
+            s.validation_archive_path,
+            self.gamma,
+            horizon=s.return_horizon_steps,
+            manifest=self.source_manifest,
+            split="validation",
+            fields=self.site_fields,
+            reward_contract=self.reward_contract,
         )
+        local_settings = self.settings.local_rule.model_dump(mode="json", exclude_none=True)
+        for origin in [*origins, *val_origins]:
+            if origin["teacher"] == "local_rbc" and origin["teacher_parameters"] != local_settings:
+                raise ValueError("Local RBC trajectories must use the selected Chapter 7 rule")
         if train_intervals & validation_intervals:
             raise ValueError("Training and validation trajectories overlap in dataset time")
         if not block_returns:
             raise ValueError("GNN-DT needs a full return horizon in its training archive")
-        self.target = float(np.percentile(block_returns, s.return_percentile))
+        # Learn reference residual-return trajectories using training data alone. At
+        # operation time the common reward is private and is never fed back to any site.
+        self.return_profiles = {
+            q: np.percentile(block_returns, q, axis=0).tolist() for q in (50, 75, 90)
+        }
+        self.selected_percentile = s.return_percentile
+        self.target_profile = self.return_profiles[self.selected_percentile]
+        self.target = self.target_profile[0]
         self.return_range = (
             min(0.0, min(step.rtg for trajectory in train for step in trajectory)),
             max(0.0, max(step.rtg for trajectory in train for step in trajectory)),
@@ -668,10 +772,12 @@ class GNNDT(ComparatorInterface):
         (output / "gnn-dt-preparation.json").write_text(
             json.dumps(
                 {
+                    "training_sources": origins,
+                    "validation_sources": val_origins,
                     "return_horizon_steps": s.return_horizon_steps,
                     "return_range": self.return_range,
                     "return_percentiles": {
-                        str(q): float(np.percentile(block_returns, q)) for q in (50, 75, 90)
+                        str(q): profile[0] for q, profile in self.return_profiles.items()
                     },
                     "intervals_by_teacher": counts,
                     "episodes_by_teacher": episode_counts,
@@ -691,12 +797,30 @@ class GNNDT(ComparatorInterface):
             encoding="utf-8",
         )
 
+    def evaluation_policy_state(self):
+        if self.teacher is not None:
+            return (self.source, self.provenance["teacher_parameters"]), {}
+        if not self.ready:
+            return None
+        identity = {
+            "graph_schema": GRAPH_SCHEMA,
+            "site_fields": self.site_fields,
+            "return_profile": self.target_profile,
+            "return_percentile": self.selected_percentile,
+            "local_rule": self.settings.local_rule.model_dump(mode="json"),
+        }
+        return identity, self.network.state_dict()
+
     def save_checkpoint(self, output_dir, step):
         path = Path(output_dir) / f"gnn-dt-{step}.pth"
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_save(
             {
                 "graph_schema": GRAPH_SCHEMA,
+                "site_fields": self.site_fields,
+                "return_profiles": self.return_profiles,
+                "training_seed": self.checkpoint_training_seed,
+                "local_rule": self.settings.local_rule.model_dump(mode="json"),
                 "return_horizon_steps": self.settings.return_horizon_steps,
                 "gamma_per_hour": self.settings.gamma_per_hour,
                 "return_range": self.return_range,
@@ -710,21 +834,40 @@ class GNNDT(ComparatorInterface):
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         if state.get("graph_schema") != GRAPH_SCHEMA:
-            raise ValueError("Refit the GNN-DT checkpoint with v2 graph readings and block returns")
+            raise ValueError(
+                "Refit the GNN-DT checkpoint with v3 graph fields and reference return profiles"
+            )
         if (
             state["return_horizon_steps"] != self.settings.return_horizon_steps
             or state["gamma_per_hour"] != self.settings.gamma_per_hour
         ):
             raise ValueError("GNN-DT evaluation must use the fitted return horizon and discount")
+        if state.get("local_rule") != self.settings.local_rule.model_dump(mode="json"):
+            raise ValueError("GNN-DT requires the same non-charging Local RBC used during fitting")
+        self.checkpoint_training_seed = state["training_seed"]
+        trained_fields = tuple(state["site_fields"])
+        if self.site_fields != trained_fields:
+            # Infer in the training vocabulary. New sites may expose extra optional
+            # readings; a field unavailable in deployment keeps its missing mask.
+            self.site_fields = trained_fields
+            self.network = GraphDT(self.settings, trained_fields)
         self.network.load_state_dict(state["network"])
         self.return_range = tuple(state["return_range"])
-        self.target = (
-            self.settings.return_target
-            if self.settings.return_target is not None
-            else state["return_target"]
-        )
-        if not self.return_range[0] <= self.target <= self.return_range[1]:
-            raise ValueError("GNN-DT return target is outside the fitted return range")
+        self.return_profiles = state["return_profiles"]
+        self.selected_percentile = self.settings.return_percentile
+        self.target_profile = self.return_profiles[self.selected_percentile]
+        self.target = self.target_profile[0]
+        if self.settings.return_target is not None:
+            selected = [
+                q
+                for q, curve in self.return_profiles.items()
+                if math.isclose(curve[0], self.settings.return_target)
+            ]
+            if not selected:
+                raise ValueError("Use one of the three fitted return percentiles")
+            self.selected_percentile = selected[0]
+            self.target_profile = self.return_profiles[self.selected_percentile]
+            self.target = self.target_profile[0]
         self.ready = True
 
     def export_artifacts(self, output_dir, context=None):

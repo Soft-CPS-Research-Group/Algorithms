@@ -15,6 +15,7 @@ from algorithms.comparators.hybrid_layout import PaddedInventory
 from algorithms.comparators.hybrid_networks import OnPolicyNetwork
 from algorithms.configuration.project import validate_config
 from algorithms.runtime import comparison_week as week
+from algorithms.ti_marl.contracts.enums import HEALTH_SEVERITY, HealthState
 
 RECIPES = Path(__file__).resolve().parents[1] / "configs/templates/comparators"
 
@@ -40,6 +41,9 @@ def test_padded_slots_and_observable_presence():
             source_entity_id=id_,
             values=(0.0,),
             valid=valid,
+            estimated=False,
+            age_seconds=0.0 if valid else 900.0,
+            health=HealthState.HEALTHY if valid else HealthState.MISSING,
             normalisation="identity",
         )
 
@@ -60,6 +64,14 @@ def test_padded_slots_and_observable_presence():
     )
     assert sites == ("night", "fault", "absent") and outside == ("overflow",)
     np.testing.assert_array_equal(rows[:, :3], [[1, 0, 1], [1, 0, 0], [0, 0, 0]])
+    np.testing.assert_allclose(rows[:, 4], [0, np.log1p(900), 0])
+    np.testing.assert_array_equal(
+        rows[:, 5],
+        [
+            HEALTH_SEVERITY[h]
+            for h in (HealthState.HEALTHY, HealthState.MISSING, HealthState.UNKNOWN)
+        ],
+    )
     assert all(len(s) == layout.action_slots == 22 for s in slots.values())
     assert hp.reference_sites is None
 

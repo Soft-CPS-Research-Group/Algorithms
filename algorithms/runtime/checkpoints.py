@@ -239,6 +239,13 @@ def _resume_agent_from_checkpoint(
                 f"expected {expected_checkpoint_sha256}, got {actual_checkpoint_sha256}"
             )
 
+    if checkpoint_path.is_file() and (
+        config.get("tracking", {}).get("action_audit")
+        or hasattr(getattr(agent, "settings", None), "reward_penalties")
+    ):
+        config.setdefault("runtime", {})["loaded_checkpoint_sha256"] = (
+            actual_checkpoint_sha256 if expected_checkpoint_sha256 else file_sha256(checkpoint_path)
+        )
     agent.load_checkpoint(str(checkpoint_path))
     logger.info("Agent '{}' resumed from checkpoint {}", agent.__class__.__name__, checkpoint_path)
     return checkpoint_path

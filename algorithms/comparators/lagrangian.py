@@ -6,7 +6,9 @@ from pathlib import Path
 import torch
 
 from algorithms.comparators.interface import ComparatorInterface, IndividualDomain
+from algorithms.comparators.on_policy import choice_objective, minibatches, return_scale
 from algorithms.configuration.comparators import LagrangianSettings
+from algorithms.configuration.episodes import episode_plan
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.ti_marl.learning.operating_reward import operating_reward
 from algorithms.ti_marl.learning.prefix_ppo import PrefixStep, return_targets
@@ -46,6 +48,9 @@ class MAPPOLagrangian(ComparatorInterface):
         self.multiplier = 0.0
         self.last_requested_exceedance_kwh = None
         self.rollout = []
+        self.seed = config["training"]["seed"]
+        self.checkpoint_training_seed = self.seed
+        self.training_episodes = episode_plan(config)["training"]
         self.penalties = settings.reward_penalties.model_copy(
             update={"proposal_exceedance_kwh": 0.0}
         )
@@ -53,6 +58,12 @@ class MAPPOLagrangian(ComparatorInterface):
             measure_ev_excess=self.penalties.ev_excess_kwh > 0,
             measure_terminal_stock=self.penalties.stationary_terminal_deficit_kwh > 0,
         ).transition_info
+
+    def on_episode_start(self, *, episode, training):
+        super().on_episode_start(episode=episode, training=training)
+        self.episode = episode
+        if training:
+            self.checkpoint_training_seed = self.seed
 
     def attach_environment(self, **kwargs):
         super().attach_environment(**kwargs)
@@ -149,17 +160,19 @@ class MAPPOLagrangian(ComparatorInterface):
                     (self.reward_critic, self.cost_critic), reward_cost, strict=True
                 )
             )
-        self.rollout.append(steps)
-        if (
-            terminated
-            or truncated
-            or (update_step and len(self.rollout) >= self.settings.rollout_steps)
+        limit_per_site = self.settings.cost_tolerance_kwh / self.initial_population
+        self.rollout.append((*steps, limit_per_site))
+        final_training_boundary = (
+            terminated or truncated
+        ) and self.episode + 1 == self.training_episodes
+        if final_training_boundary or (
+            update_step and len(self.rollout) >= self.settings.rollout_steps
         ):
             self._learn()
 
     def _learn(self):
         settings = self.settings
-        reward_steps, cost_steps = map(list, zip(*self.rollout, strict=True))
+        reward_steps, cost_steps, cost_limits = zip(*self.rollout, strict=True)
         self.rollout.clear()
         count = sum(len(step.traces) for step in reward_steps)
         if not count:
@@ -169,8 +182,11 @@ class MAPPOLagrangian(ComparatorInterface):
             self.multiplier
             + settings.multiplier_lr
             * (
-                sum(s.community_reward for s in cost_steps) / len(cost_steps)
-                - settings.cost_tolerance_kwh / self.initial_population
+                math.fsum(
+                    step.community_reward - limit
+                    for step, limit in zip(cost_steps, cost_limits, strict=True)
+                )
+                / len(cost_steps)
             ),
         )
         targets = [
@@ -178,73 +194,92 @@ class MAPPOLagrangian(ComparatorInterface):
             for steps in (reward_steps, cost_steps)
         ]
         critics = self.reward_critic, self.cost_critic
-        advantages = []
+        for _ in range(settings.ppo_epochs):
+            for indices in minibatches(len(reward_steps), settings.minibatch_size):
+                for critic, critic_targets, optimizer in zip(
+                    critics, targets, self.optimizers[1:], strict=True
+                ):
+                    optimizer.zero_grad()
+                    for i in indices:
+                        step = reward_steps[i]
+                        prefix_values = critic.prefix_values(step.snapshot, step.traces)
+                        losses = [
+                            (values - critic_targets[i][site]).square().mean()
+                            for site, values in prefix_values.items()
+                        ]
+                        if losses:
+                            (0.5 * torch.stack(losses).sum() / len(indices)).backward()
+                    torch.nn.utils.clip_grad_norm_(critic.parameters(), 0.5)
+                    optimizer.step()
+
         with torch.no_grad():
+            combined_targets = [
+                torch.tensor(
+                    [value - self.multiplier * targets[1][i][site] for site, value in sites.items()]
+                )
+                for i, sites in enumerate(targets[0])
+                if sites
+            ]
+            scale = return_scale(combined_targets).item()
+            advantages = []
             for i, step in enumerate(reward_steps):
-                values = [model(step.snapshot) for model in critics]
+                values = [critic(step.snapshot) for critic in critics]
                 advantages.append(
                     {
-                        site: targets[0][i][site]
-                        - values[0][site]
-                        - self.multiplier * (targets[1][i][site] - values[1][site])
+                        site: (
+                            targets[0][i][site]
+                            - values[0][site]
+                            - self.multiplier * (targets[1][i][site] - values[1][site])
+                        )
+                        / scale
                         for site in step.traces
                     }
                 )
+        actor_optimizer = self.optimizers[0]
         for _ in range(settings.ppo_epochs):
-            order = torch.randperm(len(reward_steps)).tolist()
-            mean_kl_sum = 0.0
-            for start in range(0, len(order), settings.minibatch_size):
-                indices = order[start : start + settings.minibatch_size]
-                for optimizer in self.optimizers:
-                    optimizer.zero_grad()
+            kl_sum, choice_count = 0.0, 0
+            for indices in minibatches(len(reward_steps), settings.minibatch_size):
+                actor_optimizer.zero_grad()
                 for i in indices:
                     step = reward_steps[i]
-                    for j, critic in enumerate(critics):
-                        values = critic(step.snapshot)
-                        losses = [
-                            (value - targets[j][i][site]).square() for site, value in values.items()
-                        ]
-                        if losses:
-                            (0.5 * torch.stack(losses).mean() / len(indices)).backward()
-                    losses, estimates = [], []
-                    for site, scores in self.actor.replay(step.snapshot, step.traces).items():
-                        if not scores:
+                    scores_by_site = self.actor.replay(step.snapshot, step.traces)
+                    site_losses = []
+                    for site, samples in scores_by_site.items():
+                        if not samples:
                             continue
-                        changes = torch.stack(
-                            [
-                                score - step.traces[site].choices[k].old_log_prob
-                                for k, score, _ in scores
-                            ]
+                        scores = torch.stack([score for _, score, _ in samples])
+                        old_scores = scores.new_tensor(
+                            [step.traces[site].choices[k].old_log_prob for k, _, _ in samples]
                         )
-                        # V1-Independent applies the site advantage to each
-                        # sampled choice, clipping each probability ratio.
-                        ratio = changes.exp()
-                        detached = changes.detach()
-                        estimates.append((detached.expm1() - detached).mean())
-                        adv = advantages[i][site] / (1.0 + self.multiplier)
-                        clipped = ratio.clamp(1 - settings.clip_eps, 1 + settings.clip_eps)
-                        entropy = torch.stack([e for _, _, e in scores])
-                        losses.append(
-                            (
-                                -torch.minimum(ratio * adv, clipped * adv)
-                                - settings.entropy_coeff * entropy
-                            ).sum()
+                        entropy = torch.stack([value for _, _, value in samples])
+                        loss, kl = choice_objective(
+                            scores, old_scores, entropy, advantages[i][site], settings
                         )
-                    if losses:
-                        (torch.stack(losses).sum() / len(indices)).backward()
-                        mean_kl_sum += float(torch.stack(estimates).mean())
-                for model in (self.actor, *critics):
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
-                for optimizer in self.optimizers:
-                    optimizer.step()
-            if mean_kl_sum / len(order) > settings.target_kl:
+                        site_losses.append(loss)
+                        kl_sum += kl
+                        choice_count += len(samples)
+                    if site_losses:
+                        (torch.stack(site_losses).sum() / len(indices)).backward()
+                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
+                actor_optimizer.step()
+            if choice_count and kl_sum / choice_count > settings.target_kl:
                 break
+
+    def evaluation_policy_state(self):
+        identity = (
+            "MAPPOLagrangian",
+            self.actor.order_seed,
+            self.settings.ev_service_tolerance_ratio,
+        )
+        return identity, self.actor.state_dict()
 
     def save_checkpoint(self, output_dir, step):
         path = Path(output_dir) / f"mappo-lagrangian-{step}.pth"
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_save(
             {
+                "chapter7_schema": "lagrangian-critic-first-v2",
+                "training_seed": self.checkpoint_training_seed,
                 "model": self.state_dict(),
                 "multiplier": self.multiplier,
                 "optimizers": [opt.state_dict() for opt in self.optimizers],
@@ -255,7 +290,12 @@ class MAPPOLagrangian(ComparatorInterface):
 
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if state.get("chapter7_schema") != "lagrangian-critic-first-v2":
+            raise ValueError(
+                "MAPPO-Lagrangian requires a checkpoint trained with the critic-first Chapter 7 update"
+            )
         self.load_state_dict(state["model"])
+        self.checkpoint_training_seed = state["training_seed"]
         self.multiplier = state["multiplier"]
         for optimizer, saved in zip(self.optimizers, state["optimizers"], strict=True):
             optimizer.load_state_dict(saved)

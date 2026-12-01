@@ -13,7 +13,11 @@ import numpy as np
 
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.agents.total_oracle_replay_policy import TotalOracleReplayPolicy
-from algorithms.configuration.milp import MILPStageConfig, WeeklyOracleHyperparameters
+from algorithms.configuration.milp import (
+    AnnualServiceHyperparameters,
+    MILPStageConfig,
+    WeeklyOracleHyperparameters,
+)
 from algorithms.oracles.citylearn_contract import action_inventory, complete_idle_series
 from algorithms.oracles.perfect_foresight_milp import SemanticSchedule, SolveOptions
 from algorithms.oracles.rolling_energy import (
@@ -34,6 +38,7 @@ class MILPPolicy(BaseAgent):
             algorithm="MILP",
             hyperparameters=(config.get("algorithm") or {}).get("hyperparameters") or {},
         ).hyperparameters
+        self.annual = isinstance(self.settings, AnnualServiceHyperparameters)
         self.weekly = isinstance(self.settings, WeeklyOracleHyperparameters)
         self.continuation_hours = self.settings.continuation_hours if self.weekly else 0
         simulator = config["simulator"]
@@ -60,6 +65,24 @@ class MILPPolicy(BaseAgent):
         scored_start = week.get("start_time_step", self.start)
         if self.continuation_hours and self.end - scored_start != self.horizon_steps + self.continuation_steps:
             raise ValueError("The thesis oracle requires one week and its 24-hour continuation in one episode")
+        if self.annual:
+            from algorithms.agents.baseline_policies import NormalTargetPolicy
+            if (self.start != 0 or self.forecast.timestep_hours != 0.25
+                or self.forecast.schema.get("start_date", "")[:10] != "2025-01-01"
+                or self.horizon_steps != 35040 or self.end != 35040
+                or simulator.get("episode_time_steps") != 35041
+                or not simulator.get("terminal_observation_padding")
+                or config.get("evaluation", {}).get("comparison_week")):
+                raise ValueError("The Stage 4 oracle requires the fixed 2025 community from its BAU origin")
+            self.bau = NormalTargetPolicy({**config, "algorithm": {"hyperparameters": {
+                "storage_min_soc": 0.1, "storage_max_soc": 1.0,
+            }}})
+            job_dir = (config.get("runtime") or {}).get("job_dir")
+            self.annual_result_path = Path(job_dir) / "results" / "annual-site-service.json" if job_dir else None
+            self.annual_plans = {}
+            self.annual_replay = {}
+            self.annual_records = []
+            self.annual_prepared = self.annual_boundary_received = False
         self.options = SolveOptions(
             time_limit_seconds=self.settings.time_limit_seconds,
             mip_relative_gap=self.settings.mip_relative_gap,
@@ -133,6 +156,8 @@ class MILPPolicy(BaseAgent):
                 "MILP community cost requires an enabled market and zero grid export price."
             )
         self.converter.attach_environment(**kwargs)
+        if self.annual:
+            self.bau.attach_environment(**kwargs)
         self._attachment = kwargs
         self._indices = [
             {str(k): i for i, k in enumerate(names)} for names in kwargs["observation_names"]
@@ -149,6 +174,18 @@ class MILPPolicy(BaseAgent):
         self._boundary_storage.clear()
         self._plan_step = None
         self._planned_starts.clear()
+        if self.annual:
+            self.annual_plans.clear()
+            self.annual_replay.clear()
+            self.annual_records.clear()
+            self.annual_prepared = self.annual_boundary_received = False
+            self.bau.on_episode_start(episode=episode, training=training)
+
+    def on_episode_end(self, *, episode, training):
+        if self.annual and self.annual_result_path is not None:
+            from algorithms.runtime.atomic import atomic_json
+
+            atomic_json(self.annual_result_path, self.annual_records)
 
     def set_episode_context(self, *, episode_step=None, next_episode_step=None):
         if episode_step is not None:
@@ -160,6 +197,8 @@ class MILPPolicy(BaseAgent):
         from algorithms.oracles.total_energy_milp import DeferrableCycle
 
         self._boundary_storage = dict(storage_kwh)
+        if self.annual:
+            self.annual_boundary_received = True
         for row in records:
             bid, aid = row["member_id"], row["appliance_id"]
             cid = row["cycle_id"]
@@ -229,6 +268,8 @@ class MILPPolicy(BaseAgent):
             soc = self._soc(self._value(observations, bid, "charger", cid, "connected_ev_soc"))
             ev[(bid, name)] = (soc * capacity, capacity)
         for started_at, cycle in self._started.values():
+            if cycle.building_id not in problem.building_ids:
+                continue
             elapsed = self.start + self._step - started_at
             if 0 < elapsed < len(cycle.load_profile_kwh):
                 aid = cycle.action_name.removeprefix("deferrable_appliance_")
@@ -241,7 +282,7 @@ class MILPPolicy(BaseAgent):
                     raise ValueError(
                         "A committed appliance start was not applied by the Simulator."
                     )
-                if self.weekly:
+                if self.weekly or self.annual:
                     tail = cycle.load_profile_kwh[elapsed:]
                     state = (observations, cycle.building_id, "deferrable_appliance", aid)
                     if self._value(*state, "remaining_duration_steps") != len(
@@ -258,6 +299,21 @@ class MILPPolicy(BaseAgent):
     def predict(self, observations, deterministic=None, *, context=None):
         if self._attachment is None:
             raise RuntimeError("MILP must be attached before prediction.")
+        if self.annual:
+            from algorithms.oracles.annual_site_service import plan_year
+            if not self.annual_prepared:
+                if not self.annual_boundary_received or self._step != 0:
+                    raise RuntimeError("Stage 4 requires the community's measured BAU state at reset")
+                plan_year(self, observations)
+                self.annual_prepared = True
+            actions = self.bau.predict(observations, deterministic=True)
+            for site, converter in self.annual_plans.items():
+                index = self._owners[site]
+                actions[index] = converter.predict_at_step(
+                    [observations[index]], schedule_step=self._step
+                )[0]
+            self._step += 1
+            return actions
         if self.weekly and self._plan_step is not None:
             offset = self._step - self._plan_step
             if 0 < offset < self.converter.schedule.horizon:
@@ -420,6 +476,14 @@ class MILPPolicy(BaseAgent):
     def export_artifacts(self, output_dir, context=None):
         destination = Path(output_dir)
         destination.mkdir(parents=True, exist_ok=True)
+        if self.annual:
+            from algorithms.runtime.atomic import atomic_json
+            path = atomic_json(destination / "annual-site-service.json", self.annual_records)
+            return {
+                "format": "rule_based", "deployable": False,
+                "runtime_only_reason": "annual service certificates and incumbents by site",
+                "artifacts": [{"agent_index": 0, "path": path.name, "format": "rule_based"}],
+            }
         shared = {
             "policy_type": "weekly_community_oracle" if self.weekly else "milp_mpc",
             "forecast": self._describe_forecast(),

@@ -124,6 +124,22 @@ def run_bau_prefix(controller, start, payload, info):
     return payload, info, actions_hash.hexdigest()
 
 
+def pass_service_boundary(controller, initial, records):
+    """Supply measured inventory and only already-running appliance profiles at handover."""
+    env = controller.env
+    accept = getattr(controller.model, "accept_bau_boundary", None)
+    if callable(accept):
+        running = {programme_key(r) for r in records if r["state"] == "running"}
+        profiles = {
+            (b.name, a.name, c["cycle_id"]): c["load_profile"]
+            for b in env.buildings
+            for a in b.deferrable_appliances
+            for c in a.deferrable_appliance_simulation.flexibility_schedule
+            if (b.name, a.name, c["cycle_id"]) in running
+        }
+        accept(initial, records, profiles)
+
+
 class ComparisonWeek:
     """Account settled intervals only; the additional day is for outstanding service."""
 
@@ -170,17 +186,7 @@ class ComparisonWeek:
                 or ref["reference_eur_per_kwh"] != self.price
             ):
                 raise ValueError("The BAU result has a different handover state, window or tariff")
-        accept = getattr(controller.model, "accept_bau_boundary", None)
-        if callable(accept):
-            running = {programme_key(r) for r in records if r["state"] == "running"}
-            profiles = {
-                (b.name, a.name, c["cycle_id"]): c["load_profile"]
-                for b in env.buildings
-                for a in b.deferrable_appliances
-                for c in a.deferrable_appliance_simulation.flexibility_schedule
-                if (b.name, a.name, c["cycle_id"]) in running
-            }
-            accept(initial, records, profiles)
+        pass_service_boundary(controller, initial, records)
         return payload, info
 
     def record(self, env, step):

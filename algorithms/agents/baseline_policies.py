@@ -103,7 +103,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         )
         super().__init__(config)
         self.thesis_thresholds = hyper.get("thesis_thresholds")
-        self._last_passive_kw: dict[str, float] = {}
+        self._last_demand_kw: dict[str, float] = {}
         self.storage_min_soc: float = float(hyper.get("storage_min_soc", 0.20))
         self.storage_max_soc: float = float(hyper.get("storage_max_soc", 0.90))
         self.storage_target_soc: float = float(hyper.get("storage_target_soc", 0.50))
@@ -440,6 +440,33 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                                 obs, obs_map, prefix
                             ):
                                 value = 0.0
+                        if self.thesis_thresholds and value > 0.0:
+                            power = self._programme_start_kw(obs, obs_map, action_name)
+                            phase = self._dataset_info["programme_phases"].get(
+                                (self._agent_buildings[agent_idx], str(action_name))
+                            )
+                            room = self._available_dynamic_headroom_kw(
+                                obs,
+                                obs_map,
+                                phase,
+                                export=False,
+                                agent_idx=agent_idx,
+                                residual_headroom=residual_headroom,
+                            )
+                            if not math.isfinite(power) or (
+                                room is not None and power > room + self.energy_epsilon
+                            ):
+                                value = 0.0
+                            else:
+                                self._reserve_dynamic_headroom_kw(
+                                    residual_headroom,
+                                    agent_idx,
+                                    obs,
+                                    obs_map,
+                                    phase,
+                                    export=False,
+                                    used_kw=power,
+                                )
                         self._record_deferrable_dispatch(
                             agent_idx, obs, obs_map, str(action_name), value
                         )
@@ -458,13 +485,17 @@ class _OperationalBaselinePolicy(RulePolicyBase):
 
     def on_episode_start(self, *, episode, training):
         super().on_episode_start(episode=episode, training=training)
-        self._last_passive_kw.clear()
+        self._last_demand_kw.clear()
 
     def _meter_row(self, raw, index):
         row = np.where(np.isin(raw, (self._missing_observation_value, -9999.0)), np.nan, raw)
         if not self._charger_observations_only:
             return row
         names = self._obs_index[index]
+        if "non_shiftable_load" in names and math.isfinite(row[names["non_shiftable_load"]]):
+            self._last_demand_kw[self._agent_buildings[index]] = max(
+                0.0, row[names["non_shiftable_load"]] / self.step_hours
+            )
         # Headroom and settled net power depend on the passive balance. A
         # fault in a primitive can leave its pre-fault derivatives in the row.
         if any(
@@ -552,14 +583,22 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             "community_import_kw": max(0.0, self._get_community_import_power(obs, obs_map)),
         }
 
-        if self.uses_community_dispatch and self._shared_community_budget is None:
+        if (
+            self.uses_community_dispatch
+            and not self.thesis_thresholds
+            and self._shared_community_budget is None
+        ):
             self._shared_community_budget = {
                 key: self._dispatch_budgets[agent_idx][key]
                 for key in ("community_surplus_kw", "community_import_kw")
             }
 
     def _budget_container(self, agent_idx, key):
-        if self.uses_community_dispatch and key.startswith("community_"):
+        if (
+            self.uses_community_dispatch
+            and not self.thesis_thresholds
+            and key.startswith("community_")
+        ):
             return self._shared_community_budget
         return self._dispatch_budgets.get(agent_idx)
 
@@ -607,6 +646,10 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             self._consume_other_local_budgets(agent_idx, "local_surplus_kw", remote_used)
             if self._community_energy_is_discounted():
                 remaining -= remote_used
+        elif self.uses_community_dispatch and self.thesis_thresholds:
+            # Only this site's proposed actions may update its observed aggregate.
+            used = self._consume_budget_kw(agent_idx, "community_surplus_kw", charge_kw)
+            self._dispatch_budgets[agent_idx]["community_import_kw"] += charge_kw - used
         budget = self._dispatch_budgets.get(agent_idx)
         if budget is not None and remaining > self.energy_epsilon:
             budget["local_import_kw"] = budget.get("local_import_kw", 0.0) + remaining
@@ -627,13 +670,13 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                 agent_idx, "local_import_kw", max(0.0, shared_used - local_used)
             )
             # V2G/BESS energy is not fresh PV surplus for another battery.
+        elif self.uses_community_dispatch and self.thesis_thresholds:
+            self._consume_budget_kw(agent_idx, "community_import_kw", discharge_kw)
 
-    def _record_deferrable_dispatch(self, agent_idx, obs, obs_map, action_name, value):
-        if value <= 0.0:
-            return
+    def _programme_start_kw(self, obs, obs_map, action_name):
         prefix = self._resolve_deferrable_observation_prefix(action_name, obs_map)
         if prefix is None:
-            return
+            return float("nan") if self.thesis_thresholds else 0.0
         power = self._get_deferrable_value(
             obs, obs_map, prefix, "start_power_kw", default=float("nan")
         )
@@ -644,11 +687,20 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             power = energy / self.step_hours
         if not math.isfinite(power):
             power = self._get_deferrable_value(
-                obs, obs_map, prefix, "cycle_peak_power_kw", default=0.0
+                obs,
+                obs_map,
+                prefix,
+                "cycle_peak_power_kw",
+                default=float("nan") if self.thesis_thresholds else 0.0,
             )
+        return max(power, 0.0)
+
+    def _record_deferrable_dispatch(self, agent_idx, obs, obs_map, action_name, value):
+        if value <= 0.0:
+            return
         self._record_ev_charge_dispatch(
             agent_idx,
-            {"max_power": max(0.0, power)},
+            {"max_power": self._programme_start_kw(obs, obs_map, action_name)},
             1.0,
         )
 
@@ -975,6 +1027,9 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         Net import already contains those controllable powers; adding the next
         EV command to that measurement would count its energy twice.
         """
+        if self._charger_observations_only and "non_shiftable_load" in obs_map:
+            agent_idx = next(i for i, index in enumerate(self._obs_index) if index is obs_map)
+            return self._site_passive_power_kw(agent_idx, obs, obs_map)
         values = [
             self._get_first_value(obs, obs_map, [name], default=float("nan"))
             for name in ("net_power_kw", "bess_power_kw", "ev_charging_power_kw")
@@ -983,6 +1038,82 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             net, bess, ev = values
             return net - bess - ev
         return None
+
+    def _site_passive_power_kw(self, agent_idx, obs, obs_map, phase=None):
+        site = self._agent_buildings[agent_idx]
+        load_kw = (
+            self._get_value(obs, obs_map, "non_shiftable_load", default=float("nan"))
+            / self.step_hours
+        )
+        if not math.isfinite(load_kw):
+            load_kw = self._last_demand_kw.get(site, 0.0)
+        pv_kw = (
+            abs(self._get_value(obs, obs_map, "solar_generation", default=0.0)) / self.step_hours
+        )
+        net = load_kw - pv_kw
+        if phase:
+            service = self._dataset_info["electrical_service_info"][site]
+            net = self._split_unassigned_base_power_kw(net, service).get(phase, 0.0)
+        for prefix in self._deferrable_observation_prefixes(obs_map):
+            if self._get_deferrable_value(obs, obs_map, prefix, "running", default=0.0) <= 0:
+                continue
+            power = (
+                self._get_deferrable_value(
+                    obs, obs_map, prefix, "current_step_energy_kwh", default=0.0
+                )
+                / self.step_hours
+            )
+            if phase:
+                aid = (
+                    prefix.rsplit("/", 1)[-1]
+                    if "/" in prefix
+                    else prefix.removeprefix("deferrable_appliance_")
+                )
+                connection = self._dataset_info["programme_phases"].get(
+                    (site, f"deferrable_appliance_{aid}")
+                )
+                phases = self._phase_connection_to_phases(connection)
+                if phase not in phases:
+                    continue
+                power /= len(phases)
+            net += max(0.0, power)
+        return net
+
+    def _computed_current_service_headroom_kw(self, agent_idx, obs, obs_map, scope, export):
+        if not (
+            self._charger_observations_only
+            and "non_shiftable_load" in obs_map
+            and agent_idx is not None
+            and self.use_current_base_service_headroom
+        ):
+            return super()._computed_current_service_headroom_kw(
+                agent_idx, obs, obs_map, scope, export
+            )
+        site = self._agent_buildings[agent_idx]
+        service = (self._dataset_info or {}).get("electrical_service_info", {}).get(site)
+        if service is None:
+            return float("nan")
+        phase = scope.removeprefix("phase:") if scope.startswith("phase:") else None
+        if phase:
+            prefix = f"charging_phase_{phase}"
+            declared = (service.phase_export_kw if export else service.phase_import_kw).get(
+                phase, float("nan")
+            )
+            power_name = f"{prefix}_power_kw"
+        else:
+            prefix = "charging_building"
+            declared = service.total_export_kw if export else service.total_import_kw
+            power_name = "charging_total_service_power_kw"
+        suffix = "export_headroom_kw" if export else "headroom_kw"
+        room = self._get_value(obs, obs_map, f"{prefix}_{suffix}", default=float("nan"))
+        signed = self._get_value(obs, obs_map, power_name, default=float("nan"))
+        if math.isfinite(room) and room < 1e6 and math.isfinite(signed):
+            live_rating = max(0.0, room - signed if export else room + signed)
+            declared = min(declared, live_rating) if math.isfinite(declared) else live_rating
+        if not math.isfinite(declared):
+            return float("nan")
+        passive = self._site_passive_power_kw(agent_idx, obs, obs_map, phase)
+        return max(0.0, declared + passive if export else declared - passive)
 
     def _get_import_power(self, obs: np.ndarray, obs_map: Mapping[str, int]) -> float:
         passive_net = self._observed_passive_net_kw(obs, obs_map)
@@ -1045,14 +1176,10 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             return measured
         # This lookup is the same dictionary attached to each raw observation row.
         index = next(i for i, names in enumerate(self._obs_index) if names is obs_map)
-        site = self._agent_buildings[index]
-        passive = self._observed_passive_net_kw(obs, obs_map)
-        if passive is not None:
-            self._last_passive_kw[site] = passive
-        if math.isfinite(measured):
-            return measured
-        service = self._dataset_info["electrical_service_info"][site]
-        return max(0.0, service.total_import_kw - max(0.0, self._last_passive_kw.get(site, 0.0)))
+        computed = self._computed_current_service_headroom_kw(
+            index, obs, obs_map, "building", False
+        )
+        return computed if math.isfinite(computed) else measured
 
     def _get_community_import_power(self, obs: np.ndarray, obs_map: Mapping[str, int]) -> float:
         import_power = self._get_first_value(
@@ -1515,37 +1642,58 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             generic_names=[],
             default=float("nan"),
         )
-        min_required_action = self._get_ev_value(
+        charger_efficiency = self._get_ev_value(
             obs,
             obs_map,
             charger_id=charger_id,
             building_name=building_name,
-            feature="min_required_action_normalized",
+            feature="charge_efficiency_at_max_ratio",
             generic_names=[],
-            default=float("nan"),
+            default=charger_info.efficiency if charger_info is not None else 1.0,
         )
-        departure_feasibility = self._get_ev_value(
-            obs,
-            obs_map,
-            charger_id=charger_id,
-            building_name=building_name,
-            feature="departure_feasibility_ratio",
-            generic_names=[],
-            default=float("nan"),
-        )
-        departure_margin = self._get_ev_value(
-            obs,
-            obs_map,
-            charger_id=charger_id,
-            building_name=building_name,
-            feature="departure_energy_margin_kwh",
-            generic_names=[],
-            default=float("nan"),
-        )
+        battery_efficiency = (self._dataset_info or {}).get("common_ev_battery_charge_factor", 1.0)
+        charge_factor = charger_efficiency * battery_efficiency
+        if not 0 < charge_factor <= 1:
+            charge_factor = 1.0
+        if self.thesis_thresholds:
+            needed_kwh = max(0.0, required_soc - current_soc) * capacity
+            deliverable_kwh = max(hours, self.step_hours) * max_power * charge_factor
+            departure_margin = deliverable_kwh - needed_kwh
+            departure_feasibility = needed_kwh / max(deliverable_kwh, self.energy_epsilon)
+            min_required_action = departure_feasibility
+        else:
+            min_required_action = self._get_ev_value(
+                obs,
+                obs_map,
+                charger_id=charger_id,
+                building_name=building_name,
+                feature="min_required_action_normalized",
+                generic_names=[],
+                default=float("nan"),
+            )
+            departure_feasibility = self._get_ev_value(
+                obs,
+                obs_map,
+                charger_id=charger_id,
+                building_name=building_name,
+                feature="departure_feasibility_ratio",
+                generic_names=[],
+                default=float("nan"),
+            )
+            departure_margin = self._get_ev_value(
+                obs,
+                obs_map,
+                charger_id=charger_id,
+                building_name=building_name,
+                feature="departure_energy_margin_kwh",
+                generic_names=[],
+                default=float("nan"),
+            )
         return {
             "connected": state > 0.0,
             "soc": float(np.clip(current_soc, 0.0, 1.0)),
             "required_soc": float(np.clip(required_soc, 0.0, 1.0)),
+            "charge_factor": charge_factor,
             "gap": max(required_soc - current_soc, 0.0),
             "hours_to_departure": max(hours, self.step_hours),
             "max_power": max(max_power, 1.0e-6),
@@ -1631,7 +1779,10 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             float(ctx["hours_to_departure"]) - self._effective_ev_deadline_buffer_hours(),
             self.step_hours,
         )
-        required_rate = service_gap * float(ctx["capacity"]) / (hours * float(ctx["max_power"]))
+        factor = ctx.get("charge_factor", 1.0) if self.thesis_thresholds else 1.0
+        required_rate = (
+            service_gap * float(ctx["capacity"]) / (hours * float(ctx["max_power"]) * factor)
+        )
         if not math.isnan(simulator_required):
             required_rate = max(required_rate, simulator_required)
         return float(np.clip(required_rate + max(0.0, margin_rate), 0.0, 1.0))
@@ -2116,8 +2267,8 @@ class NormalPolicy(_OperationalBaselinePolicy):
 class NormalTargetPolicy(NormalPolicy):
     """Immediate BAU charging capped by the connected EV's requested departure SOC.
 
-    The last command is bounded by the remaining stored-energy gap, without
-    assuming unobserved charger/battery efficiencies. If that command is below
+    The last command is bounded by the remaining stored-energy gap, using
+    the charger efficiency and common declared battery conversion factor. If that command is below
     the charger minimum, stop below the target instead of overshooting it.
     """
 
@@ -2182,6 +2333,7 @@ class NormalTargetPolicy(NormalPolicy):
         if gap <= 0.0:
             return 0.0
         energy_cap_rate = gap * float(ctx["capacity"]) / (self.step_hours * float(ctx["max_power"]))
+        energy_cap_rate /= float(ctx["charge_factor"])
         rate = min(self.ev_normal_charge_rate, energy_cap_rate, 1.0)
         minimum_rate = float(ctx["min_power"]) / float(ctx["max_power"])
         if rate <= 0.0 or rate < minimum_rate:

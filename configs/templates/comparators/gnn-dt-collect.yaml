@@ -12,13 +12,43 @@ tracking:
     issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
   mlflow_enabled: false
 simulator:
-  dataset_name: core_30
-  dataset_path: ./datasets/rec_pt_2023_core_30_v2/evaluation/core_30_normal.json
+  dataset_name: pt_sites_v1
+  dataset_path: ./datasets/pt_sites_v1/schema.json
   interface: entity
   topology_mode: static
   central_agent: false
   random_seed: 22
-  building_ids: null
+  building_ids:
+    - PT-S0023
+    - PT-S0035
+    - PT-S0059
+    - PT-S0084
+    - PT-S0086
+    - PT-S0090
+    - PT-S0103
+    - PT-S0109
+    - PT-S0113
+    - PT-S0117
+    - PT-S0125
+    - PT-S0153
+    - PT-S0168
+    - PT-S0175
+    - PT-S0186
+    - PT-S0199
+    - PT-S0211
+    - PT-S0229
+    - PT-S0236
+    - PT-S0244
+    - PT-S0269
+    - PT-S0270
+    - PT-S0302
+    - PT-S0335
+    - PT-S0341
+    - PT-S0343
+    - PT-S0344
+    - PT-S0350
+    - PT-S0351
+    - PT-S0392
   reward_function: RewardFunction
   community_market:
     enabled: true
@@ -41,6 +71,7 @@ pipeline:
 - algorithm: GNNDTCollect
   count: 1
   hyperparameters:
+    archive_sources_path: ./configs/templates/comparators/stage1-preparation-sources.json
     typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
     simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
     issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
@@ -68,6 +99,7 @@ pipeline:
         local_import: 0.7
         low_headroom: 0.2
     reference_sites: 30
+    archive_split: train
     phase: collect
     archive_teacher: bau
     eligible_start: 0

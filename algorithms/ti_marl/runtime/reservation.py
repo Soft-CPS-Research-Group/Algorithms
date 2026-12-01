@@ -224,7 +224,7 @@ class SiteReservation:
         self._original_problem = self.model.verification_problem()
         self._initial_witness = self.witness.copy()
 
-    def verified_fallback(self, agent_id):
+    def verified_fallback(self, agent_id, *, cause=None):
         """Complete action certified before sampling, independent of the failed prefix."""
         x = self._initial_witness
         if not self._original_problem.verify(x):
@@ -239,9 +239,10 @@ class SiteReservation:
                 else float(x[col]) / self.power_scale_kw(key, name)
             )
             decisions.append(ActionDecision(key, name, fraction, _mode_index(name)))
-        return LocalActionBundle(
-            agent_id, tuple(decisions), ({"reason": "reservation_supervised_fallback"},)
-        )
+        intervention = {"reason": "reservation_supervised_fallback", "verified": True}
+        if cause is not None:
+            intervention["cause"] = str(cause)
+        return LocalActionBundle(agent_id, tuple(decisions), (intervention,))
 
     def _witness_mode(self, x, key, interval):
         for name in self.modes[key]:
@@ -966,13 +967,13 @@ class SiteReservation:
             for name, m in self.modes[key].items():
                 col = self.controls.get((key, 0, name))
                 if col is not None:
-                    command[col] = m.direction / m.current_max_kw
+                    command[col] = m.direction / m.rating_kw
                 if name == "START" and (key, 0, name) in self.binary:
                     command[self.binary[key, 0, name]] = 1.0
             m = self.modes[key].get(proposal.mode)
             target = (
-                proposal.fraction * m.direction
-                if m and m.direction
+                proposal.fraction * m.direction * m.current_max_kw / m.rating_kw
+                if m and m.direction and m.rating_kw > 0
                 else float(proposal.mode == "START")
             )
             self.model.row({**command, dev: -1.0}, hi=target)

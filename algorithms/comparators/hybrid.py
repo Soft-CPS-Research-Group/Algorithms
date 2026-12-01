@@ -20,6 +20,7 @@ from algorithms.comparators.hybrid_networks import OnPolicyNetwork
 from algorithms.comparators.interface import ComparatorInterface, IndividualDomain
 from algorithms.comparators.off_policy import OffPolicyLearner
 from algorithms.comparators.on_policy import OnPolicyLearner
+from algorithms.configuration.episodes import episode_plan
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.registry import agent_spec, import_symbol
 from algorithms.ti_marl.contracts.models import LocalActionBundle
@@ -50,12 +51,14 @@ class HybridComparator(ComparatorInterface):
             self.off_policy and config["simulator"]["topology_mode"] == "dynamic"
         )
         self.seed = config["training"]["seed"]
+        self.checkpoint_training_seed = self.seed
         self.layout = (
             PaddedInventory(settings, self.compiler.interface_registry) if self.padded else None
         )
         self.network = None
         self.learner = None
         self.training_episode = False
+        self.training_episodes = episode_plan(config)["training"]
         self.pending_restore = None
         self.frame = None
         self.next_snapshot = None
@@ -100,6 +103,8 @@ class HybridComparator(ComparatorInterface):
             self.fallback.on_episode_start(episode=episode, training=training)
         self.episode = episode
         self.training_episode = training
+        if training:
+            self.checkpoint_training_seed = self.seed
         self.next_snapshot = None
         self._prepared_successor = None
         self.frame = None
@@ -225,7 +230,7 @@ class HybridComparator(ComparatorInterface):
                     LocalActionBundle(b.agent_id, b.decisions + extra[b.agent_id])
                     for b in proposals
                 )
-        requested = tuple(self.reservation(b.agent_id).reconcile(b) for b in proposals)
+        requested = tuple(self.reconcile_site(b) for b in proposals)
         submitted = self.codec.encode(self.snapshot, requested)
         raw = self.codec.encode(self.snapshot, proposals)
         for i, site in enumerate(self.codec.building_names):
@@ -289,6 +294,9 @@ class HybridComparator(ComparatorInterface):
             "sites": self.frame["decision_sites"],
             "proposal": self.frame["proposals"],
             "requested": self.frame["requested"],
+            "site_interventions": {
+                b.agent_id: b.interventions for b in self.frame["bundles"] if b.interventions
+            },
             "execution": self.info.get("entity_action_execution"),
             "outside_inventory_sites": self.frame["outside"],
             "outside_inventory_equipment": self.frame["uncovered"],
@@ -363,10 +371,52 @@ class HybridComparator(ComparatorInterface):
                 )
             if sites or self.padded:
                 self.learner.rollout.append((self.frame, reward, future, terminated, boundary))
-            if boundary or (
+            # Boundaries stop the return recursion. Collection can continue
+            # with this policy version until the complete physical rollout.
+            final_training_boundary = boundary and self.episode + 1 == self.training_episodes
+            if final_training_boundary or (
                 update_step and len(self.learner.rollout) >= self.settings.rollout_steps
             ):
                 self.learner.train_step(gamma)
+
+    def evaluation_policy_state(self):
+        if self.pending_restore is not None:
+            layout = self.pending_restore["layout"]
+            state = self.pending_restore["model"]
+        elif self.network is not None:
+            layout = self.layout.signature
+            state = self.network.state_dict()
+        else:
+            return None
+        if self.off_policy:
+            acting_state = {key: value for key, value in state.items() if key.startswith("actors.")}
+        else:
+            acting_state = {
+                key: value
+                for key, value in state.items()
+                if not key.startswith(("state.", "central.", "value."))
+            }
+        return (
+            self.family,
+            layout,
+            self.settings.model_dump(
+                mode="json",
+                include={
+                    "ev_service_tolerance_ratio",
+                    "reserve_programmes_in_certified_window",
+                    "reservation_error_kw",
+                    "metered_export_reserve",
+                },
+            ),
+        ), acting_state
+
+    @property
+    def validation_training_inventory(self):
+        if self.padded:
+            return None
+        # A static layout is compared with the checkpoint on materialisation.
+        # Reconfiguration panels can admit BAU fallbacks for additional devices.
+        return self.network is not None and not self.changed_inventory
 
     def save_checkpoint(self, output_dir, step):
         if self.network is None:
@@ -379,6 +429,8 @@ class HybridComparator(ComparatorInterface):
 
     def _save(self, path):
         state = {
+            "chapter7_schema": "inventory-quality-conditional-ppo-v2",
+            "training_seed": self.checkpoint_training_seed,
             "family": self.family,
             "layout": self.layout.signature,
             "model": self.network.state_dict(),
@@ -396,7 +448,8 @@ class HybridComparator(ComparatorInterface):
                 updates=self.learner.updates,
             )
         else:
-            state["optimizer"] = self.learner.optimizer.state_dict()
+            state["actor_optimizer"] = self.learner.actor_optimizer.state_dict()
+            state["critic_optimizer"] = self.learner.critic_optimizer.state_dict()
         atomic_save(state, path)
 
     def _restore(self, state):
@@ -414,14 +467,20 @@ class HybridComparator(ComparatorInterface):
                     opt.load_state_dict(value)
             self.learner.updates = state["updates"]
         else:
-            self.learner.optimizer.load_state_dict(state["optimizer"])
+            self.learner.actor_optimizer.load_state_dict(state["actor_optimizer"])
+            self.learner.critic_optimizer.load_state_dict(state["critic_optimizer"])
 
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if state.get("chapter7_schema") != "inventory-quality-conditional-ppo-v2":
+            raise ValueError(
+                f"{self.family} requires a Chapter 7 checkpoint trained with quality-aware observations"
+            )
         if self.network is None:
             self.pending_restore = state
         else:
             self._restore(state)
+        self.checkpoint_training_seed = state["training_seed"]
 
     def export_artifacts(self, output_dir, context=None):
         path = Path(output_dir) / "chapter7-policy.pth"

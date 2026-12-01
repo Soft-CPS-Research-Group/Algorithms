@@ -96,10 +96,18 @@ def prepare(schema_path, source, output, candidate, *, irradiance_path=None, arr
                 solar_kw=pv.tolist(),
                 mpc_candidate=candidate,
             )
-            # Calibration belongs to the chosen candidate, so a reference
-            # archive's old errors cannot certify this historical projection.
-            record.pop("calibration_error_kw", None)
-            record.pop("calibration_end_seconds", None)
+            # The protocol fixes both MPC contrasts to the same site margins
+            # as the reservation constructor. Changing the point forecaster
+            # must not recalibrate its safety reserve on validation or test.
+            errors = record.get("calibration_error_kw")
+            if (
+                errors is None
+                or len(errors) != 2
+                or not np.isfinite(errors).all()
+                or min(errors) < 0
+                or not 0 <= record.get("calibration_end_seconds", -1) <= seconds
+            ):
+                raise ValueError(f"{site}: missing or invalid frozen reference calibration")
             dest.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
 
 

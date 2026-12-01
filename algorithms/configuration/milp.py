@@ -27,10 +27,20 @@ class WeeklyOracleHyperparameters(MILPHyperparameters):
     mip_relative_gap: float = Field(default=1e-6, ge=0, le=0.01, allow_inf_nan=False)
 
 
+class AnnualServiceHyperparameters(MILPHyperparameters):
+    forecast: Literal["annual_site_service"]
+    horizon_hours: Literal[8760] = 8760
+    terminal_storage_soc: Literal[0.0] = 0.0
+    physics: Literal["simulator_linear"] = "simulator_linear"
+    mip_relative_gap: Literal[0.0] = 0.0
+    time_limit_seconds: float = Field(default=3600.0, gt=0, allow_inf_nan=False)
+    restricted_sites_file: str = "events/restricted_limits.csv"
+
+
 class MILPStageConfig(StrictModel):
     algorithm: Literal["MILP"]
     count: Literal[1] = 1
     frozen: bool = False
-    hyperparameters: MILPHyperparameters | WeeklyOracleHyperparameters = Field(
-        default_factory=MILPHyperparameters
-    )
+    hyperparameters: (
+        MILPHyperparameters | WeeklyOracleHyperparameters | AnnualServiceHyperparameters
+    ) = Field(default_factory=MILPHyperparameters)

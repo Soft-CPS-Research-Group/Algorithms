@@ -43,7 +43,7 @@ class LocalMPCSettings(StrictModel):
     ] = "previous_day"
     demand_and_solar: Literal["issued", "perfect"] = "issued"
     issued_forecasts_path: str
-    forecast_error_kw: float = Field(ge=0, allow_inf_nan=False)
+    forecast_error_kw: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     time_limit_seconds: float = Field(gt=0, allow_inf_nan=False)
     mip_relative_gap: float = Field(ge=0, le=0.01, allow_inf_nan=False)
     terminal_storage_soc: float = Field(default=0.10, ge=0, le=0.99)
@@ -191,6 +191,8 @@ class GNNDTSettings(LearnedSettings):
     reference_sites: int = Field(gt=0)
     local_rule: RuleBasedHyperparameters
     phase: Literal["collect", "fit", "evaluate"] = "fit"
+    archive_sources_path: str | None = None
+    archive_split: Literal["train", "validation"] = "train"
     archive_teacher: Literal["bau", "local_rbc", "ideal_optimisation"] | None = None
     teacher_solver: ArchiveOracleSettings | None = None
     eligible_start: int | None = Field(default=None, ge=0)
@@ -211,6 +213,8 @@ class GNNDTSettings(LearnedSettings):
     @model_validator(mode="after")
     def validate_phase(self):
         check_rule(self)
+        if self.phase != "evaluate" and not self.archive_sources_path:
+            raise ValueError("GNN-DT preparation requires the Stage 1 source manifest")
         if self.width % self.heads:
             raise ValueError("width must divide evenly across attention heads")
         if self.phase == "collect":
@@ -246,8 +250,11 @@ class GNNDTStage(StrictModel):
 class PASPOSettings(LearnedSettings):
     minibatch_size: int = Field(default=32, gt=0)
     target_kl: float = Field(default=0.03, gt=0, allow_inf_nan=False)
+    coordinator_condition: Literal["neutral", "issued"] = "neutral"
     phase: Literal["gather", "train", "evaluate"]
     fixed_modes: dict[str, Literal["IDLE", "START", "CHARGE_EV"]]
+    archive_sources_path: str | None = None
+    short_budget_transitions: int | None = Field(default=None, gt=0)
     samples_path: str | None = None
     preparation_seed: int | None = Field(default=None, ge=0)
     learning_rate: float = Field(default=0.0003, gt=0, allow_inf_nan=False)
@@ -261,6 +268,10 @@ class PASPOSettings(LearnedSettings):
     def validate_phase(self):
         if "CHARGE_EV" not in self.fixed_modes.values():
             raise ValueError("PASPO needs at least one declared charging position")
+        if self.phase != "evaluate" and not self.archive_sources_path:
+            raise ValueError("PASPO preparation and training require the Stage 1 source manifest")
+        if self.phase != "evaluate" and not self.short_budget_transitions:
+            raise ValueError("PASPO preparation and training require the short BAU + PPO budget")
         if self.phase == "train" and not self.samples_path:
             raise ValueError("PASPO train requires the chronological preparation archive")
         return self

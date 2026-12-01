@@ -165,11 +165,29 @@ def run_episodes(
                 force_attach=False,
                 model_observations=self._entity_model_observations_direct,
             )
+        annual = getattr(self.model, "annual", False)
+        if annual:
+            from algorithms.runtime.comparison_week import pass_service_boundary, stationary_energy
+
+            records = [
+                r for r in self.env.get_deferrable_service_audit()["records"] if r["included"]
+            ]
+            pass_service_boundary(self, stationary_energy(self.env), records)
         audit = (
             RequestedActionAudit(self, audit_view, episode, episode_deterministic)
             if audit_view is not None
             else None
         )
+        score = None
+        if (
+            episode_deterministic
+            and comparison is None
+            and self._entity_interface_mode
+            and not annual
+        ):
+            from algorithms.runtime.validation_return import ValidationReturn
+
+            score = ValidationReturn.for_episode(self, audited=audit is not None)
         track_collectors = collector is not None and not episode_deterministic
         parallel_training = track_collectors and bool(collector.workers)
         if track_collectors:
@@ -229,6 +247,9 @@ def run_episodes(
                 deterministic=episode_deterministic,
                 episode_step=time_step,
             )
+            if episode_deterministic and time_step == (comparison.start if comparison else 0):
+                if self.evaluated_policy["sha256"] is None:
+                    self.evaluated_policy["sha256"] = policy_digest(self.model)
             if should_profile_step:
                 runtime_profile_metrics["Runtime/predict_seconds"] = (
                     time.perf_counter() - phase_start_time
@@ -308,6 +329,10 @@ def run_episodes(
                 )
             if audit:
                 audit.after(audit_record, step_info)
+            if annual:
+                checks = audit_record["sites"] if audit else {}
+                for site, replay in self.model.annual_replay.items():
+                    replay.observe(time_step, self.env.time_step, checks.get(site, {}))
             if comparison:
                 comparison.record(self.env, time_step)
             if self._entity_interface_mode:
@@ -389,6 +414,8 @@ def run_episodes(
                     self._get_reward_components_payload(),
                 )
                 feedback = getattr(self.model, "interval_reward_feedback", None)
+                if not callable(feedback) and score is not None:
+                    feedback = score.feedback
                 if callable(feedback):
                     if audit:
                         from algorithms.ti_marl.runtime.reward_feedback import merge_reward_evidence
@@ -407,6 +434,8 @@ def run_episodes(
                     self._entity_step_info.update(
                         feedback(self.env, time_step, self._entity_step_info)
                     )
+                if score is not None:
+                    score.observe(self._entity_step_info)
             if should_profile_step:
                 runtime_profile_metrics["Runtime/reward_shaping_seconds"] = (
                     time.perf_counter() - phase_start_time
@@ -818,6 +847,10 @@ def run_episodes(
             audit.finish()
         if comparison:
             comparison.finish(self)
+        if annual:
+            from algorithms.runtime.annual_service_replay import finish_annual_replay
+
+            finish_annual_replay(self.model, self.env)
         on_episode_end = getattr(self.model, "on_episode_end", None)
         if callable(on_episode_end):
             episode_boundary_step = max(time_step - 1, 0)
@@ -992,7 +1025,7 @@ def run_episodes(
         total_rewards_across_episodes.append(rewards_summary["sum"])
 
         # Log episode statistics
-        episode_metrics = {}
+        episode_metrics = score.finish(self, episode) if score is not None else {}
 
         for i in range(len(rewards_summary["sum"])):
             episode_metrics[f"Agent_{i}_Episode_Reward_Sum"] = rewards_summary["sum"][i]
