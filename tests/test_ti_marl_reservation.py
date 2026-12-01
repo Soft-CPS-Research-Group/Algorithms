@@ -96,10 +96,19 @@ def test_softcps_reservation_uses_the_decision_interval_for_site_and_phase(tmp_p
     declared = {"grid_import": {"max": 10.0}}
     assert prelimit_exceedance_kwh(snapshot, bundle, step_seconds=900, declared=declared) == pytest.approx(0.625)
     stale = replace(snapshot, observation_parts=(*base.observation_parts[:-1], replace(meters[-1], health=HealthState.STALE)))
-    for unavailable in (replace(snapshot, decision_background_kw={}), stale):
+    wrong_clock = {"meta": {**raw["meta"], "algorithms_decision_background": {
+        **raw["meta"]["algorithms_decision_background"], "time_step": 0,
+    }}}
+    unavailable_frames = [stale, OperatingControl._prepare_outlook(controller, base, wrong_clock, info)]
+    for reading in (None, (8.0, None)):
+        building._ops_service._estimate_non_controllable_base_power = lambda: reading
+        malformed, malformed_info = wrapper.reset()
+        unavailable_frames.append(OperatingControl._prepare_outlook(controller, base, malformed, malformed_info))
+    for unavailable in unavailable_frames:
         with pytest.raises(ReservationUnavailable, match="missing decision-time passive power"):
             read_site_inputs(unavailable, site, 900, 0.05)
-        assert prelimit_exceedance_kwh(unavailable, bundle, step_seconds=900, declared=declared) is None
+        with_phase = {**declared, "phase_import": {"max": {"L1": 10.0}}}
+        assert prelimit_exceedance_kwh(unavailable, bundle, step_seconds=900, declared=with_phase) is None
 
 
 def test_same_deadline_fairness_is_fixed_before_policy_choice():

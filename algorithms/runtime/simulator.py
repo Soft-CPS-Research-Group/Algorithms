@@ -62,15 +62,25 @@ class SimulatorAdapter:
         buildings = getattr(getattr(self.env, "unwrapped", self.env), "buildings", ())
         signed_kw = {}
         for building in buildings:
-            if not getattr(building, "electrical_service_enabled", False) or building.time_step != step:
+            if not getattr(building, "electrical_service_enabled", False) or getattr(building, "time_step", None) != step:
                 continue
             ops = getattr(building, "_ops_service", None)
             estimate = getattr(ops, "_estimate_non_controllable_base_power", None)
-            if callable(estimate):
-                # The dispatch uses this same baseline before inserting the
-                # requested charger, storage and programme-start commands.
-                total, phases = estimate()
-                signed_kw[str(building.name)] = {**phases, "total": total}
+            if not callable(estimate):
+                continue
+            # The dispatch uses this same baseline before inserting the
+            # requested charger, storage and programme-start commands.
+            try:
+                reading = estimate()
+            except (ArithmeticError, IndexError, KeyError, TypeError, ValueError) as error:
+                logger.debug("Decision-time passive power unavailable for {}: {}", building.name, error)
+                continue
+            if not isinstance(reading, tuple) or len(reading) != 2:
+                continue
+            total, phases = reading
+            signed_kw[str(building.name)] = {
+                **(phases if isinstance(phases, Mapping) else {}), "total": total,
+            }
         evidence = {"time_step": step, "signed_kw": signed_kw}
         return {**observations, "meta": {**meta, "algorithms_decision_background": evidence}}
 
