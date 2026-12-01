@@ -53,6 +53,7 @@ class OperatingSnapshot(InterfaceSnapshot):
     measured_peak_kw: float | None = None
     clock_seconds: float = 0.0
     reservation_envelopes: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
+    incentives_by_site: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
 
 
 def samples_for(snapshot, site):
@@ -124,12 +125,18 @@ class ForecastInputs:
     forecast_load includes deferrable programmes and is not a substitute.
     """
 
-    def __init__(self, step_seconds: float, *, metered_export_reserve=False):
+    def __init__(
+        self, step_seconds: float, *, metered_export_reserve=False, adaptive_reservation_error=None
+    ):
         if not math.isfinite(step_seconds) or step_seconds <= 0:
             raise ValueError("step_seconds must be positive")
         self.step_seconds = step_seconds
         self.history = {}
         self.feedback = defaultdict(PhysicalForecastFeedback)
+        self.adaptive_reservation_error = (
+            metered_export_reserve if adaptive_reservation_error is None else adaptive_reservation_error
+        )
+        self.frozen_calibration = {}
         self.export_feedback = (
             defaultdict(PassiveExportFeedback)
             if metered_export_reserve and step_seconds == BLOCK_SECONDS
@@ -209,6 +216,10 @@ class ForecastInputs:
                     error = tuple(max(error_kw, e) for e in error)
                 else:
                     error = (error_kw, error_kw)
+            if not self.adaptive_reservation_error:
+                if error is not None:
+                    self.frozen_calibration.setdefault(site, error)
+                error = self.frozen_calibration.get(site)
             feedback = self.feedback[site]
             # Only a fresh local meter can validate the forecast. The
             # policy can still consume stale estimates with a quality flag.
@@ -287,7 +298,7 @@ class ForecastInputs:
                     tuple(map(tuple, quality.tolist())),
                     issue,
                     receipt,
-                    feedback.effective_margin(error),
+                    feedback.effective_margin(error) if self.adaptive_reservation_error else error,
                     feedback.residual_block,
                     feedback.residual_as_of,
                     feedback.residual,
@@ -469,10 +480,7 @@ def reservation_envelopes(snapshot, registry, error_kw):
         margin = curve.calibration_error_kw
         if error_kw is not None:
             floor = margin or (error_kw, error_kw)
-            margin = tuple(
-                max(error_kw, old, observed)
-                for old, observed in zip(floor, curve.max_abs_residual_kw)
-            )
+            margin = tuple(max(error_kw, old) for old in floor)
         if margin is None:
             continue
         phase = re.search(r"_phase_(L[123])_", constraint.constraint_id)

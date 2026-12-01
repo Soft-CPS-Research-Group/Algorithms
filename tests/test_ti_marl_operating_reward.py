@@ -63,6 +63,24 @@ def test_rejects_corrupt_or_incomplete_optional_measurement():
         proposal_exceedance_kwh(0, [0, 0, 0], [-1], 900)
 
 
+def test_native_request_measures_passive_exceedance_with_unbound_neutral_slots():
+    from types import SimpleNamespace
+
+    from algorithms.runtime.action_audit import measure_requested_exceedance
+
+    building = SimpleNamespace(
+        name="A",
+        electrical_service_enabled=True,
+        _electrical_service_limits={"total": {"import_kw": 3.0}},
+        deferrable_appliances=[],
+        _ops_service=SimpleNamespace(_estimate_non_controllable_base_power=lambda: (4.0, {})),
+    )
+    env = SimpleNamespace(seconds_per_time_step=900, buildings=[building])
+    snapshot = SimpleNamespace(groups_for=lambda site: ())
+    assert measure_requested_exceedance(env, snapshot, ("A",), (("unknown",),), [[0]]) == 0.25
+    assert measure_requested_exceedance(env, snapshot, ("A",), (("unknown",),), [[1]]) is None
+
+
 def test_measured_ev_shortfall_is_counted_once_through_departure():
     from types import SimpleNamespace
 
@@ -121,7 +139,7 @@ def test_native_evidence_is_preserved_and_conflicts_are_visible():
         merge_reward_evidence(reported, {"dr_cost_eur": 2.0})
 
 
-def test_only_verified_supervisor_replaces_raw_proposal_for_prelimit_evidence(monkeypatch):
+def test_reward_uses_the_reconciled_request_or_the_wrapper_audit(monkeypatch):
     from types import SimpleNamespace
 
     from algorithms.ti_marl.operational import OperatingControl
@@ -136,12 +154,15 @@ def test_only_verified_supervisor_replaces_raw_proposal_for_prelimit_evidence(mo
 
     monkeypatch.setattr(reservation_metrics, "prelimit_exceedance_kwh", measure)
     terms = dict.fromkeys(TERM_WEIGHTS, 0.0)
-    terms["proposal_exceedance_kwh"] = 7.0
+    del terms["proposal_exceedance_kwh"]
     pending = {
         "raw_bundles": [ns(agent_id="A", kwh=5), ns(agent_id="B", kwh=None)],
         # Reverse the ordering to check the site binding.
         "final_bundles": [ns(agent_id="B", kwh=2), ns(agent_id="A", kwh=0)],
-        "prefix_traces": {"A": ns(supervised=False), "B": ns(supervised=True)},
+        "prefix_traces": {
+            "A": ns(supervised=False, unresolved=False),
+            "B": ns(supervised=True, unresolved=False),
+        },
         "reservations": {"B": {"verified": True}},
     }
     agent = ns(
@@ -155,12 +176,14 @@ def test_only_verified_supervisor_replaces_raw_proposal_for_prelimit_evidence(mo
         _latest_diagnostics={},
         compiler=ns(interface_registry=ns(for_agent=lambda _: ns(constraints={}))),
     )
-    assert OperatingControl._real_reward(agent, None, []) == pytest.approx(-210)
-    assert calls == [("A", 5), ("B", 2)]
+    assert OperatingControl._real_reward(agent, None, []) == pytest.approx(-60)
+    assert calls == [("B", 2), ("A", 0)]
     agent.realised_reward = None
-    terms["proposal_exceedance_kwh"] = 6
-    with pytest.raises(ValueError, match="disagree"):
-        OperatingControl._real_reward(agent, None, [])
+    calls.clear()
+    terms["proposal_exceedance_kwh"] = 1
+    assert OperatingControl._real_reward(agent, None, []) == pytest.approx(-30)
+    assert calls == []
+    agent.realised_reward = None
     pending["reservations"]["B"]["verified"] = False
     with pytest.raises(ValueError, match="Unverified"):
         OperatingControl._real_reward(agent, None, [])

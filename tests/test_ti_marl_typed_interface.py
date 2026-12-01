@@ -25,6 +25,25 @@ def _write(path: Path, payload) -> Path:
     return path
 
 
+def test_demand_response_request_uses_typed_community_service_fields():
+    from algorithms.ti_marl.contracts.profile_registry import CapabilityProfileRegistry, channel_for
+
+    profiles = CapabilityProfileRegistry()
+    for field, unit in (
+        ("dr_active", "boolean"),
+        ("dr_target_power_kw", "kW"),
+        ("dr_activation_price_eur_per_kwh", "EUR/kWh"),
+    ):
+        channel = channel_for("district", field)
+        assert channel == "service"
+        defaults = profiles.observation_defaults(
+            sensor_type="community_aggregate_service", channel=channel,
+            observation=field, scope="community", unit=None,
+        )
+        assert defaults["semantic_type"] == "community_signal"
+        assert defaults["unit"] == unit and defaults["policy_input"]
+
+
 def test_per_agent_interface_is_human_readable_and_compiles(tmp_path):
     directory = write_typed_interfaces(tmp_path / "interfaces", ("Building_1", "Building_2"))
     definition = TypedAgentInterface.load(directory / "Building_1.yaml")

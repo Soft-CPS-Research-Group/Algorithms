@@ -95,7 +95,7 @@ def _programme_start_kw(appliance, action, hours):
     return 0.0
 
 
-def _requested_controls(building, groups, row, hours):
+def _requested_controls(building, groups, row, hours, *, allow_unbound_zeros=False):
     """Keep the raw intent for feasibility and the native kW request for electrical loading."""
     ops = building._ops_service
     appliances = {str(item.name): item for item in building.deferrable_appliances or ()}
@@ -161,7 +161,8 @@ def _requested_controls(building, groups, row, hours):
             devices[slot]["previous_energy_kwh"] = _reading(
                 appliance.electricity_consumption, building.time_step
             )
-    if set(row) - devices.keys():
+    unbound = set(row) - devices.keys()
+    if unbound and (not allow_unbound_zeros or any(row[slot] for slot in unbound)):
         raise ReservationUnavailable("Submitted action slots have no typed equipment binding")
     return commands, devices
 
@@ -175,6 +176,32 @@ def _requested_measurement(building, devices, limits, seconds):
         for phase, power_kw in ops._split_power_by_connection(power, device["phase"]).items():
             phases[phase] += power_kw
     return _electrical_measurement(total, phases, limits, seconds)
+
+
+def measure_requested_exceedance(env, snapshot, building_names, action_names, actions):
+    """Measure the submitted SoftCPS slots before the simulator advances."""
+    by_name = {building.name: building for building in env.buildings}
+    seconds = float(env.seconds_per_time_step)
+    excesses = []
+    for site, names, vector in zip(building_names, action_names, actions, strict=True):
+        building = by_name[site]
+        if not building.electrical_service_enabled:
+            continue
+        row = dict(zip(names, map(float, vector), strict=True))
+        try:
+            _, devices = _requested_controls(
+                building, snapshot.groups_for(site), row, seconds / 3600, allow_unbound_zeros=True
+            )
+            measurement = _requested_measurement(
+                building, devices, building._electrical_service_limits, seconds
+            )
+        except ReservationUnavailable:
+            return None
+        excess = measurement["exceedance_kwh"]
+        if excess is None:
+            return None
+        excesses.append(excess)
+    return math.fsum(excesses)
 
 
 def _applied_measurement(building, step, limits, seconds, phase_names):
@@ -277,7 +304,12 @@ class RequestedActionAudit:
         self.episode = episode
         self.layout = None
         self.periods = defaultdict(Counter)
-        self.independent = controller.config["pipeline"][0]["algorithm"] in {
+        stage = controller.config["pipeline"][0]
+        timarl_independent = (
+            stage["algorithm"] == "TIMARL"
+            and getattr(controller.model, "method_variant", None) == "V1-Independent"
+        )
+        self.independent = timarl_independent or stage["algorithm"] in {
             "MAT",
             "ThesisMAPPO",
             "PaddedMAPPO",

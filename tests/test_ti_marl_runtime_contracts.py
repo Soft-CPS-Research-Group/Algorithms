@@ -71,6 +71,8 @@ def test_simulator_and_mapping_gateway_frames_compile_identically(tmp_path):
     from_simulator = compiler.compile_frame(simulator_frame)
     from_gateway = compiler.compile_frame(mapped)
     assert from_simulator.snapshot_hash == from_gateway.snapshot_hash
+    group = next(group for group in from_simulator.action_groups if group.group_type == "ev_session")
+    assert group.related_entity_ids == ("EV_1",)
 
 
 @pytest.mark.parametrize("agent_count", [1, 17, 50, 100])

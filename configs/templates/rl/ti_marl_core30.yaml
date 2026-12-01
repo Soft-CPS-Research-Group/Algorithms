@@ -1,8 +1,12 @@
 schema_version: algorithms.config.v1
 metadata:
   experiment_name: TI-MARL Core-30
-  run_name: V2 short training
+  run_name: V5-Choice-Critic short training
 tracking:
+  action_audit:
+    typed_interfaces_dir: runs/ti-marl-inputs/interfaces
+    simulator_bindings_path: runs/ti-marl-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: runs/ti-marl-inputs/forecasts.jsonl
   mlflow_enabled: false
   system_metrics_enabled: false
 simulator:
@@ -31,7 +35,7 @@ pipeline:
   - algorithm: TIMARL
     count: 1
     hyperparameters:
-      method_variant: v2
+      method_variant: V5-Choice-Critic
       typed_interfaces_dir: runs/ti-marl-inputs/interfaces
       simulator_bindings_path: runs/ti-marl-inputs/interfaces/technology_bindings/simulator.yaml
       issued_forecasts_path: runs/ti-marl-inputs/forecasts.jsonl

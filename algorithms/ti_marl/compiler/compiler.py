@@ -724,6 +724,7 @@ class TypedInterfaceCompiler:
                     adapter_target_entity_id=entity.entity_id,
                     reservation_profile=actuator.reservation_profile,
                     phase_weights=actuator.phase_weights,
+                    related_entity_ids=entity.related_entity_ids,
                 )
             )
         return tuple(sorted(groups, key=lambda item: item.group_id))

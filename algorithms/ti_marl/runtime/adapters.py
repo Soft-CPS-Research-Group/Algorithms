@@ -180,6 +180,15 @@ class SimulatorAdapter:
     ) -> Tuple[Tuple[TypedRuntimeEntity, ...], Mapping[Tuple[str, str], int]]:
         table_specs = self.entity_specs.get("tables", {})
         tables = payload.get("tables", {})
+        edges = payload.get("edges", {})
+        ev_ids = table_specs.get("ev", {}).get("ids", ())
+        ev_links = ("charger_to_ev_connected", "charger_to_ev_incoming")
+        related_by_charger: Dict[int, set[str]] = {}
+        for relation in ev_links:
+            for charger, ev in self._active_edges(edges, relation):
+                if 0 <= ev < len(ev_ids):
+                    related_by_charger.setdefault(charger, set()).add(str(ev_ids[ev]))
+        has_ev_links = any(relation in edges for relation in ev_links)
         result = []
         lookup: Dict[Tuple[str, str], int] = {}
         for entity_type, spec in table_specs.items():
@@ -207,6 +216,10 @@ class SimulatorAdapter:
                         owner_agent_id=owner,
                         active=True,
                         values=values,
+                        related_entity_ids=(
+                            tuple(sorted(related_by_charger.get(row, ())))
+                            if entity_type == "charger" and has_ev_links else None
+                        ),
                     )
                 )
         return tuple(sorted(result, key=lambda item: (item.entity_type, item.entity_id))), lookup
@@ -637,15 +650,18 @@ class SimulatorAdapter:
             if kind == "charger"
         }
         for relation in ("charger_to_ev_connected", "charger_to_ev_incoming"):
-            pairs = tuple(self._edge_pairs(edges.get(relation)))
-            mask = np.asarray(edges.get(f"{relation}_mask", []), dtype=np.float64).reshape(-1)
-            for index, (charger_row, ev_row) in enumerate(pairs):
-                if index < len(mask) and mask[index] <= 0.5:
-                    continue
+            for charger_row, ev_row in self._active_edges(edges, relation):
                 owner = charger_owner.get(charger_row)
                 if owner is not None and ev_row >= 0:
                     owners[("ev", ev_row)] = owner
         return owners
+
+    @classmethod
+    def _active_edges(cls, edges, relation):
+        mask = np.asarray(edges.get(f"{relation}_mask", []), dtype=np.float64).reshape(-1)
+        for index, pair in enumerate(cls._edge_pairs(edges.get(relation))):
+            if index >= len(mask) or mask[index] > 0.5:
+                yield pair
 
     def _owner_for_target(self, target_type: str, target_id: str) -> Optional[str]:
         if target_type == "building" and target_id in self.registry.interfaces:
@@ -755,6 +771,10 @@ class MappingTelemetryAdapter:
                 owner_agent_id=row.get("owner_agent_id"),
                 active=bool(row.get("active", True)),
                 values={str(key): float(value) for key, value in row.get("values", {}).items()},
+                related_entity_ids=(
+                    tuple(str(item) for item in row["related_entity_ids"])
+                    if row.get("related_entity_ids") is not None else None
+                ),
             )
             for row in payload.get("entities", [])
         )

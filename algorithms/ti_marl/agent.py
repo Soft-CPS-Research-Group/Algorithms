@@ -17,6 +17,7 @@ import yaml
 
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.agents.maddpg_agent import _select_torch_device
+from algorithms.configuration.agents import canonical_timarl_variant
 from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
 from algorithms.ti_marl.contracts.compatibility import CompatibilitySignature
 from algorithms.ti_marl.contracts.models import TypedTransition, canonical_value
@@ -123,14 +124,26 @@ class TypedController(BaseAgent):
         self.allow_checkpoint_compiler_migration = bool(
             hyper.get("allow_checkpoint_compiler_migration", False)
         )
-        self.method_variant = str(hyper.get("method_variant", "legacy"))
-        if self.method_variant not in {"legacy", "v0", "v1", "v1c", "v2"}:
+        self.method_variant = canonical_timarl_variant(
+            str(hyper.get("method_variant", "legacy"))
+        )
+        credit_assignments = {
+            "V1-Independent": "site_return",
+            "V2-Site-Return": "site_return",
+            "V3-Site-Critic": "site_critic",
+            "V4-Choice-Return": "choice_return",
+            "V5-Choice-Critic": "prefix",
+        }
+        if self.method_variant != "legacy" and self.method_variant not in credit_assignments:
             raise ValueError(f"Unknown TI-MARL method variant {self.method_variant!r}")
         self.thesis_method = self.method_variant != "legacy"
         if self.thesis_method:
             from algorithms.ti_marl.learning.prefix_ppo import PrefixPPO
             from algorithms.ti_marl.policy.joint import JointActor, PrefixCritic
 
+            if checkpoint_cfg.get("resume_training") and checkpoint_cfg.get("resume_mode", "weights") == "weights":
+                self.restore_optimizers = checkpoint_cfg.get("restore_optimizers") is True
+                self.restore_rollout = checkpoint_cfg.get("restore_replay_buffer") is True
             if (hyper.get("behavior_cloning") or {}).get("enabled", False):
                 raise ValueError("TI-MARL thesis variants require on-policy collection")
             if hyper.get("policy_anchor_reset_on_resume", False):
@@ -152,8 +165,8 @@ class TypedController(BaseAgent):
         if self.actor_readout in {"household", "household_start"}:
             from algorithms.ti_marl.policy.household import HouseholdActor
 
-            if self.method_variant != "v2":
-                raise ValueError("The household readout requires TI-MARL V2")
+            if self.method_variant != "V5-Choice-Critic":
+                raise ValueError("The household readout requires V5-Choice-Critic")
             actor_class = HouseholdActor
         self.actor = actor_class(
             self.compiler.type_registry,
@@ -197,10 +210,9 @@ class TypedController(BaseAgent):
             )
             self.actor.tolerance_soc = float(feasibility_cfg.get("ev_service_tolerance_ratio", 0.05))
             self.actor.departure_margin_seconds = float(hyper.get("departure_margin_seconds", 0.0))
+            self.actor.reservation_failure = hyper.get("reservation_failure", "no_action")
             critic_class = PrefixCritic
-            self.policy_credit_assignment = {
-                "v0": "site_return", "v1": "site_return", "v1c": "site_critic", "v2": "prefix"
-            }[self.method_variant]
+            self.policy_credit_assignment = credit_assignments[self.method_variant]
         self.critic = critic_class(
             self.compiler.type_registry,
             d_model=d_model,
@@ -883,7 +895,26 @@ class TypedController(BaseAgent):
             self._latest_diagnostics["TI_MARL/supervised_site_decisions"] = sum(
                 trace.supervised for trace in evaluation.traces.values()
             )
+            self._latest_diagnostics["TI_MARL/no_action_site_decisions"] = sum(
+                trace.unresolved for trace in evaluation.traces.values()
+            )
         return commands
+
+    def audit_action_proposal(self):
+        """Return the pre-reconciliation action in the simulator's slot order."""
+        if self._pending is None:
+            return None
+        if not self.thesis_method:
+            return self._pending["commands"]
+        snapshot = self._pending["snapshot"]
+        bundles = self._pending["raw_bundles"]
+        vectors = self.codec.encode(snapshot, bundles)
+        proposed = {bundle.agent_id for bundle in bundles}
+        traces = self._pending["prefix_traces"]
+        return [
+            vector if site in proposed and traces[site].has_policy_decision else None
+            for site, vector in zip(self.codec.building_names, vectors, strict=True)
+        ]
 
     def _action_mode_diagnostics(
         self,
@@ -1176,14 +1207,18 @@ class TypedController(BaseAgent):
             from algorithms.ti_marl.learning.prefix_ppo import PrefixStep
 
             community, adjustments = self._thesis_rewards(current, rewards)
+            community_value = None
             with torch.no_grad():
-                next_values = {
-                    key: float(value) for key, value in self.critic(following).items()
-                }
+                if adjustments:
+                    values, value = self.critic.prefix_values(following, include_community=True)
+                    community_value = float(value)
+                    next_values = {key: float(prefix[0]) for key, prefix in values.items()}
+                else:
+                    next_values = {key: float(value) for key, value in self.critic(following).items()}
             step = PrefixStep(
                 current, self._pending["prefix_traces"], community, adjustments,
                 next_values, bool(terminated), bool(truncated),
-                self.actor.step_seconds,
+                self.actor.step_seconds, community_value,
             )
         else:
             with torch.no_grad():
@@ -1498,6 +1533,8 @@ class TypedController(BaseAgent):
         }
         architecture.setdefault("actor_group_context", "local")
         architecture.setdefault("policy_credit_assignment", "joint_agent")
+        if "method_variant" in architecture:
+            architecture["method_variant"] = canonical_timarl_variant(architecture["method_variant"])
         if architecture != expected_architecture:
             raise ValueError(
                 "TIMARL checkpoint learning architecture does not match: "
@@ -1519,6 +1556,9 @@ class TypedController(BaseAgent):
         if not compatible and not compiler_migration:
             raise ValueError("TIMARL checkpoint compatibility signature is not accepted")
         self._restore_extra_policy_state(payload.get("extra_policy_state", {}))
+        compatible_training_state = not self.thesis_method or (
+            "site_inventory.weight" in payload["actor"] and "site_inventory.weight" in payload["critic"]
+        )
         self.actor.load_state_dict(payload["actor"])
         self.critic.load_state_dict(payload["critic"])
         if self.group_critic is not None:
@@ -1530,8 +1570,8 @@ class TypedController(BaseAgent):
             self.group_critic.load_state_dict(group_critic_state)
         self.learner.load_state_dict(
             payload["learner"],
-            restore_optimizers=self.restore_optimizers,
-            restore_rollout=self.restore_rollout,
+            restore_optimizers=self.restore_optimizers and compatible_training_state,
+            restore_rollout=self.restore_rollout and compatible_training_state,
         )
         if self.policy_anchor_reset_on_resume:
             self.learner.reset_policy_anchor()
@@ -1539,7 +1579,10 @@ class TypedController(BaseAgent):
         if self.behavior_cloning is not None:
             self.behavior_cloning.load_state_dict(payload["behavior_cloning"])
         rng = payload.get("rng", {})
-        if rng:
+        if rng and (
+            not self.thesis_method
+            or (compatible_training_state and (self.restore_optimizers or self.restore_rollout))
+        ):
             random.setstate(rng["python"])
             np.random.set_state(rng["numpy"])
             torch.set_rng_state(rng["torch"].cpu())

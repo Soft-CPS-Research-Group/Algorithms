@@ -1345,14 +1345,12 @@ class TypedActor(nn.Module):
     ) -> int:
         if part.sensor_id == group.module_id:
             return 0
-        group_suffix = group.module_id.rsplit("_", 1)[-1]
-        sensor_suffix = part.sensor_id.rsplit("_", 1)[-1]
-        if (
-            group.group_type == "ev_session"
-            and part.sensor_type == "ev_session"
-            and group_suffix == sensor_suffix
-        ):
-            return 0
+        if group.group_type == "ev_session" and part.sensor_type == "ev_session":
+            if group.related_entity_ids is not None:
+                if part.source_entity_id in group.related_entity_ids:
+                    return 0
+            elif group.module_id.rsplit("_", 1)[-1] == part.sensor_id.rsplit("_", 1)[-1]:
+                return 0
         if part.scope == "community":
             return 3
         if part.scope == "local":

@@ -210,6 +210,7 @@ class ActionGroupInstance:
     reservation_profile: Tuple[Tuple[str, float], ...] = ()
     phase_weights: Tuple[Tuple[str, float], ...] = ()
     output_unconfirmed: bool = False
+    related_entity_ids: Optional[Tuple[str, ...]] = None
 
 
 @dataclass(frozen=True)

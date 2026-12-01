@@ -149,11 +149,12 @@ def play(session, agent, manager, probe, phase, *, excess_price=0.0):
         )
         if manager:
             frame = replace(frame, measured_peak_kw=manager.peak.peak)
-            frame = replace(frame, incentive=manager.curve_for(frame, training=phase != "eval"))
+            curves = manager.curves_for(frame, training=phase != "eval")
+            frame = replace(frame, incentives_by_site=curves)
         with torch.no_grad():
             action = agent.actor(frame, deterministic=not training_leaf)
         trace = action.traces[probe.site]
-        assert not trace.supervised
+        assert trace.has_policy_decision
         decision = action.executed[0].decisions[0]
         charge = decision.fraction * POWER * DT if decision.mode == "CHARGE_EV" else 0.0
         price, solar, _ = session.window(t)
@@ -173,6 +174,7 @@ def play(session, agent, manager, probe, phase, *, excess_price=0.0):
             energy_cost_eur=bill,
             ev_deficit_kwh=chargeable_deficit,
             ev_tolerance_kwh=deficit - protected if final else 0.0,
+            ev_excess_kwh=excess_delivered_kwh(stored, target * CAPACITY, charge),
         )
         reward = operating_reward(
             {"thesis_reward_terms": ledger},
@@ -181,8 +183,7 @@ def play(session, agent, manager, probe, phase, *, excess_price=0.0):
             penalties=agent.reward_penalties,
         ).value
         if excess_price:
-            added_excess = excess_delivered_kwh(stored, target * CAPACITY, charge)
-            reward -= excess_price * added_excess / agent.reference_sites
+            reward -= excess_price * ledger["ev_excess_kwh"] / agent.reference_sites
         if manager:
             rise = manager.peak.observe(frame.clock_seconds, 900.0, imported, max(0.0, -balance))
             if training_manager:
@@ -190,7 +191,7 @@ def play(session, agent, manager, probe, phase, *, excess_price=0.0):
                     reward - manager.peak_weight * rise / agent.reference_sites, 900.0
                 )
             elif training_leaf:
-                adjustments = {probe.site: -frame.incentive[0] * imported / agent.reference_sites}
+                adjustments = {probe.site: -curves[probe.site][0] * imported / agent.reference_sites}
         if training_leaf:
             # Every rollout contains whole terminated sessions; there is no bootstrap at a cut.
             agent.learner.rollout.add(
@@ -236,6 +237,8 @@ def run(args):
     torch.set_num_threads(1)
     saved = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     agent = TIMARL(saved["configuration"])
+    if agent.reference_sites is None:
+        agent.reference_sites = saved.get("extra_policy_state", {}).get("reference_sites") or 1
     agent.actor.load_state_dict(saved["actor"])
     agent.critic.load_state_dict(saved["critic"])
     agent.actor.step_seconds = 900.0

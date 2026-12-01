@@ -9,14 +9,15 @@ from typing import Mapping
 
 import torch
 from torch import Tensor, nn
-from torch.distributions import Beta, Categorical
+from torch.distributions import Beta, Categorical, kl_divergence
 from torch.nn import functional as F
 
+from algorithms.configuration.agents import canonical_timarl_variant
 from algorithms.ti_marl.contracts.models import ActionDecision, InterfaceSnapshot, LocalActionBundle
 from algorithms.ti_marl.policy.forecast_encoder import ForecastEncoder
 from algorithms.ti_marl.policy.networks import TypedActor, TypedSnapshotEncoder
 from algorithms.ti_marl.runtime.reservation import SiteReservation, group_order_for
-from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible, ReservationUnavailable
 
 
 def has_power(mode: str) -> bool:
@@ -41,6 +42,7 @@ class Choice:
     margins_kw: tuple[float | None, float | None] = (None, None)
     # Fractions protected and completion times, learned only after the witness is fixed.
     witness: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    behavior_parameters: tuple[float, ...] = ()
 
     def domain_features(self, mode_count):
         mask = [0.0] * mode_count
@@ -71,6 +73,11 @@ class SiteTrace:
     order: tuple[str, ...]
     choices: tuple[Choice, ...]
     supervised: bool = False
+    unresolved: bool = False
+
+    @property
+    def has_policy_decision(self):
+        return not (self.supervised or self.unresolved)
 
 
 @dataclass
@@ -185,19 +192,48 @@ class ConstraintMessages(nn.Module):
         return dict(zip(keys, tokens.unbind()))
 
 
+class SiteInventory(nn.Linear):
+    """Preserve counts and rated power by type alongside attentive pooling."""
+
+    def __init__(self, group_index, width):
+        super().__init__(4 * len(group_index), width, bias=False)
+        self.group_index = group_index
+        nn.init.zeros_(self.weight)
+
+    def forward(self, groups_by_site):
+        rows = []
+        for groups in groups_by_site:
+            totals = [[0.0] * 4 for _ in self.group_index]
+            for group in groups:
+                values = totals[self.group_index[group.group_type]]
+                values[0] += 1
+                values[1] += group.max_charge_power_kw
+                values[2] += group.max_discharge_power_kw
+                values[3] += group.activation_power_kw
+            rows.append([log1p(value) for values in totals for value in values])
+        return super().forward(self.weight.new_tensor(rows))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # A previous checkpoint starts with exactly its original representation.
+        state_dict.setdefault(prefix + "weight", torch.zeros_like(self.weight))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
 class JointActor(TypedActor):
     """Sample all modes first, fix a witness, then sample each required power."""
 
     def __init__(self, *args, variant: str, **kwargs):
         super().__init__(*args, **kwargs)
-        self.variant = variant
+        self.variant = canonical_timarl_variant(variant)
         self.forecasts = ForecastEncoder(self.d_model)
+        self.site_inventory = SiteInventory(self.group_index, self.d_model)
         self.connections = ConstraintMessages(self.d_model, kwargs["relation_layers"])
-        self.independent = variant == "v0"
+        self.independent = self.variant == "V1-Independent"
         self.step_seconds = 900.0
         self.tolerance_soc = 0.05
         self.departure_margin_seconds = 0.0
         self.reserve_programmes_in_certified_window = False
+        self.reservation_failure = "no_action"
         self.order_seed = 0
         self.memory = PrefixMemory(self.d_model, max(map(len, self.group_modes.values())))
         self.domain_context = nn.Linear(8 + self.memory.mode_count, self.d_model)
@@ -210,8 +246,8 @@ class JointActor(TypedActor):
             return {}
         device = next(self.parameters()).device
         local, parts = self._encode_actor_requests(requests, device)
-        local = local + self.forecasts(snapshot, snapshot.agent_ids)
         groups = [snapshot.groups_for(site) for site in snapshot.agent_ids]
+        local = local + self.forecasts(snapshot, snapshot.agent_ids) + self.site_inventory(groups)
         flat = self._group_contexts_many(requests, groups, local, device, preencoded_parts=parts)
         offset, result = 0, {}
         for i, (site, site_groups) in enumerate(zip(snapshot.agent_ids, groups)):
@@ -255,11 +291,13 @@ class JointActor(TypedActor):
         if c.stage == "mode":
             idx = dist.probs.argmax() if deterministic else dist.sample()
             c = replace(c, mode=c.allowed[int(idx)])
+            parameters = tuple(dist.logits.detach().tolist())
         else:
             sample = float(dist.mean if deterministic else dist.sample())
             c = replace(c, unit_sample=sample, fraction=c.lower + (c.upper - c.lower) * sample)
+            parameters = (float(dist.concentration1.detach()), float(dist.concentration0.detach()))
         score, _ = self._score(dist, c, group_context)
-        return replace(c, old_log_prob=float(score.detach()))
+        return replace(c, old_log_prob=float(score.detach()), behavior_parameters=parameters)
 
     def _decode_site(self, snapshot, site, domain, site_latent, contexts, deterministic):
         order = tuple(domain.group_order)
@@ -356,31 +394,43 @@ class JointActor(TypedActor):
     def forward(self, snapshot: InterfaceSnapshot, *, deterministic: bool = False):
         raw, final, traces, diagnostics = [], [], {}, {}
         for site, (latent, contexts) in self._contexts(snapshot).items():
-            # If even the initial reservation is unavailable, there is no verified
-            # command to hand to the supervisor. Propagate the failure before dispatch.
-            domain = SiteReservation.from_snapshot(
-                snapshot,
-                site,
-                step_seconds=self.step_seconds,
-                order_seed=self.order_seed,
-                tolerance_soc=self.tolerance_soc,
-                departure_margin_seconds=self.departure_margin_seconds,
-                reserve_programmes_in_certified_window=self.reserve_programmes_in_certified_window,
-            )
+            domain = None
             try:
+                domain = SiteReservation.from_snapshot(
+                    snapshot,
+                    site,
+                    step_seconds=self.step_seconds,
+                    order_seed=self.order_seed,
+                    tolerance_soc=self.tolerance_soc,
+                    departure_margin_seconds=self.departure_margin_seconds,
+                    reserve_programmes_in_certified_window=self.reserve_programmes_in_certified_window,
+                )
                 proposal, verified, traces[site], diagnostics[site] = self._decode_site(
                     snapshot, site, domain, latent, contexts, deterministic
                 )
             except ReservationUnavailable as error:
-                verified = domain.verified_fallback(site)
                 proposal = LocalActionBundle(site, ())
-                traces[site] = SiteTrace(tuple(domain.group_order), (), supervised=True)
-                diagnostics[site] = {"supervised": True, "verified": True, "reason": str(error)}
+                order = group_order_for(snapshot, site, self.order_seed)
+                if self.reservation_failure == "verified_fallback":
+                    if domain is None:
+                        raise
+                    verified = domain.verified_fallback(site)
+                    traces[site] = SiteTrace(tuple(order), (), supervised=True)
+                    diagnostics[site] = {"supervised": True, "verified": True, "reason": str(error)}
+                else:
+                    verified = proposal
+                    traces[site] = SiteTrace(tuple(order), (), unresolved=True)
+                    diagnostics[site] = {
+                        "no_action": True,
+                        "verified": False,
+                        "status": "infeasible" if isinstance(error, ReservationInfeasible) else "unresolved",
+                        "reason": str(error),
+                    }
             raw.append(proposal)
             final.append(verified)
         return JointEvaluation(tuple(raw), tuple(final), traces, diagnostics)
 
-    def replay(self, snapshot: InterfaceSnapshot, traces: Mapping[str, SiteTrace]):
+    def replay(self, snapshot: InterfaceSnapshot, traces: Mapping[str, SiteTrace], *, include_kl=False):
         """Evaluate only sampled choices using the recorded order, mask and interval."""
         result = {}
         for site, (latent, contexts) in self._contexts(snapshot).items():
@@ -392,7 +442,22 @@ class JointActor(TypedActor):
                 if choice.sampled:
                     dist = self._distribution(group, state, choice)
                     score, entropy = self._score(dist, choice, group)
-                    scores.append((k, score, entropy))
+                    recorded_score = (k, score, entropy)
+                    if include_kl:
+                        if choice.behavior_parameters:
+                            parameters = score.new_tensor(choice.behavior_parameters)
+                            previous = (
+                                Categorical(logits=parameters)
+                                if choice.stage == "mode"
+                                else Beta(*parameters.unbind())
+                            )
+                            with torch.no_grad():
+                                divergence = kl_divergence(previous, dist).clamp_min(0)
+                        else:
+                            log_ratio = score.detach() - choice.old_log_prob
+                            divergence = log_ratio.expm1() - log_ratio
+                        recorded_score = (*recorded_score, divergence)
+                    scores.append(recorded_score)
                 if not self.independent:
                     state = self.memory.extend(state, group, choice)
             result[site] = scores
@@ -411,6 +476,7 @@ class PrefixCritic(nn.Module):
         self.connections = ConstraintMessages(d_model, relation_layers)
         types = type_registry["action_group_types"]
         self.group_index = {name: i for i, name in enumerate(sorted(types))}
+        self.site_inventory = SiteInventory(self.group_index, d_model)
         self.group_type = nn.Embedding(len(types), d_model)
         self.memory = PrefixMemory(d_model, max(len(data["modes"]) for data in types.values()))
         self.centralised = centralised
@@ -419,16 +485,25 @@ class PrefixCritic(nn.Module):
         self.value_head = nn.Sequential(
             nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, 1)
         )
+        self.community_reward_value = nn.Linear(d_model, 1)
+        nn.init.zeros_(self.community_reward_value.weight)
+        nn.init.zeros_(self.community_reward_value.bias)
         self.order_seed = 0
 
-    def prefix_values(self, snapshot, traces=None):
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        for key, value in self.community_reward_value.state_dict().items():
+            state_dict.setdefault(prefix + "community_reward_value." + key, torch.zeros_like(value))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def prefix_values(self, snapshot, traces=None, *, include_community=False):
         sites = snapshot.agent_ids
         if not sites:
-            return {}
+            return ({}, self.community_reward_value.weight.new_zeros(())) if include_community else {}
         device = next(self.parameters()).device
         requests = [(snapshot, site) for site in sites]
+        groups_by_site = [snapshot.groups_for(site) for site in sites]
         local, parts, encoded = self.encoder.forward_many_with_parts(requests, device)
-        local = local + self.forecasts(snapshot, sites)
+        local = local + self.forecasts(snapshot, sites) + self.site_inventory(groups_by_site)
         if self.centralised:
             community = torch.sum(self.site_score(local).softmax(dim=0) * local, dim=0)
             counts = local.new_tensor(
@@ -454,7 +529,7 @@ class PrefixCritic(nn.Module):
             queries = self.site_query(local)
         values, offset = {}, 0
         for i, site in enumerate(sites):
-            groups = snapshot.groups_for(site)
+            groups = groups_by_site[i]
             context = {}
             for g in groups:
                 indices = [
@@ -485,6 +560,9 @@ class PrefixCritic(nn.Module):
                 prefix_indices.append(len(states) - 1)
             prefix_values = self.value_head(torch.stack(states)).squeeze(-1)
             values[site] = prefix_values[prefix_indices]
+        if include_community:
+            base_context = community if self.centralised else local.mean(dim=0)
+            return values, self.community_reward_value(base_context).squeeze(-1)
         return values
 
     def forward(self, snapshot):

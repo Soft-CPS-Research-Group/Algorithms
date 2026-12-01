@@ -11,7 +11,7 @@ from algorithms.ti_marl.learning.prefix_ppo import PrefixStep, credit_for_stages
 from tests.test_ti_marl_policy_runtime import agent_config, compile_snapshot
 
 
-def storage_site(tmp_path, variant="v2"):
+def storage_site(tmp_path, variant="V5-Choice-Critic"):
     _, snap = compile_snapshot(tmp_path, buildings=("Building_1",))
     group = next(g for g in snap.action_groups if g.group_type == "stationary_storage")
     group = replace(group, reservation_profile=(("hourly_loss", 0.0), ("battery_efficiency", 0.94)))
@@ -41,7 +41,9 @@ def storage_site(tmp_path, variant="v2"):
     return agent, snapshot
 
 
-@pytest.mark.parametrize("variant", ["v0", "v1", "v1c", "v2"])
+@pytest.mark.parametrize("variant", [
+    "V1-Independent", "V2-Site-Return", "V3-Site-Critic", "V4-Choice-Return", "V5-Choice-Critic",
+])
 def test_joint_replay_uses_recorded_order_and_physical_density(tmp_path, variant):
     agent, snapshot = storage_site(tmp_path, variant)
     with torch.no_grad():
@@ -54,7 +56,7 @@ def test_joint_replay_uses_recorded_order_and_physical_density(tmp_path, variant
     bundle = evaluation.executed[0]
     total_kw = sum(5 * d.fraction for d in bundle.decisions if d.mode == "CHARGE_STATIONARY")
     assert total_kw <= 3.000001
-    if variant != "v0":
+    if variant != "V1-Independent":
         assert evaluation.bundles == evaluation.executed
         assert [s.stage for s in trace.choices] == ["mode", "mode", "power", "power"]
         assert sum(d.fraction * 5 for d in bundle.decisions) > 0.0
@@ -62,6 +64,8 @@ def test_joint_replay_uses_recorded_order_and_physical_density(tmp_path, variant
     assert len(scores) == sum(s.sampled for s in trace.choices)
     for k, score, _ in scores:
         assert score.item() == pytest.approx(trace.choices[k].old_log_prob, abs=1.0e-5)
+    for _, _, _, kl in agent.actor.replay(snapshot, evaluation.traces, include_kl=True)["Building_1"]:
+        assert kl.item() == pytest.approx(0.0, abs=1.0e-6)
     values = agent.critic.prefix_values(snapshot, evaluation.traces)["Building_1"]
     assert len(values) == 1 + len(trace.choices)
     assert torch.allclose(values[0], agent.critic(snapshot)["Building_1"])
@@ -114,7 +118,74 @@ def test_physical_discount_truncation_and_credit():
     assert credit_for_stages("v2", values, 7.0).tolist() == [2.0, -1.0]
     assert credit_for_stages("v1c", values, 7.0).tolist() == [1.0, 1.0]
     assert credit_for_stages("v1", values, 7.0).tolist() == [6.0, 6.0]
+    choice_return = credit_for_stages("V4-Choice-Return", values, 7.0)
+    assert choice_return.tolist() == [6.0, 4.0]
+    assert not choice_return.requires_grad
     assert not credit_for_stages("v2", values, 7.0).requires_grad
+
+
+def test_previous_v2_checkpoint_initialises_v5_weights(tmp_path):
+    agent, snapshot = storage_site(tmp_path)
+    path = agent.save_checkpoint(str(tmp_path / "old"), 0)
+    payload = torch.load(path, weights_only=False)
+    payload["learning_architecture"]["method_variant"] = "v2"
+    for model in ("actor", "critic"):
+        del payload[model]["site_inventory.weight"]
+    del payload["critic"]["community_reward_value.weight"]
+    del payload["critic"]["community_reward_value.bias"]
+    torch.save(payload, path)
+    restored = TIMARL(agent.config)
+    restored.load_checkpoint(path)
+    assert restored.method_variant == "V5-Choice-Critic"
+    with torch.no_grad():
+        assert restored.actor(snapshot, deterministic=True).bundles == agent.actor(
+            snapshot, deterministic=True
+        ).bundles
+
+
+def test_leaving_site_bootstraps_real_reward_without_other_sites_incentives():
+    from types import SimpleNamespace
+
+    sites = SimpleNamespace(agent_ids=("A", "B"))
+    boundary = PrefixStep(sites, {}, 2.0, {}, {"B": 3.0}, False, True, 900.0, 5.0)
+    assert return_targets([boundary], 1.0, 3600.0) == [{"A": 7.0, "B": 5.0}]
+
+
+def test_critic_minibatches_precede_actor_and_kl_rejects_a_step(tmp_path, monkeypatch):
+    agent, snapshot = storage_site(tmp_path)
+    with torch.no_grad():
+        traces = agent.actor(snapshot, deterministic=True).traces
+    learner = agent.learner
+    learner.minibatch_steps = 1
+    for reward in (1.0, 2.0):
+        learner.rollout.add(PrefixStep(snapshot, traces, reward, {}, {}, True, False, 900.0))
+    order = []
+    replay = agent.actor.replay
+
+    def replay_with_shift(*args, **kwargs):
+        scores = replay(*args, **kwargs)
+        if "actor" in order:
+            return {
+                site: [(k, score, entropy, kl + 1.0) for k, score, entropy, kl in choices]
+                for site, choices in scores.items()
+            }
+        return scores
+
+    def record_step(optimizer, label):
+        step = optimizer.step
+
+        def recorded():
+            order.append(label)
+            return step()
+
+        monkeypatch.setattr(optimizer, "step", recorded)
+
+    record_step(learner.critic_optimizer, "critic")
+    record_step(learner.actor_optimizer, "actor")
+    monkeypatch.setattr(agent.actor, "replay", replay_with_shift)
+    metrics = learner.update()
+    assert order == ["critic", "critic", "actor"]
+    assert metrics["kl_stopped"] == 1 and metrics["conditional_kl"] >= 1.0
 
 
 def test_local_critic_only_observes_its_site(tmp_path):
@@ -143,6 +214,7 @@ def test_verified_fallback_does_not_train_on_a_solver_decision(tmp_path, monkeyp
     from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
 
     agent, snapshot = storage_site(tmp_path)
+    agent.actor.reservation_failure = "verified_fallback"
 
     def timeout(self, key):
         raise ReservationUnavailable("simulated timeout after initial witness")
@@ -160,6 +232,25 @@ def test_verified_fallback_does_not_train_on_a_solver_decision(tmp_path, monkeyp
     before = [p.detach().clone() for p in agent.actor.parameters()]
     assert agent.learner.update()["sampled_choices"] == 0.0
     assert all(torch.equal(x, y) for x, y in zip(before, agent.actor.parameters()))
+
+
+def test_unresolved_initial_reservation_records_no_policy_action(tmp_path, monkeypatch):
+    from algorithms.ti_marl.runtime.reservation import SiteReservation
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+
+    agent, snapshot = storage_site(tmp_path)
+
+    def timeout(*args, **kwargs):
+        raise ReservationUnavailable("synthetic initial timeout")
+
+    monkeypatch.setattr(SiteReservation, "from_snapshot", timeout)
+    with torch.no_grad():
+        result = agent.actor(snapshot)
+    site = snapshot.agent_ids[0]
+    assert not result.executed[0].decisions
+    assert result.diagnostics[site]["status"] == "unresolved"
+    assert not result.traces[site].has_policy_decision
+    assert not result.traces[site].supervised
 
 
 def test_replaying_a_saved_prefix_never_reads_unsampled_future_choices(tmp_path):

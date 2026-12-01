@@ -282,6 +282,7 @@ def run_episodes(
                 step_total=episode_step_total,
                 global_step_total=global_step_total,
             )
+            requested_exceedance = None
             if audit:
                 period = "episode"
                 if comparison:
@@ -289,6 +290,15 @@ def run_episodes(
                         "scored_week" if time_step < comparison.start + WEEK else "service_followup"
                     )
                 audit_record = audit.before(self, actions, time_step, period=period)
+                excesses = [
+                    site["requested_exceedance_kwh"] for site in audit_record["sites"].values()
+                ]
+                if all(value is not None for value in excesses):
+                    requested_exceedance = math.fsum(excesses)
+            if requested_exceedance is None:
+                measure_request = getattr(self.model, "operating_request_exceedance", None)
+                if callable(measure_request):
+                    requested_exceedance = measure_request(self.env, actions)
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             if parallel_training:
                 collector.dispatch()
@@ -390,20 +400,15 @@ def run_episodes(
                 )
                 feedback = getattr(self.model, "interval_reward_feedback", None)
                 if callable(feedback):
-                    if audit:
+                    if requested_exceedance is not None:
                         from algorithms.ti_marl.runtime.reward_feedback import merge_reward_evidence
 
                         # Training charges the same pre-correction request measured
                         # for evaluation, including any site under BAU fallback.
-                        excess = [
-                            site["requested_exceedance_kwh"]
-                            for site in audit_record["sites"].values()
-                        ]
-                        if all(value is not None for value in excess):
-                            self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
-                                self._entity_step_info.get("thesis_reward_terms", {}),
-                                {"proposal_exceedance_kwh": math.fsum(excess)},
-                            )
+                        self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
+                            self._entity_step_info.get("thesis_reward_terms", {}),
+                            {"proposal_exceedance_kwh": requested_exceedance},
+                        )
                     self._entity_step_info.update(
                         feedback(self.env, time_step, self._entity_step_info)
                     )
@@ -878,6 +883,9 @@ def run_episodes(
                 rewards=last_rewards,
                 force=True,
             )
+        objective = getattr(self.model, "episode_objective", None)
+        if callable(objective):
+            self._episode_execution_history[-1].update(objective())
         boundary_training_metrics = self._consume_model_training_metrics()
         if boundary_training_metrics:
             if metrics_active(mlflow):

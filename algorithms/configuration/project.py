@@ -174,6 +174,15 @@ class ProjectConfig(BaseModel):
                     raise ValueError("TIMARL requires simulator.interface='entity'")
                 if self.simulator.central_agent:
                     raise ValueError("TIMARL requires simulator.central_agent=false")
+                hierarchy = stage.hyperparameters.hierarchy
+                if hierarchy is not None and hierarchy.training_phase == "coordinator":
+                    if not self.checkpointing.resume_training or not (
+                        self.checkpointing.checkpoint_local_path
+                        or self.checkpointing.checkpoint_run_id
+                    ):
+                        raise ValueError(
+                            "The TI-MARL coordinator requires a prepared site-policy checkpoint"
+                        )
 
             if isinstance(stage, TransformerMATD3StageConfig):
                 if self.simulator.interface != "entity":

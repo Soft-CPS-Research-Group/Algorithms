@@ -14,7 +14,8 @@ class ForecastEncoder(nn.Module):
     def forward(self, snapshot, agent_ids):
         reference = self.projection[0].weight
         by_site = {row.site: row for row in getattr(snapshot, "outlooks", ())}
-        incentive = getattr(snapshot, "incentive", ()) or (0.0,) * HORIZON
+        incentives = getattr(snapshot, "incentives_by_site", {})
+        common_incentive = getattr(snapshot, "incentive", ()) or (0.0,) * HORIZON
         if not agent_ids:
             return reference.new_zeros((0, reference.shape[0]))
         rows = []
@@ -22,9 +23,10 @@ class ForecastEncoder(nn.Module):
         available = []
         for site in agent_ids:
             curve = by_site.get(site)
-            available.append(curve is not None)
+            incentive = incentives.get(site, common_incentive)
+            available.append(curve is not None or any(incentive))
             if curve is None:
-                rows.append(((0.0,) * HORIZON,) * 7)
+                rows.append((*(((0.0,) * HORIZON,) * 6), incentive))
                 tails.append((0.0,) * 7)
             else:
                 channels = (*curve.values, *curve.quality)

@@ -9,10 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import torch
-
-from algorithms.configuration.agents import TIMARLHierarchyConfig, TIMARLRewardPenalties
-from algorithms.ti_marl.learning.community_signal import CommunitySignal, community_input
+from algorithms.configuration.agents import TIMARLHierarchyConfig, timarl_reward_penalties
+from algorithms.ti_marl.contracts.models import ActionDecision
+from algorithms.ti_marl.learning.community_signal import CommunitySignal
 from algorithms.ti_marl.runtime.forecasts import (
     BLOCK_SECONDS,
     ForecastInputs,
@@ -29,22 +28,27 @@ class OperatingControl:
         super().__init__(config)
         hyper = config["algorithm"]["hyperparameters"]
         self.manager = None
+        self._site_policy_loaded = False
+        self._coordinator_policy_ready = False
         self.forecasts = None
         self.reservation_error = hyper.get("reservation_error_kw")
+        self.adaptive_reservation_error = hyper.get("adaptive_reservation_error")
         self.metered_export_reserve = hyper.get("metered_export_reserve", False)
         archive_path = hyper.get("issued_forecasts_path")
         self.archive = IssuedForecastArchive(archive_path) if archive_path else None
         default_reward = "thesis_common_reward_v1" if self.thesis_method else "environment"
         self.reward_profile = hyper.get("operating_reward", default_reward)
-        self.reference_sites = int(hyper.get("reference_sites", 30))
-        self.reward_penalties = TIMARLRewardPenalties.model_validate(
-            hyper.get("reward_penalties", {})
+        self.reference_sites = hyper.get("reference_sites")
+        self._reference_sites_checked = False
+        self.reward_penalties = timarl_reward_penalties(
+            hyper.get("reward_penalties", {}), self.reward_profile
         )
         self.realised_reward = None
         if hyper.get("hierarchy") is not None:
-            if self.method_variant != "v2":
-                raise ValueError("Community coordination requires a V2 local policy")
+            if self.method_variant != "V5-Choice-Critic":
+                raise ValueError("Community coordination requires V5-Choice-Critic")
             settings = TIMARLHierarchyConfig.model_validate(hyper["hierarchy"]).model_dump()
+            self.forecast_sharing_sites = settings["forecast_sharing_sites"]
             width = hyper.get("actor", {}).get("d_model", 128)
             self.manager = CommunitySignal(
                 settings,
@@ -90,16 +94,30 @@ class OperatingControl:
             seconds > BLOCK_SECONDS or not math.isclose(BLOCK_SECONDS % seconds, 0)
         ):
             raise ValueError("Local decision steps must divide the 15-minute coordinator period")
+        if self.manager and self.manager.per_site and not math.isclose(seconds, BLOCK_SECONDS):
+            raise ValueError("The per-site coordinator requires 15-minute decisions")
         if self.forecasts is None or seconds != self.forecasts.step_seconds:
             self.forecasts = ForecastInputs(
-                seconds, metered_export_reserve=self.metered_export_reserve
+                seconds, metered_export_reserve=self.metered_export_reserve,
+                adaptive_reservation_error=self.adaptive_reservation_error,
             )
 
     def on_episode_start(self, *, episode, training):
+        if self.manager and self.manager.phase == "coordinator":
+            if not self._site_policy_loaded:
+                raise RuntimeError("The TI-MARL coordinator requires a prepared site-policy checkpoint")
+            if not training and not self._coordinator_policy_ready:
+                raise RuntimeError("Learned coordinator evaluation requires a trained coordinator checkpoint")
         super().on_episode_start(episode=episode, training=training)
+        self._thesis_discount = 1.0
+        self._thesis_episode_return = 0.0
+        self._thesis_intervals = 0
+        self._thesis_no_actions = 0
+        self._thesis_supervised = 0
         if self.forecasts:
             self.forecasts = ForecastInputs(
-                self.forecasts.step_seconds, metered_export_reserve=self.metered_export_reserve
+                self.forecasts.step_seconds, metered_export_reserve=self.metered_export_reserve,
+                adaptive_reservation_error=self.adaptive_reservation_error,
             )
         if self.manager:
             if self.manager.phase == "coordinator":
@@ -141,13 +159,33 @@ class OperatingControl:
         peak = self.manager.peak
         day = self._market_day(snapshot.clock_seconds)
         snapshot = replace(snapshot, measured_peak_kw=peak.peak if day == peak.day else 0.0)
-        curve = self.manager.curve_for(snapshot, training)
-        return replace(snapshot, incentive=curve)
+        visible = self._coordinator_snapshot(snapshot)
+        curves = self.manager.curves_for(visible, training)
+        return replace(snapshot, incentives_by_site=curves)
+
+    def _coordinator_snapshot(self, snapshot):
+        sharing = self.forecast_sharing_sites
+        sites = tuple(
+            site for site in snapshot.agent_ids
+            if (sharing is None or site in sharing)
+            and any(part.scope == "community" and part.valid for part in snapshot.parts_for(site))
+        )
+        return replace(
+            snapshot, agent_ids=sites, outlooks=tuple(row for row in snapshot.outlooks if row.site in sites)
+        )
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
         super().set_entity_observation_context(observation_payload=observation_payload, info=info)
         if self.thesis_method:
             current = self._prepare_outlook(self._current_snapshot, observation_payload, info)
+            if not self._reference_sites_checked:
+                initial_sites = len(current.agent_ids)
+                if not initial_sites:
+                    raise ValueError("TI-MARL requires a non-empty initial community")
+                if self.reference_sites is not None and self.reference_sites != initial_sites:
+                    raise ValueError(f"TI-MARL reference_sites must match the initial population ({initial_sites})")
+                self.reference_sites = initial_sites
+                self._reference_sites_checked = True
             self._current_snapshot = self._signal_snapshot(
                 current, self._current_episode_is_training
             )
@@ -171,6 +209,15 @@ class OperatingControl:
             deterministic = True
         return super().predict(observations, deterministic, context=context)
 
+    def operating_request_exceedance(self, env, actions):
+        if self.reward_profile != "thesis_common_reward_v1" or self._pending is None:
+            return None
+        from algorithms.runtime.action_audit import measure_requested_exceedance
+
+        return measure_requested_exceedance(
+            env, self._pending["snapshot"], self.codec.building_names, self.codec.action_names, actions
+        )
+
     def _real_reward(self, current, rewards):
         if self.reward_profile == "environment":
             return super()._thesis_rewards(current, rewards)[0]
@@ -183,35 +230,40 @@ class OperatingControl:
             from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
             from algorithms.ti_marl.runtime.reward_feedback import merge_reward_evidence
 
-            # A supervised step has no policy proposal. Its independently
-            # verified fallback is the command proposed to the hardware.
-            # For a regular step (including V0), measure before projection.
             traces = self._pending["prefix_traces"]
-            verified = {bundle.agent_id: bundle for bundle in self._pending["final_bundles"]}
-            proposals = []
-            for proposal in self._pending["raw_bundles"]:
-                site = proposal.agent_id
-                if traces[site].supervised:
-                    if not self._pending["reservations"][site].get("verified"):
-                        raise ValueError(f"Unverified supervised proposal at {site}")
-                    proposal = verified[site]
-                proposals.append(proposal)
-            violations = [
-                prelimit_exceedance_kwh(
-                    current,
-                    bundle,
-                    step_seconds=self.forecasts.step_seconds,
-                    declared=self.compiler.interface_registry.for_agent(
-                        bundle.agent_id
-                    ).constraints,
-                )
-                for bundle in proposals
-            ]
-            if all(value is not None for value in violations):
-                info["thesis_reward_terms"] = merge_reward_evidence(
-                    info.get("thesis_reward_terms", {}),
-                    {"proposal_exceedance_kwh": math.fsum(violations)},
-                )
+            for site, trace in traces.items():
+                if trace.supervised and not self._pending["reservations"][site].get("verified"):
+                    raise ValueError(f"Unverified supervised command at {site}")
+            terms = info.get("thesis_reward_terms", {})
+            # The wrapper audit observes the actual submitted vector. The typed
+            # controller output supplies the same boundary when no audit ran.
+            if terms.get("proposal_exceedance_kwh") is None:
+                submitted = []
+                for bundle in self._pending["final_bundles"]:
+                    if traces[bundle.agent_id].unresolved:
+                        # The entity adapter fills absent simulator slots with
+                        # zero. These slots are no policy decision in the trace.
+                        idle = tuple(
+                            ActionDecision(group.group_id, "IDLE", 0.0, 0)
+                            for group in current.groups_for(bundle.agent_id)
+                        )
+                        bundle = replace(bundle, decisions=idle)
+                    submitted.append(bundle)
+                violations = [
+                    prelimit_exceedance_kwh(
+                        current,
+                        bundle,
+                        step_seconds=self.forecasts.step_seconds,
+                        declared=self.compiler.interface_registry.for_agent(
+                            bundle.agent_id
+                        ).constraints,
+                    )
+                    for bundle in submitted
+                ]
+                if all(value is not None for value in violations):
+                    info["thesis_reward_terms"] = merge_reward_evidence(
+                        terms, {"proposal_exceedance_kwh": math.fsum(violations)}
+                    )
         result = operating_reward(
             info,
             reference_sites=self.reference_sites,
@@ -228,7 +280,25 @@ class OperatingControl:
         }
         self._transition_info["reward_components"] = components
         self.realised_reward = result.value
+        if hasattr(self, "_thesis_discount"):
+            self._thesis_episode_return += self._thesis_discount * result.value
+            self._thesis_discount *= self.learner.gamma
+            self._thesis_intervals += 1
+            if self._pending is not None:
+                self._thesis_no_actions += sum(trace.unresolved for trace in traces.values())
+                self._thesis_supervised += sum(trace.supervised for trace in traces.values())
         return self.realised_reward
+
+    def episode_objective(self):
+        if self.reward_profile != "thesis_common_reward_v1" or not self._thesis_intervals:
+            return {}
+        return {
+            "thesis_discounted_return": self._thesis_episode_return,
+            "thesis_reward_intervals": self._thesis_intervals,
+            "thesis_reference_sites": self.reference_sites,
+            "thesis_no_action_site_decisions": self._thesis_no_actions,
+            "thesis_supervised_site_decisions": self._thesis_supervised,
+        }
 
     def _thesis_rewards(self, current, rewards):
         real = self._real_reward(current, rewards)
@@ -237,13 +307,14 @@ class OperatingControl:
         rows = self._transition_info["reward_components"]["per_agent"]
         if len(rows) != len(current.agent_ids):
             raise ValueError("Missing member settlement for the local training incentive")
-        delta = current.incentive[0]
+        site_curves = getattr(current, "incentives_by_site", {})
+        common = getattr(current, "incentive", ()) or (0.0,)
         adjustments = {}
         for site, row in zip(current.agent_ids, rows):
-            measured = float(row["net_electricity_consumption"])
-            if not math.isfinite(measured):
-                raise ValueError(f"Non-finite member import for {site}")
-            adjustments[site] = -delta * max(0.0, measured) / self.reference_sites
+            imported = float(row["community_grid_import_energy"])
+            if not math.isfinite(imported) or imported < 0:
+                raise ValueError(f"Invalid settled member import for {site}")
+            adjustments[site] = -site_curves.get(site, common)[0] * imported / self.reference_sites
         return real, adjustments
 
     def _advance_manager(self, rewards, *, training, terminated, truncated):
@@ -272,13 +343,14 @@ class OperatingControl:
         )
         self._next_snapshot = self._signal_snapshot(future, sample_next)
         if truncated and not terminated and self.manager.phase == "coordinator":
-            with torch.no_grad():
-                features = torch.as_tensor(community_input(self._next_snapshot), device=self.device)
-                self.bootstrap_manager = float(self.manager.network(features)[1])
+            self.bootstrap_manager = self.manager.value_for(self._coordinator_snapshot(self._next_snapshot))
+        adjustments = [curve[0] for curve in current.incentives_by_site.values()]
         self._latest_diagnostics.update(
             {
                 "TI_MARL/community_peak_kw": self.manager.peak.peak,
-                "TI_MARL/active_adjustment_eur_kwh": current.incentive[0],
+                "TI_MARL/active_adjustment_eur_kwh": (
+                    math.fsum(adjustments) / len(adjustments) if adjustments else 0.0
+                ),
                 "TI_MARL/external_import_kwh": kwh,
             }
         )
@@ -318,7 +390,10 @@ class OperatingControl:
             training=training and not (self.manager and self.manager.phase == "coordinator"),
         )
         if self.manager and training and self.manager.phase == "coordinator":
-            self._latest_training_metrics.update(self.manager.finish(self.bootstrap_manager))
+            metrics = self.manager.finish(self.bootstrap_manager)
+            if metrics:
+                self._coordinator_policy_ready = True
+                self._latest_training_metrics.update(metrics)
 
     def load_checkpoint(self, checkpoint_path):
         frozen = self.manager is not None and self.manager.phase == "coordinator"
@@ -327,20 +402,25 @@ class OperatingControl:
             self.restore_rollout = False
         try:
             super().load_checkpoint(checkpoint_path)
+            self._site_policy_loaded = True
         finally:
             self.restore_rollout = restore
 
     def _extra_policy_state(self):
+        reference = {"reference_sites": self.reference_sites}
         if self.manager is None:
-            return {}
+            return reference
         return {
+            **reference,
             "manager": self.manager.network.state_dict(),
             "manager_optimizer": self.manager.optimizer.state_dict(),
             "manager_rng": self.manager.rng.bit_generator.state,
             "curve_knots": self.manager.knots,
             "max_adjustment_eur_kwh": self.manager.bound,
             "signal": self.manager.kind,
+            "per_site": self.manager.per_site,
             "training_phase": self.manager.phase,
+            "coordinator_policy_ready": self._coordinator_policy_ready,
         }
 
     def _extra_model_state(self):
@@ -353,6 +433,7 @@ class OperatingControl:
             return {}
         return {
             "signal": self.manager.kind,
+            "per_site": self.manager.per_site,
             "curve_knots": self.manager.knots,
             "max_adjustment_eur_kwh": self.manager.bound,
             "manager_actor": {
@@ -363,19 +444,27 @@ class OperatingControl:
         }
 
     def _restore_extra_policy_state(self, state):
+        state = dict(state)
+        restored_reference = state.pop("reference_sites", None)
+        if self.reference_sites is None and self.restore_rollout:
+            self.reference_sites = restored_reference
         if self.manager is None:
             return super()._restore_extra_policy_state(state)
         if self.manager.phase == "coordinator":
             self.learner.rollout.clear()
-        if not state:
-            # A V2 checkpoint can initialise local agents for a new hierarchy.
+        if not state or self.manager.kind in {"neutral", "rule"}:
             return
+        if state.get("per_site", False) != self.manager.per_site:
+            if state["training_phase"] == "local":
+                return  # Reuse the prepared site actor and fit a different coordinator.
+            raise ValueError("Checkpoint was trained with a different community coordinator")
         if (
             state["curve_knots"] != self.manager.knots
             or state["max_adjustment_eur_kwh"] != self.manager.bound
         ):
             raise ValueError("Incompatible community incentive curve in checkpoint")
         self.manager.network.load_state_dict(state["manager"])
+        self._coordinator_policy_ready = state.get("coordinator_policy_ready", state["training_phase"] == "coordinator")
         if self.restore_optimizers and self.manager.phase == state["training_phase"]:
             self.manager.optimizer.load_state_dict(state["manager_optimizer"])
         self.manager.rng.bit_generator.state = state["manager_rng"]
