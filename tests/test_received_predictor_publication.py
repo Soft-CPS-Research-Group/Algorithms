@@ -136,6 +136,8 @@ def test_development_uses_site_received_meters_and_rejects_clean_development_tar
     publish(path, output, 100, 100, development_meters=meters, frozen_calibration=frozen)
     row = json.loads(output.read_text())
     assert row["non_shiftable_kw"][:3] == [None, 2.5, 1.0]
+    # The current meter is observed. No publication times were supplied for future prices.
+    assert row["published_price"] == [True] + [False] * 95
     assert set(row) == {
         "site",
         "issued_at_seconds",
@@ -147,6 +149,7 @@ def test_development_uses_site_received_meters_and_rejects_clean_development_tar
         "non_shiftable_kw",
         "solar_kw",
         "price_eur_per_kwh",
+        "published_price",
     }
     assert not publication_path(output).exists()
     dest = tmp_path / "mpc"
