@@ -199,6 +199,10 @@ def _profiles(group, values, dt, tolerance, diagnostics):
             unconfirmed_service=True, unconfirmed_service_reason="retired_charger_pending",
             measured_request=group.pending_service_kwh,
         )
+    retained = getattr(group, "retained_service", ())
+    if retained:
+        values = {**values, **{name: value for name, value, _age in retained}}
+        diagnostics.extend(f"{group.group_id}:accepted_{name}" for name, _, _ in retained)
     physics = dict(group.reservation_profile)
     charge = group.max_charge_power_kw
     discharge = group.max_discharge_power_kw
@@ -238,8 +242,14 @@ def _profiles(group, values, dt, tolerance, diagnostics):
     if group.group_type == "deferrable":
         if "running" not in values:
             raise ReservationUnavailable(f"{group.group_id}: unknown running programme state")
-        pending = values.get("pending", 0.0) > 0.5
         running = values["running"] > 0.5
+        if "pending" not in values and not running and not group.output_unconfirmed:
+            diagnostics.append(f"{group.group_id}:programme_service_state_unavailable")
+            return Equipment(
+                group.group_id, _idle_modes(modes), unconfirmed_service=True,
+                unconfirmed_service_reason="service_state_unavailable",
+            )
+        pending = values.get("pending", 0.0) > 0.5
         if pending or running:
             steps = int(
                 values.get("remaining_duration_steps" if running else "cycle_duration_steps", 0.0)

@@ -216,6 +216,8 @@ class ActionGroupInstance:
     related_entity_ids: Optional[Tuple[str, ...]] = None
     retired_pending_service: bool = False
     pending_service_kwh: Optional[float] = None
+    # Contractual terms recovered from the ledger (field, value now, observation age in seconds).
+    retained_service: Tuple[Tuple[str, float, Optional[float]], ...] = ()
 
 
 @dataclass(frozen=True)

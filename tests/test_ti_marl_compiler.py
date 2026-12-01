@@ -198,12 +198,12 @@ def test_removed_charger_preserves_open_commitment_without_an_executable_port(tm
         )
         successor = replace(original, entity_id=next_group.adapter_target_entity_id, connected_ev_session_id=successor_session)
         middle = restarted._keep_pending_chargers(
-            replace(middle_frame, entities=(*middle_frame.entities, successor)), (next_group,), (),
+            replace(middle_frame, entities=(*middle_frame.entities, successor)), (next_group,), {},
         )
         if successor_session == "same":
             # Identity alone is sufficient to move the last measured obligation.
             second_removal = restarted._keep_pending_chargers(
-                replace(removed, sequence=2, timestamp_seconds=1801), (), (),
+                replace(removed, sequence=2, timestamp_seconds=1801), (), {},
             )
             (retired_successor,) = second_removal
             assert retired_successor.group_id == next_group.group_id
@@ -480,3 +480,153 @@ def test_dependency_cycles_and_conflicts_are_rejected():
                 {"source_kind": "a", "target_group_type": "b", "consequence": "invalidate_non_idle_ports"},
             ]
         )
+
+
+def _accepted_service_frame(directory):
+    site = "Building_1"
+    declaration = typed_interface_payload(site)
+    specs = entity_specs((site,))
+    payload = entity_payload((site,))
+    payload["meta"]["algorithms_connected_ev_sessions"] = {f"{site}/charger_1": "session-1"}
+    for sensor, table, channel, fields in (
+        ("charger_1", "charger", "ev_state", {
+            "connected_ev_required_soc_departure": ("fraction", 0.47),
+            "connected_ev_battery_capacity_kwh": ("kWh", 40.0),
+            "hours_until_departure": ("h", 0.75),
+            "charge_efficiency_at_max_ratio": ("fraction", 1.0),
+            "available_charge_energy_kwh_step": ("kWh", 1.0),
+        }),
+        ("deferrable_1", "deferrable_appliance", "schedule", {
+            "cycle_duration_steps": ("count", 1.0), "cycle_peak_power_kw": ("kW", 1.5),
+            "remaining_duration_steps": ("count", 0.0), "current_step_power_kw": ("kW", 0.0),
+            "start_power_kw": ("kW", 1.5), "hours_until_deadline": ("h", 0.5),
+        }),
+    ):
+        channel = declaration["sensors"][sensor]["channels"][channel]["observations"]
+        channel.update({name: {"unit": unit, "policy_input": True} for name, (unit, _) in fields.items()})
+        specs["tables"][table]["features"].extend(fields)
+        payload["tables"][table] = np.column_stack((payload["tables"][table], [[v for _, v in fields.values()]]))
+    declaration["actuators"]["charger_1"]["reservation_profile"] = {
+        "battery_efficiency": 1.0, "hourly_loss": 0.0, "ev_battery_rating_kw": 7.0,
+        "ev_taper_start_soc": 0.9, "ev_taper_at_full": 0.25,
+    }
+    directory.mkdir()
+    (directory / f"{site}.yaml").write_text(yaml.safe_dump(declaration))
+    compiler = TypedInterfaceCompiler(contract_version="ti_marl_v1", typed_interfaces_dir=directory)
+    compiler.attach_entity_specs(specs, seconds_per_time_step=900)
+    return compiler, compiler.adapter.to_frame(payload)
+
+
+def _service_interval(frame, step, *, missing=(), readings=None, session="session-1"):
+    values = {"hours_until_departure": 0.75 - step / 4, "hours_until_deadline": 0.5 - step / 4}
+    values.update(readings or {})
+    return replace(
+        frame, sequence=step, timestamp_seconds=900 * step,
+        entities=tuple(replace(e, connected_ev_session_id=session) if e.entity_type == "charger" else e
+                       for e in frame.entities),
+        samples=tuple(replace(s, value=(values.get(s.observation_id, s.value[0]),), timestamp_seconds=900 * step)
+                      for s in frame.samples if s.observation_id not in missing),
+    )
+
+
+def _reservation_for_group(frame, kind):
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.reservation import SiteReservation
+
+    group = next(group for group in frame.action_groups if group.group_type == kind)
+    limit = LocalConstraint("test-branch", group.owner_agent_id, "group_import_limit_kw", upper_bound=4.0)
+    snapshot = replace(frame, action_groups=(group,), constraints=(limit,))
+    return group, SiteReservation.from_snapshot(snapshot, group.owner_agent_id)
+
+
+@pytest.mark.parametrize(("kind", "missing", "active"), [
+    ("ev_session", ("connected_ev_required_soc_departure", "hours_until_departure"), "CHARGE_EV"),
+    ("deferrable", ("pending", "cycle_duration_steps", "hours_until_deadline"), "START"),
+])
+def test_accepted_service_survives_missing_observation_and_keeps_flexible_choices(
+    tmp_path, kind, missing, active,
+):
+    compiler, frame = _accepted_service_frame(tmp_path / "interfaces")
+    compiler.compile_frame(_service_interval(frame, 0))
+    saved = compiler.checkpoint_state()
+    compiler.reset_runtime_state()
+    compiler.load_checkpoint_state(saved)
+    for step in (1, 2):
+        snapshot = compiler.compile_frame(_service_interval(frame, step, missing=missing))
+        group, reservation = _reservation_for_group(snapshot, kind)
+        assert not group.forced_mode
+        assert reservation.protected[group.group_id] == pytest.approx(1.0)
+        modes = set(reservation.admissible_modes(group.group_id))
+        assert active in modes
+        assert ("IDLE" in modes) == (step == 1)
+        original = next(p for p in snapshot.observation_parts if p.observation_id == missing[0])
+        retained = next(p for p in snapshot.observation_parts if p.observation_id == "accepted_" + missing[0])
+        assert not original.valid and retained.valid and retained.age_seconds == step * 900
+
+
+def test_retained_terms_require_the_same_service_and_fresh_physical_evidence(tmp_path):
+    compiler, frame = _accepted_service_frame(tmp_path / "interfaces")
+    compiler.compile_frame(_service_interval(frame, 0))
+    checkpoint = compiler.snapshot_state()
+    swapped = compiler.compile_frame(_service_interval(
+        frame, 1, missing=("connected_ev_required_soc_departure",), session="another-session",
+    ))
+    assert not next(g for g in swapped.action_groups if g.group_type == "ev_session" and g.enabled).retained_service
+    compiler.restore_state(checkpoint)
+    cancelled = compiler.compile_frame(_service_interval(frame, 1, readings={"pending": 0.0}))
+    group, reservation = _reservation_for_group(cancelled, "deferrable")
+    assert group.group_id not in reservation.diagnostics["requested_service"]
+    next_frame = compiler.compile_frame(_service_interval(frame, 2, missing=("pending",)))
+    assert not next(g for g in next_frame.action_groups if g.group_type == "deferrable").retained_service
+    stale_soc = compiler.compile_frame(_service_interval(
+        frame, 2, missing=("connected_ev_soc", "connected_ev_required_soc_departure"),
+    ))
+    group, reservation = _reservation_for_group(stale_soc, "ev_session")
+    assert reservation.diagnostics["service_status"][group.group_id] == "service_state_unavailable"
+    assert group.group_id not in reservation.protected
+
+
+def test_moved_session_has_one_commitment_while_the_original_socket_stays_installed(tmp_path):
+    compiler, frame = _accepted_service_frame(tmp_path / "interfaces")
+    first = compiler.compile_frame(_service_interval(frame, 0))
+    original = next(g for g in first.action_groups if g.group_type == "ev_session")
+    destination = replace(original, group_id="Building_1:charger_2", module_id="charger_2",
+                          adapter_target_entity_id="Building_1/charger_2")
+    charger = next(e for e in frame.entities if e.entity_type == "charger")
+    vacant = replace(charger, connected_ev_id=None, connected_ev_session_id=None)
+    successor = replace(charger, entity_id=destination.adapter_target_entity_id)
+    changed = replace(frame, sequence=1, timestamp_seconds=900, entities=(vacant, successor))
+    measured = {(original.owner_agent_id, original.module_id): {"connected_state": 0.0},
+                (destination.owner_agent_id, destination.module_id): {"connected_state": 1.0}}
+    compiler._keep_pending_chargers(changed, (original, destination), measured)
+    removed = replace(changed, sequence=2, timestamp_seconds=1800, entities=())
+    retired, = compiler._keep_pending_chargers(removed, (), {})
+    assert retired.retired_pending_service and retired.group_id == destination.group_id
+    assert retired.pending_service_kwh == pytest.approx((0.47 - 0.4) * 40)
+
+
+def test_running_programme_survives_lost_flag_only_with_corroborating_readings(tmp_path):
+    compiler, frame = _accepted_service_frame(tmp_path / "interfaces")
+    compiler.compile_frame(_service_interval(frame, 0, readings={
+        "pending": 0.0, "running": 1.0, "remaining_duration_steps": 3.0, "current_step_power_kw": 1.5,
+    }))
+    same_cycle = _service_interval(frame, 1, missing=("running",), readings={
+        "pending": 0.0, "remaining_duration_steps": 2.0, "current_step_power_kw": 1.5,
+    })
+    state = compiler.checkpoint_state()
+    confirmed = compiler.compile_frame(same_cycle)
+    group, reservation = _reservation_for_group(confirmed, "deferrable")
+    assert reservation.diagnostics["service_status"][group.group_id] == "running_programme"
+    assert reservation.units[group.group_id].programme_kw == (1.5, 1.5)
+    assert set(reservation.admissible_modes(group.group_id)) == {"IDLE"}
+
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+
+    for changed in (
+        replace(same_cycle, samples=tuple(s for s in same_cycle.samples if s.observation_id != "current_step_power_kw")),
+        _service_interval(frame, 1, missing=("running",), readings={"pending": 0.0, "remaining_duration_steps": 3.0}),
+        _service_interval(frame, 3, missing=("running",), readings={"pending": 0.0, "remaining_duration_steps": 1.0}),
+    ):
+        compiler.load_checkpoint_state(state)
+        with pytest.raises(ReservationUnavailable, match="unknown running programme state"):
+            _reservation_for_group(compiler.compile_frame(changed), "deferrable")

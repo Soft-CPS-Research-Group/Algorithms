@@ -16,7 +16,7 @@ def _all_health_outcomes(effect: str):
     }
 
 
-def typed_interface_payload(agent_id: str, *, controllable: bool = True):
+def typed_interface_payload(agent_id: str, *, controllable: bool = True, charger_and_programme: bool = False):
     sensors = {
         "self": {
             "type": "building_meter",
@@ -104,7 +104,7 @@ def typed_interface_payload(agent_id: str, *, controllable: bool = True):
                 },
             },
         }
-    if agent_id == "Building_1":
+    if agent_id == "Building_1" or charger_and_programme:
         sensors["charger_1"] = {
             "type": "bidirectional_ev_charger",
             "scope": "local",

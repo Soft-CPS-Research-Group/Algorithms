@@ -72,6 +72,16 @@ class _ChargerCommitment:
     deadline: float | None
     target_soc: float | None
     requested_kwh: float | None
+    target_seen: float | None = None
+    deadline_seen: float | None = None
+
+    def confirmed_at(self, vehicle, session, deadline, *, same_port):
+        if vehicle is None or vehicle != self.vehicle_id:
+            return False
+        if session is not None or self.session_id is not None:
+            return session is not None and session == self.session_id
+        return (same_port and deadline is not None and self.deadline is not None
+                and abs(self.deadline - deadline) <= 0.01)
 
     @property
     def identity(self):
@@ -83,6 +93,16 @@ def _ev_service_identity(vehicle, session, deadline, target):
         return vehicle, session
     if vehicle is not None and deadline is not None and target is not None:
         return vehicle, round(deadline), round(target, 6)
+
+
+def _measured_service_values(parts):
+    values = {}
+    for part in parts:
+        if (part.valid and part.health == HealthState.HEALTHY and not part.estimated
+                and part.age_seconds == 0.0 and len(part.values) == 1 and np.isfinite(part.values[0])
+                and part.use not in {"trace_only", "excluded"}):
+            values.setdefault((part.owner_agent_id, part.sensor_id), {})[part.observation_id] = part.values[0]
+    return values
 
 
 class TypedInterfaceCompiler:
@@ -120,6 +140,8 @@ class TypedInterfaceCompiler:
         self._mismatch_counts: Dict[Tuple[str, str], int] = {}
         self._unconfirmed_outputs: Dict[str, int] = {}
         self._charger_commitments: dict[str, _ChargerCommitment] = {}
+        # Keyed by actuator and bound appliance. Includes confirmed non-interruptible cycles.
+        self._programme_commitments: dict[tuple[str, str], dict[str, tuple[float, float]]] = {}
         self._structure_key: Optional[Tuple[Any, ...]] = None
         self._observation_plan: Tuple[
             Tuple[str, str, str, ObservationDefinition], ...
@@ -244,6 +266,7 @@ class TypedInterfaceCompiler:
             "unconfirmed_outputs": self._unconfirmed_outputs.copy(),
             "observed_bindings": self.adapter.observed_bindings.copy(),
             "charger_commitments": self._charger_commitments.copy(),
+            "programme_commitments": deepcopy(self._programme_commitments),
         }
 
     def restore_state(self, payload: Mapping[str, Any]) -> None:
@@ -256,6 +279,7 @@ class TypedInterfaceCompiler:
         self.health_deriver.restore_state(payload.get("health", {}))
         self.adapter.observed_bindings = set(payload.get("observed_bindings", ()))
         self._charger_commitments = dict(payload.get("charger_commitments", {}))
+        self._programme_commitments = deepcopy(payload.get("programme_commitments", {}))
         self._unconfirmed_outputs = dict(payload.get("unconfirmed_outputs", {}))
         self._mismatch_counts = {
             tuple(key) if not isinstance(key, tuple) else key: int(value)
@@ -270,6 +294,7 @@ class TypedInterfaceCompiler:
             "unconfirmed_outputs": self._unconfirmed_outputs.copy(),
             "observed_bindings": self.adapter.observed_bindings.copy(),
             "charger_commitments": self._charger_commitments.copy(),
+            "programme_commitments": deepcopy(self._programme_commitments),
         }
 
     def reset_runtime_state(self, *, new_environment: bool = False) -> None:
@@ -277,6 +302,7 @@ class TypedInterfaceCompiler:
         self._mismatch_counts.clear()
         self._unconfirmed_outputs.clear()
         self._charger_commitments.clear()
+        self._programme_commitments.clear()
         if new_environment:
             self._structure_key = None
             self.adapter.observed_bindings.clear()
@@ -285,6 +311,7 @@ class TypedInterfaceCompiler:
         self.health_deriver.restore_state(payload.get("health", {}))
         self.adapter.observed_bindings = set(payload.get("observed_bindings", ()))
         self._charger_commitments = dict(payload.get("charger_commitments", {}))
+        self._programme_commitments = deepcopy(payload.get("programme_commitments", {}))
         self._unconfirmed_outputs = dict(payload.get("unconfirmed_outputs", {}))
         self._mismatch_counts = {
             tuple(key) if not isinstance(key, tuple) else key: int(value)
@@ -341,6 +368,11 @@ class TypedInterfaceCompiler:
             health_by_subject,
         )
         groups = self._action_groups(frame, samples)
+        live_count = len(groups)
+        measured = _measured_service_values(parts)
+        with_pending = self._keep_pending_chargers(frame, groups, measured)
+        groups = self._keep_pending_programmes(frame, with_pending[:live_count], measured)
+        ledger_parts = self._ledger_parts(groups, parts, path_health)
         groups, closure_log = self._apply_safety(
             frame,
             groups,
@@ -350,7 +382,8 @@ class TypedInterfaceCompiler:
             health_by_subject,
         )
         constraints = self._constraints(frame, samples, groups, parts)
-        groups = self._keep_pending_chargers(frame, groups, parts)
+        groups = (*groups, *with_pending[live_count:])
+        parts = (*parts, *ledger_parts)
         modules = self._modules(frame.entities)
         execution = tuple(canonical_value(asdict(item)) for item in frame.execution_feedback)
         return InterfaceSnapshot(
@@ -391,7 +424,106 @@ class TypedInterfaceCompiler:
             topology_events=frame.topology_events,
         )
 
-    def _keep_pending_chargers(self, frame, groups, parts):
+    @staticmethod
+    def _ledger_parts(groups, parts, path_health):
+        # The original reading keeps its reported faults. A distinct accepted
+        # term can satisfy the dependency without reporting a healthy sensor.
+        terms = {
+            (group.owner_agent_id, group.module_id, name): (value, age)
+            for group in groups for name, value, age in group.retained_service
+        }
+        if not terms:
+            return ()
+        records = []
+        for part in parts:
+            term = terms.get((part.owner_agent_id, part.sensor_id, part.observation_id))
+            if term is None or part.use in {"trace_only", "excluded"}:
+                continue
+            path = f"{part.sensor_id}.{part.channel_id}.{part.observation_id}"
+            path_health[(part.owner_agent_id, path)] = HealthState.HEALTHY
+            if part.policy_input and term[1] is not None:
+                name = f"accepted_{part.observation_id}"
+                records.append(replace(
+                    part, part_id=f"{part.part_id}:accepted", observation_id=name, feature_names=(name,),
+                    values=(term[0],), age_seconds=term[1], health=HealthState.HEALTHY,
+                    quality=QualityState.NOMINAL, valid=True, estimated=False, validity_reasons=(),
+                    fault_modes=(), source_feature="service_ledger",
+                ))
+        return tuple(records)
+
+    def _keep_pending_programmes(self, frame, groups, measured):
+        now = frame.timestamp_seconds
+        ledger = {}
+        applied_starts = {
+            (row.agent_id, row.actuator_id) for row in frame.execution_feedback
+            if row.timestamp_seconds == now and row.applied_value is not None and row.applied_value >= 0.5
+            and (row.action_name == "start" or row.action_name.startswith("deferrable_appliance"))
+        }
+        updates = {}
+        for group in groups:
+            if group.group_type != "deferrable":
+                continue
+            key = group.group_id, group.adapter_target_entity_id or group.module_id
+            values = measured.get((group.owner_agent_id, group.module_id), {})
+            previous = self._programme_commitments.get(key, {})
+            if (group.owner_agent_id, group.module_id) in applied_starts and "pending" in previous:
+                previous = {}
+            remaining = values.get("hours_until_deadline")
+            was_due = previous.get("hours_until_deadline")
+            # The native deadline is the final occupied interval (inclusive).
+            if was_due and (now > was_due[0] + 0.01 or (
+                remaining is not None and abs(now + remaining * 3600 - was_due[0]) > 0.01
+            )):
+                previous = {}
+            pending, running = values.get("pending"), values.get("running")
+            previous_run = previous.get("running")
+            end_of_run = previous.get("running_until")
+            recovered = []
+            if running is not None and running > 0.5:
+                # A non-interruptible cycle is now an execution commitment.
+                terms = previous.copy()
+                terms.pop("pending", None)
+                terms["running"] = (running, now)
+                steps = values.get("remaining_duration_steps")
+                if steps is not None and steps > 0 and float(steps).is_integer():
+                    terms["running_until"] = (now + steps * self.seconds_per_time_step, now)
+            elif (running is None and previous_run and end_of_run and now < end_of_run[0]
+                    and not (pending is not None and pending > 0.5)):
+                terms = previous.copy()
+                steps = values.get("remaining_duration_steps")
+                power = values.get("current_step_power_kw")
+                if (power is not None and power >= 0 and steps is not None and steps > 0
+                        and float(steps).is_integer() and now + steps * self.seconds_per_time_step <= end_of_run[0] + 0.01):
+                    # Current telemetry corroborates continuation. Never extend the
+                    # confirmed cycle or synthesise an instantaneous power reading.
+                    recovered.append(("running", 1.0, now - previous_run[1]))
+            else:
+                if (pending is not None and pending <= 0.5) or (pending is None and "pending" not in previous):
+                    continue
+                terms = previous.copy() if "pending" in previous else {}
+            fields = ("cycle_duration_steps", "cycle_peak_power_kw", "hours_until_deadline",
+                      "hours_until_earliest_start", "hours_until_latest_start")
+            if "running" not in terms:
+                fields = ("pending", *fields)
+            for name in fields:
+                is_time = name.startswith("hours_until_")
+                value = values.get(name)
+                if value is not None:
+                    if value >= 0:
+                        terms[name] = (now + value * 3600 if is_time else value, now)
+                    else:
+                        terms.pop(name, None)
+                elif name in terms:
+                    stored, observed_at = terms[name]
+                    value = max(0.0, stored - now) / 3600.0 if is_time else stored
+                    recovered.append((name, value, now - observed_at))
+            ledger[key] = terms
+            if recovered:
+                updates[group.group_id] = replace(group, retained_service=tuple(recovered))
+        self._programme_commitments = ledger
+        return tuple(updates.get(group.group_id, group) for group in groups)
+
+    def _keep_pending_chargers(self, frame, groups, measured):
         """A missing connector carries its open service without an executable port."""
         now = frame.timestamp_seconds
         chargers = tuple(group for group in groups if group.group_type == "ev_session")
@@ -403,33 +535,31 @@ class TypedInterfaceCompiler:
             for entity in frame.entities
             if entity.active and entity.entity_type == "charger"
         }
-        measured = {
-            (part.owner_agent_id, part.sensor_id, part.observation_id): part.values[0]
-            for part in parts
-            if part.valid and part.health == HealthState.HEALTHY and not part.estimated
-            and part.age_seconds == 0.0 and len(part.values) == 1 and np.isfinite(part.values[0])
-        }
         live = {group.group_id for group in groups}
         sites = set(frame.active_agent_ids)
         prior_by_session = {
             entry.identity: entry for entry in commitments.values()
-            if entry.identity is not None
+            if entry.identity is not None and (entry.deadline is None or now < entry.deadline - 0.01)
         }
-        continued = set()
+        owner_by_session = {}
+        recovered_groups = {}
         for group in chargers:
-            key = group.owner_agent_id, group.module_id
-            present = measured.get((*key, "connected_state"))
+            values = measured.get((group.owner_agent_id, group.module_id), {})
+            present = values.get("connected_state")
             previous = commitments.get(group.group_id)
             vehicle, session = connected.get(group.adapter_target_entity_id or group.module_id, (None, None))
-            hours = measured.get((*key, "hours_until_departure"))
+            hours = values.get("hours_until_departure")
             observed_deadline = now + hours * 3600.0 if hours is not None and hours >= 0 else None
-            target = measured.get((*key, "connected_ev_required_soc_departure"))
+            target = values.get("connected_ev_required_soc_departure")
             if target is not None and not 0 <= target <= 1:
                 target = None
             identity = _ev_service_identity(vehicle, session, observed_deadline, target)
             source = prior_by_session.get(identity)
             same_port = (
                 previous is not None
+                and (previous.deadline is None or now < previous.deadline - 0.01)
+                and (session is not None or previous.session_id is not None or observed_deadline is None
+                     or previous.deadline is None or abs(previous.deadline - observed_deadline) <= 0.01)
                 and (vehicle is None or vehicle == previous.vehicle_id)
                 and (session is None or session == previous.session_id)
                 and (identity is None or previous.identity is None or identity == previous.identity)
@@ -453,16 +583,30 @@ class TypedInterfaceCompiler:
                 ))
                 del commitments[group.group_id]
             deadline = observed_deadline if observed_deadline is not None else (source.deadline if source else None)
-            soc = measured.get((*key, "connected_ev_soc"))
-            capacity = measured.get((*key, "connected_ev_battery_capacity_kwh"))
+            soc = values.get("connected_ev_soc")
+            capacity = values.get("connected_ev_battery_capacity_kwh")
             requested = source.requested_kwh if source else None
-            if identity is not None:
-                continued.add(identity)
+            target_seen = now if target is not None else getattr(source, "target_seen", None)
+            deadline_seen = now if observed_deadline is not None else getattr(source, "deadline_seen", None)
+            if (source is not None and present is not None and present > 0.5 and deadline is not None
+                    and deadline > now and source.confirmed_at(vehicle, session, observed_deadline,
+                                                               same_port=previous is source)):
+                recovered = []
+                if target is None and source.target_soc is not None:
+                    target = source.target_soc
+                    age = None if target_seen is None else now - target_seen
+                    recovered.append(("connected_ev_required_soc_departure", target, age))
+                if observed_deadline is None:
+                    age = None if deadline_seen is None else now - deadline_seen
+                    recovered.append(("hours_until_departure", (deadline - now) / 3600.0, age))
+                if recovered:
+                    recovered_groups[group.group_id] = replace(group, retained_service=tuple(recovered))
+            if identity is not None and vehicle is not None:
+                owner_by_session[identity] = group.group_id
             if target is not None and soc is not None and 0 <= soc <= 1:
                 if target <= soc:
-                    commitments.pop(group.group_id, None)
-                    continue
-                if capacity is not None and capacity > 0:
+                    requested = 0.0
+                elif capacity is not None and capacity > 0:
                     requested = (target - soc) * capacity
             if deadline is None and requested is None and source is None:
                 continue
@@ -470,15 +614,20 @@ class TypedInterfaceCompiler:
                 group, vehicle if vehicle is not None or source is None else source.vehicle_id,
                 session if session is not None or source is None else source.session_id, deadline,
                 target if target is not None or source is None else source.target_soc, requested,
+                target_seen, deadline_seen,
             )
         retired = []
         for key, commitment in tuple(commitments.items()):
             if commitment.deadline is not None and now >= commitment.deadline - 0.01:
                 del commitments[key]
                 continue
+            owner = owner_by_session.get(commitment.identity)
+            if owner is not None and owner != key:
+                del commitments[key]
+                continue
             if key in live:
                 continue
-            if commitment.identity in continued:
+            if commitment.requested_kwh == 0.0:
                 del commitments[key]
                 continue
             group = commitment.group
@@ -488,7 +637,7 @@ class TypedInterfaceCompiler:
                     enabled=False, forced_mode=None, forced_fraction=None, output_unconfirmed=False,
                     retired_pending_service=True, pending_service_kwh=commitment.requested_kwh,
                 ))
-        return (*groups, *retired)
+        return (*[recovered_groups.get(group.group_id, group) for group in groups], *retired)
 
     @staticmethod
     def _entities(items: Sequence[TypedRuntimeEntity]) -> Tuple[EntityInstance, ...]:
