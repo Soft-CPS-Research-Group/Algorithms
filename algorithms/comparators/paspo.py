@@ -353,6 +353,23 @@ def fixed_allocation_domain(status, site, modes, options, *, preparation=False):
     return domain
 
 
+def deterministic_beta(distribution, statistic):
+    if statistic == "mean":
+        return distribution.mean
+    alpha, beta = distribution.concentration1, distribution.concentration0
+    # Conditional heads produce a scalar. At two boundary modes use the lower
+    # allocation; the uniform distribution also admits its mean as a mode.
+    if alpha == 1 and beta == 1:
+        return distribution.mean
+    if alpha < 1 and beta < 1:
+        return alpha.new_tensor(0.0)
+    if alpha <= 1 and beta >= 1:
+        return alpha.new_tensor(0.0)
+    if beta <= 1:
+        return alpha.new_tensor(1.0)
+    return (alpha - 1) / (alpha + beta - 2)
+
+
 class PASPO(ComparatorInterface):
     requires_deterministic_transition_observation = True
 
@@ -566,11 +583,15 @@ class PASPO(ComparatorInterface):
                 distribution = self.network.distribution(state, i, prefix, interval)
                 # Score the latent that was drawn. Clamping before log_prob would turn
                 # continuous Beta tails into atoms while still scoring their densities.
-                sample = distribution.mean if deterministic else distribution.sample()
+                if deterministic:
+                    sample = deterministic_beta(distribution, self.settings.deterministic_statistic)
+                else:
+                    sample = distribution.sample()
                 fraction = lower + width * float(sample)
-                trace.append(
-                    (i, prefix.clone(), interval, sample, float(distribution.log_prob(sample)))
-                )
+                if not deterministic:
+                    trace.append(
+                        (i, prefix.clone(), interval, sample, float(distribution.log_prob(sample)))
+                    )
             else:
                 fraction = (lower + upper) / 2
             domain.select_fraction(key, fraction)
@@ -731,6 +752,7 @@ class PASPO(ComparatorInterface):
             "limit_keys": self.view.limits,
             "reservation": self.reservation_contract,
             "fitted_slots": sorted(self.fitted_slots),
+            "deterministic_statistic": self.settings.deterministic_statistic,
         }
         return identity, {
             key: value

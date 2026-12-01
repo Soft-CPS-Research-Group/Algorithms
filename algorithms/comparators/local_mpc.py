@@ -12,22 +12,28 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+import pyarrow.parquet as pq
 
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.agents.milp_policy import MILPPolicy
+from algorithms.comparators.mpc_data import ForecastBoundary, calendar_origin, pv_scale
 from algorithms.comparators.mpc_inventory import (
+    MissingMeasurement,
     SiteUnavailable,
     current_declarations,
     ev_connections,
     local_fault,
     measurement,
+    missing_pv_channel,
     service_limits,
     site_schema,
     unavailable_devices,
 )
+from algorithms.comparators.observed_view import announced_runtime_status
 from algorithms.configuration.comparators import LocalMPCSettings
 from algorithms.oracles.citylearn_contract import UnsupportedEquipmentModel
 from algorithms.oracles.citylearn_total_energy import (
+    _dataset_root,
     _parse_profile,
     _phase,
     build_citylearn_total_energy_problem,
@@ -59,8 +65,9 @@ class SiteMPC(MILPPolicy):
         settings: LocalMPCSettings,
         site_forecast: Callable[[str, int], dict[str, Any] | None],
         forecast: BoundedDatasetForecast,
+        boundary: ForecastBoundary,
     ) -> None:
-        self.site, self.forecast = site, forecast
+        self.site, self.forecast, self.boundary = site, forecast, boundary
         self.local_settings, self.site_forecast = settings, site_forecast
         super().__init__(
             {
@@ -103,7 +110,13 @@ class SiteMPC(MILPPolicy):
         self._owners = {self.site: 0}
         self.live: LiveObservation | None = None
         self.current_limits: dict[str, Any] | None = None
-        self.dynamic = kwargs["metadata"].get("topology_mode") == "dynamic"
+        self.limit_sources: dict[str, str] = {}
+        self.mounted_contract = (
+            (kwargs["metadata"].get("entity_specs") or {})
+            .get("published_service_contracts", {})
+            .get(self.site, {})
+        )
+        self.current_pv_bounds_kw: tuple[float, float] | None = None
 
     def _value(
         self, observations: ObservationRows, bid: str, namespace: str, asset: str, *fields: str
@@ -157,6 +170,8 @@ class SiteMPC(MILPPolicy):
         context: Any = None,
     ) -> list[list[float]]:
         self.current_limits = None
+        self.limit_sources = {}
+        self.current_pv_bounds_kw = None
         try:
             if not self.actions:
                 return self._neutral("no active controls")
@@ -191,9 +206,17 @@ class SiteMPC(MILPPolicy):
             {
                 **row,
                 "site": self.site,
+                "horizon_boundary": self.local_settings.horizon_boundary,
                 "action_names": list(self.actions),
                 "topology_version": getattr(self.live, "version", None),
                 "service_limits_kw": self.current_limits,
+                "service_rating_sources": self.limit_sources,
+                "future_import_rating_assumption": (
+                    "persist_current_published_rating"
+                    if self.limit_sources.get("grid_import") == "current_available_grid_power"
+                    else None
+                ),
+                "current_pv_bounds_kw": self.current_pv_bounds_kw,
                 "unavailable_devices": sorted(
                     name
                     for name in (self.live.unavailable if self.live is not None else ())
@@ -224,7 +247,7 @@ class SiteMPC(MILPPolicy):
 
     def _decision_end(self, now: int) -> int:
         # The end of a scored window is not information available to this controller.
-        return now + self.horizon_steps
+        return self.boundary.decision_end(self.site, now, self.horizon_steps)
 
     def _describe_forecast(self) -> str:
         return f"site_mpc_{self.local_settings.demand_and_solar}_load_and_pv"
@@ -244,7 +267,13 @@ class SiteMPC(MILPPolicy):
     def _source(self, root: Path, filename: str) -> pd.DataFrame:
         path = (root / filename).resolve()
         if path not in self.forecast._cache:
-            self.forecast._cache[path] = pd.read_parquet(path)
+            columns = None
+            if self.declaration and filename == self.declaration.get("energy_simulation"):
+                fields = pq.ParquetFile(path).schema_arrow.names
+                columns = [
+                    field for field in ("non_shiftable_load", "solar_generation") if field in fields
+                ]
+            self.forecast._cache[path] = pd.read_parquet(path, columns=columns)
         return self.forecast._cache[path]
 
     def _request_frame(
@@ -365,23 +394,36 @@ class SiteMPC(MILPPolicy):
             self.forecast.schema, self.site, {self.site: self.declaration}, self.actions
         )
         definition = schema["buildings"][self.site]
-        definition["electrical_service"] = service_limits(
+        definition["electrical_service"], self.limit_sources = service_limits(
             definition.get("electrical_service"),
+            self.mounted_contract,
             lambda key: live.read("building", self.site, key),
-            required=self.dynamic,
         )
         self.current_limits = definition["electrical_service"]["limits"]
         load_now = self._local("non_shiftable_load")
-        pv_active = live.has_pv(self.site)
-        solar = live.read("building", self.site, "solar_generation")
-        if solar is None:
-            power = live.read("building", self.site, "pv_power_kw")
-            if power is None and pv_active:
-                raise SiteUnavailable(f"missing current PV generation for {self.site}")
-            solar = (power or 0.0) * self.forecast.timestep_hours
-        pv_now = abs(solar)
+        # Zero-capacity placeholders describe sites awaiting commissioning. Use only
+        # the currently attached nameplate, including its acknowledged overrides.
+        attached = live.has_pv(self.site)
+        if attached and not definition.get("pv"):
+            raise SiteUnavailable("attached PV without a declared physical model")
+        try:
+            scale = pv_scale(definition.get("pv")) if attached else 0.0
+        except ValueError as exc:
+            raise SiteUnavailable(f"{self.site}: {exc}") from exc
+        pv_active = scale > 0
+        # Both the issued and perfect readers supply physical kWh to the numerical model.
+        panel = definition.pop("pv", None)
+        solar = live.current_solar(self.site)
+        pv_now = abs(solar or 0.0)
         if not pv_active and pv_now > 1e-5:
             raise SiteUnavailable("measured PV generation without an attached PV model")
+        pv_upper_kw = pv_now / self.forecast.timestep_hours
+        if pv_active and solar is None:
+            nameplate = (panel.get("attributes") or {}).get("nominal_power")
+            if nameplate is None or nameplate <= 0:
+                raise SiteUnavailable("missing generation and no confirmed PV nameplate")
+            pv_upper_kw = float(nameplate)
+        self.current_pv_bounds_kw = (pv_now / self.forecast.timestep_hours, pv_upper_kw)
         price_now = self._local("electricity_pricing", "district__electricity_pricing")
         active_targets: dict[str, tuple[float, int]] = {}
         # Cloned devices may share a source profile or connection file. Their
@@ -428,18 +470,9 @@ class SiteMPC(MILPPolicy):
             name = str(filename)
             if name == str(definition["energy_simulation"]):
                 if stage.demand_and_solar == "perfect":
-                    fields = ["non_shiftable_load"]
-                    if pv_active:
-                        fields.append("solar_generation")
-                    data = (
-                        self._source(root, name).iloc[now:end][fields].reset_index(drop=True).copy()
+                    data = self.boundary.perfect(
+                        self.site, self._source(root, name), now, end, scale
                     )
-                    if len(data) != size:
-                        raise ValueError(
-                            f"{self.site}: perfect demand and solar need the entire 24-hour horizon after interval {now}"
-                        )
-                    if not pv_active:
-                        data["solar_generation"] = 0.0
                     data.loc[0, ["non_shiftable_load", "solar_generation"]] = [load_now, pv_now]
                     passive_frame = data
                     return data
@@ -518,25 +551,25 @@ class SiteMPC(MILPPolicy):
         ).problem
         self._started = running  # Reconciled from measured execution, including after faults.
 
-        # The raw caller's forecast error applies to total power. Allocate it
-        # to phases by the same split as the passive load. The present interval
-        # uses the measured balance, so restore its declared limits in the solver.
-        def available(kind: str, identifier: str, direction: str) -> float:
+        # SoftCPS available_* already incorporates latent SOC and grid headroom.
+        # The MILP applies those constraints to the operating measurements itself.
+        def port_limit(kind: str, identifier: str, field: str, declared: float) -> float:
             if f"{self.site}/{identifier}" in live.unavailable:
                 return 0.0
-            value = self._value(
-                observations, self.site, kind, identifier, f"available_{direction}_power_kw"
-            )
-            if value < 0:
-                raise SiteUnavailable(f"invalid {direction} capability for {identifier}")
-            can_act = self._value(observations, self.site, kind, identifier, f"can_{direction}")
-            return value if can_act > 0.5 else 0.0
+            rating = live.read(kind, f"{self.site}/{identifier}", field)
+            if rating is not None and rating < 0:
+                raise SiteUnavailable(f"invalid {field} for {identifier}")
+            return min(rating, declared) if rating is not None else declared
 
         storage = tuple(
             replace(
                 asset,
-                first_charge_kw=available("storage", asset.action_name, "charge"),
-                first_discharge_kw=available("storage", asset.action_name, "discharge"),
+                first_charge_kw=port_limit(
+                    "storage", asset.action_name, "nominal_power_kw", asset.max_charge_kw
+                ),
+                first_discharge_kw=port_limit(
+                    "storage", asset.action_name, "nominal_power_kw", asset.max_discharge_kw
+                ),
             )
             for asset in problem.stationary_storage
         )
@@ -556,8 +589,12 @@ class SiteMPC(MILPPolicy):
             sessions.append(
                 replace(
                     session,
-                    first_charge_kw=available("charger", identifier, "charge"),
-                    first_discharge_kw=available("charger", identifier, "discharge"),
+                    first_charge_kw=port_limit(
+                        "charger", identifier, "max_charging_power_kw", session.max_charge_kw
+                    ),
+                    first_discharge_kw=port_limit(
+                        "charger", identifier, "max_discharging_power_kw", session.max_discharge_kw
+                    ),
                     required_final_energy_kwh=max(
                         session.minimum_energy_kwh,
                         session.capacity_kwh * target - later_capacity,
@@ -574,11 +611,14 @@ class SiteMPC(MILPPolicy):
         if passive_frame is None:
             raise RuntimeError("The site problem did not request its passive load")
         error_load, error_pv = (max(float(x), stage.forecast_error_kw or 0.0) for x in margin)
+        if not pv_active:
+            error_pv = 0.0
         load = np.asarray(passive_frame["non_shiftable_load"], dtype=float) / problem.timestep_hours
         pv = np.asarray(passive_frame["solar_generation"], dtype=float) / problem.timestep_hours
         import_reserve = error_load + np.minimum(pv, error_pv)
         export_reserve = error_pv + np.minimum(load, error_load)
-        import_reserve[0] = export_reserve[0] = 0.0
+        import_reserve[0] = 0.0
+        export_reserve[0] = self.current_pv_bounds_kw[1] - self.current_pv_bounds_kw[0]
         return replace(
             problem,
             stationary_storage=storage,
@@ -611,8 +651,16 @@ class LiveObservation:
         self.connections = ev_connections(tables, payload.get("edges", {}))
         meta = payload.get("meta", {})
         self.version = meta.get("topology_version")
-        self.status = meta.get("runtime_status")
+        status = meta.get("runtime_status")
+        self.status = announced_runtime_status(status) if status is not None else None
         self.unavailable = unavailable_devices(self.status or {})
+        self.missing_pv_sites = {
+            row.get("building_id") or str(row.get("target_id") or "").split("/")[0]
+            for channel in ("sensor_channels", "value_quality")
+            for row in (self.status or {}).get(channel, ())
+            if missing_pv_channel(row)
+            and not str(row.get("target_feature") or "").startswith("pv_surplus_")
+        }
 
     def read(self, kind: str, entity: str, field: str) -> float | None:
         rows, columns = self.indices.get(kind, ({}, {}))
@@ -628,6 +676,15 @@ class LiveObservation:
         rows, _ = self.indices.get("pv", ({}, {}))
         return any(identifier.startswith(f"{site}/") for identifier in rows)
 
+    def current_solar(self, site: str) -> float | None:
+        if site in self.missing_pv_sites:
+            return None
+        try:
+            # pv_power_kw describes the previous endogenous interval in SoftCPS.
+            return self.read("building", site, "solar_generation")
+        except MissingMeasurement:
+            return None
+
     def district(self, field: str) -> float | None:
         rows, _ = self.indices.get("district", ({}, {}))
         if not rows:
@@ -642,6 +699,7 @@ class LiveObservation:
 class LocalMPC(BaseAgent):
     """Give each site's solver only its own raw CityLearn observation and archive view."""
 
+    requires_public_service_contracts = True
     requires_entity_observation_context = True
     supports_dynamic_topology = True
     requires_final_pipeline_stage = True
@@ -652,6 +710,7 @@ class LocalMPC(BaseAgent):
         self.config = config
         self.settings = LocalMPCSettings.model_validate(config["algorithm"]["hyperparameters"])
         self.archive = IssuedForecastArchive(self.settings.issued_forecasts_path)
+        self.calendar_origin: str | None = None
         self._issue_time: int | None = None
         self._calibration_cutoff: int | None = None
         self._frozen_errors: dict[str, tuple[float, ...]] = {}
@@ -666,6 +725,9 @@ class LocalMPC(BaseAgent):
                 "building_ids": None,
             },
         )
+        self.boundary = ForecastBoundary(
+            self.forecast.schema_path, self.forecast.schema, simulator, self.settings
+        )
         self.order: tuple[str, ...] = ()
         self.tables: dict[str, Any] = {}
         self.indices: EntityIndices = {}
@@ -677,6 +739,12 @@ class LocalMPC(BaseAgent):
             self._issued_records = self.archive.at(now)
             self._issue_time = now
         record = self._issued_records.get(site)
+        if record and "mpc_calendar_origin_utc" in record:
+            if self.calendar_origin is None:
+                root = _dataset_root(self.forecast.schema_path, self.forecast.schema)
+                self.calendar_origin = calendar_origin(self.forecast.schema, root).isoformat()
+            if record["mpc_calendar_origin_utc"] != self.calendar_origin:
+                raise ValueError(f"{site}: issued MPC archive belongs to a different UTC calendar")
         if self._calibration_cutoff is None:
             self._calibration_cutoff = now
         if record is not None and "calibration_error_kw" in record:
@@ -728,7 +796,14 @@ class LocalMPC(BaseAgent):
             if name in sites:
                 unit = copy(sites[name])
             else:
-                unit = SiteMPC(self.config, name, self.settings, self._site_forecast, self.forecast)
+                unit = SiteMPC(
+                    self.config,
+                    name,
+                    self.settings,
+                    self._site_forecast,
+                    self.forecast,
+                    self.boundary,
+                )
                 if self.log_dir is not None:
                     unit.prepare_training(self.log_dir / f"site-{len(sites)}")
             unit.attach_environment(
@@ -772,6 +847,8 @@ class LocalMPC(BaseAgent):
 
     def on_episode_start(self, *, episode: int, training: bool) -> None:
         self.episode = episode
+        self._issue_time = self._calibration_cutoff = None
+        self._issued_records.clear()
         for unit in self.sites.values():
             unit.live = None
             unit.on_episode_start(episode=episode, training=training)

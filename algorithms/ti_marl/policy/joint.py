@@ -191,7 +191,7 @@ class JointActor(TypedActor):
     def __init__(self, *args, variant: str, **kwargs):
         super().__init__(*args, **kwargs)
         self.variant = variant
-        self.forecasts = ForecastEncoder(self.d_model)
+        self.forecasts = ForecastEncoder(self.d_model, operating_bounds=variant == "v0")
         self.connections = ConstraintMessages(self.d_model, kwargs["relation_layers"])
         self.independent = variant == "v0"
         self.step_seconds = 900.0
@@ -403,11 +403,11 @@ class PrefixCritic(nn.Module):
     """One value head for every prefix, with an independent central encoder."""
 
     def __init__(
-        self, type_registry, *, d_model: int, relation_layers: int, centralised: bool = True
+        self, type_registry, *, d_model: int, relation_layers: int, centralised: bool = True, operating_bounds: bool = False
     ):
         super().__init__()
         self.encoder = TypedSnapshotEncoder(type_registry, d_model, relation_layers)
-        self.forecasts = ForecastEncoder(d_model)
+        self.forecasts = ForecastEncoder(d_model, operating_bounds=operating_bounds)
         self.connections = ConstraintMessages(d_model, relation_layers)
         types = type_registry["action_group_types"]
         self.group_index = {name: i for i, name in enumerate(sorted(types))}

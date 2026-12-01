@@ -551,14 +551,37 @@ class ComparisonWeekConfig(BaseModel):
 
 
 class EvaluationConfig(BaseModel):
+    bau_handover_time_step: Optional[int] = Field(default=None, gt=0, strict=True)
     episodes: int = Field(default=1, ge=0, le=1)
     policy: Literal["final"] = "final"
     comparison_week: Optional[ComparisonWeekConfig] = None
 
 
+class CommunityEpisodeConfig(BaseModel):
+    """One preassembled community and one inclusive simulator time window."""
+
+    community_id: str = Field(min_length=1)
+    dataset_path: str = Field(min_length=1)
+    simulation_start_time_step: int = Field(ge=0, strict=True)
+    simulation_end_time_step: int = Field(gt=0, strict=True)
+    random_seed: int = Field(ge=0, le=4294967295, strict=True)
+    data_contract_path: Optional[str] = Field(default=None, min_length=1)
+    issued_forecasts_path: Optional[str] = Field(default=None, min_length=1)
+    preparation_record_path: Optional[str] = Field(default=None, min_length=1)
+    bootstrap_on_end: bool = False
+    topology_mode: Optional[Literal["static", "dynamic"]] = None
+
+    @model_validator(mode="after")
+    def validate_window(self):
+        if self.simulation_end_time_step <= self.simulation_start_time_step:
+            raise ValueError("A community episode needs at least one transition")
+        return self
+
+
 class TrainingConfig(BaseModel):
     simulators: int = Field(default=1, ge=1, strict=True)
     episodes: Optional[int] = Field(default=None, ge=0)
+    community_episodes: Optional[List[CommunityEpisodeConfig]] = Field(default=None, min_length=1)
     seed: int = Field(default=22, ge=0, le=4294967295)
     determinism: Literal["seeded", "strict"] = "seeded"
     steps_between_training_updates: int = Field(default=1, ge=1)
@@ -680,6 +703,7 @@ class ExperimentProtocolConfig(BaseModel):
         default=None,
         pattern=r"^[0-9a-f]{64}$",
     )
+    selection_record_path: Optional[str] = Field(default=None, min_length=1)
     selection_record_sha256: Optional[str] = Field(
         default=None,
         pattern=r"^[0-9a-f]{64}$",

@@ -421,13 +421,17 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
         current = limit.upper_bound
         phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id)
         measured = by_sensor.get("self", {})
-        rating = live_rating_kw(
-            measured, limit.nameplate_kw, export=direction == "export",
-            phase=phase_match[1] if phase_match else None,
-        ) if not constant else None
+        rating = None if constant else limit.nameplate_kw
+        if not constant and not getattr(limit, "rating_source", None):
+            rating = live_rating_kw(
+                measured, rating, export=direction == "export",
+                phase=phase_match[1] if phase_match else None,
+            )
         if rating is not None:
             meter = f"charging_phase_{phase_match[1]}_power_kw" if phase_match else "net_power_kw"
-            net = by_sensor.get("self", {}).get(meter)
+            net = limit.directional_meter_kw
+            if net is None:
+                net = by_sensor.get("self", {}).get(meter)
             if net is None:
                 raise ReservationUnavailable(
                     f"{limit.constraint_id}: missing net meter for signed limit"

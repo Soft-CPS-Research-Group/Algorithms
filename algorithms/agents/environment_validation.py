@@ -84,6 +84,21 @@ def validate_timarl(stage, wrapper):
         wrapper.env.entity_specs,
         seconds_per_time_step=wrapper.env.seconds_per_time_step,
     )
+    if stage["algorithm"] not in {"PaddedMAPPO", "MAPPOLagrangian"}:
+        return
+    specs = wrapper.env.entity_specs["tables"]["building"]
+    required_sites = set(specs["ids"])
+    schema = getattr(wrapper.env, "schema", {})
+    if isinstance(schema, dict):
+        for event in schema.get("topology_events", ()):
+            if event.get("operation") == "add_member" and event.get("target_member_id"):
+                required_sites.add(event["target_member_id"])
+    missing = required_sites - compiler.interface_registry.interfaces.keys()
+    if missing:
+        raise ValueError(f"Community members without typed interfaces: {sorted(missing)}")
+    reference = parameters.get("reference_sites")
+    if reference is not None and len(specs["ids"]) != reference:
+        raise ValueError("reference_sites must match the initial active population")
 
 
 def validate_chapter7(stage, wrapper):
@@ -94,6 +109,11 @@ def validate_chapter7(stage, wrapper):
         raise ValueError("Chapter 7 comparisons require 15-minute physical intervals")
     if "typed_interfaces_dir" in hp:
         validate_timarl(stage, wrapper)
+    if stage["algorithm"] == "LocalMPC":
+        from algorithms.comparators.mpc_data import ForecastBoundary
+        from algorithms.configuration.comparators import LocalMPCSettings
+
+        ForecastBoundary.from_job(wrapper.config["simulator"], LocalMPCSettings.model_validate(hp))
     sources = ["issued_forecasts_path"]
     if hp.get("phase") == "fit":
         sources.extend(("archive_path", "validation_archive_path"))
@@ -101,5 +121,8 @@ def validate_chapter7(stage, wrapper):
         sources.append("samples_path")
     for key in sources:
         path = hp.get(key)
+        community = getattr(wrapper, "community_episode", None)
+        if key == "issued_forecasts_path" and community is not None:
+            path = community.metadata["issued_forecasts_path"]
         if path is not None and not Path(path).is_file():
             raise ValueError(f"{stage['algorithm']} needs an input file at {key}={path!r}")

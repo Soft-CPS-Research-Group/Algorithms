@@ -58,6 +58,8 @@ def run_episodes(
         episode_deterministic = bool(deterministic) or (
             deterministic_finish and episode >= episodes - 1
         )
+        if getattr(self, "community_episode_source", None) is not None:
+            self.select_community_episode(episode, training=not episode_deterministic)
         phase_name = "evaluation" if episode_deterministic else "training"
         logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
         next_log_at = 0.0
@@ -92,6 +94,11 @@ def run_episodes(
             )
         else:
             observations = raw_observations
+        if getattr(self, "community_episode", None) is not None:
+            from algorithms.runtime.preflight import validate_environment_layout
+
+            self.reset()
+            validate_environment_layout(self.config, self)
         on_episode_start = getattr(self.model, "on_episode_start", None)
         if callable(on_episode_start):
             call_hook(
@@ -165,6 +172,12 @@ def run_episodes(
                 force_attach=False,
                 model_observations=self._entity_model_observations_direct,
             )
+        recorder = None
+        handover_step = (self.config.get("evaluation") or {}).get("bau_handover_time_step")
+        if handover_step is not None:
+            from algorithms.runtime.annual_handover import BAUHandoverRecorder
+
+            recorder = BAUHandoverRecorder(self, handover_step)
         annual = getattr(self.model, "annual", False)
         if annual:
             from algorithms.runtime.comparison_week import pass_service_boundary, stationary_energy
@@ -172,6 +185,9 @@ def run_episodes(
             records = [
                 r for r in self.env.get_deferrable_service_audit()["records"] if r["included"]
             ]
+            from algorithms.runtime.annual_handover import verify_annual_origin
+
+            self.model.annual_origin = verify_annual_origin(self)
             pass_service_boundary(self, stationary_energy(self.env), records)
         audit = (
             RequestedActionAudit(self, audit_view, episode, episode_deterministic)
@@ -192,13 +208,19 @@ def run_episodes(
         parallel_training = track_collectors and bool(collector.workers)
         if track_collectors:
             collector.reset(episode)
+            collector_guard_context = dict(
+                episode=episode,
+                episode_total=episodes,
+                step_total=episode_step_total,
+                global_step_total=global_step_total,
+            )
         terminated = False
         truncated = False
         time_step = comparison.start if comparison else 0
         rewards_list = []  # Stores rewards per step
 
         while not (terminated or truncated):
-            step_start_time = time.time()
+            step_start_time = time.perf_counter()
             self.global_step += 1
             if not episode_deterministic:
                 self.learning_step += 1
@@ -273,6 +295,8 @@ def run_episodes(
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             self._last_proposed_actions = [np.asarray(row).copy() for row in actions]
             actions = self._clip_actions(actions)
+            if recorder is not None:
+                recorder.observe(self, actions)
             if episode_deterministic:
                 from algorithms.export.references import capture_submission
 
@@ -322,6 +346,13 @@ def run_episodes(
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
             )
+            if getattr(self, "community_episode", None) is not None:
+                softcps_terminated = terminated
+                terminated, truncated = self.community_episode.boundary(
+                    time_step, terminated, truncated
+                )
+                if softcps_terminated and not terminated:
+                    step_info = {**step_info, "algorithms_calendar_truncation": True}
             self._last_step_duration_seconds = simulator_step.duration_seconds
             if should_profile_step:
                 runtime_profile_metrics["Runtime/env_step_seconds"] = (
@@ -426,6 +457,13 @@ def run_episodes(
                             site["requested_exceedance_kwh"]
                             for site in audit_record["sites"].values()
                         ]
+                        contract_issues = {
+                            site: row["contract_rating_issue"]
+                            for site, row in audit_record["sites"].items()
+                            if row.get("contract_rating_issue")
+                        }
+                        if contract_issues:
+                            self._entity_step_info["contract_rating_issues"] = contract_issues
                         if all(value is not None for value in excess):
                             self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
                                 self._entity_step_info.get("thesis_reward_terms", {}),
@@ -667,15 +705,11 @@ def run_episodes(
                         time.perf_counter() - phase_start_time
                     )
                 if parallel_training:
-                    phase_start_time = time.perf_counter() if should_profile_step else 0.0
-                    collector.consume()
-                    if terminated or truncated:
-                        while not collector.done:
-                            collector.dispatch()
-                            collector.consume()
+                    extra_update_duration = collector.consume(collector_guard_context)
+                    model_update_duration += extra_update_duration
                     if should_profile_step:
                         runtime_profile_metrics["Runtime/extra_collectors_update_seconds"] = (
-                            time.perf_counter() - phase_start_time
+                            extra_update_duration
                         )
                 self._write_phase_progress(
                     phase="checkpoint_end",
@@ -731,7 +765,7 @@ def run_episodes(
                 gpu_mem_reserved = None
 
             # Step duration calculation
-            step_duration = time.time() - step_start_time
+            step_duration = time.perf_counter() - step_start_time
             normal_step_duration = max(0.0, step_duration - model_update_duration)
             self._enforce_resource_guards(
                 phase="step_end",
@@ -840,11 +874,15 @@ def run_episodes(
             time_step += 1
 
         if track_collectors:
+            if parallel_training:
+                collector.finish_remaining_steps(collector_guard_context)
             collector.finish_episode(time_step)
             if episode + 1 == episodes - int(bool(deterministic_finish)):
                 collector.close()
         if audit:
             audit.finish()
+        if recorder is not None and not recorder.written:
+            raise ValueError("BAU episode ended before the requested handover")
         if comparison:
             comparison.finish(self)
         if annual:

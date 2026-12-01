@@ -52,6 +52,9 @@ class ResourceLifecycle:
     def _resolve_progress_totals(self, episodes: int) -> tuple[Optional[int], Optional[int]]:
         state_points = self._coerce_positive_int(self.episode_time_steps)
         step_total = None if state_points is None else state_points - 1
+        community_source = getattr(self, "community_episode_source", None)
+        if community_source is not None:
+            return step_total, community_source.total_transitions()
         if step_total is None:
             return None, None
         return step_total, episodes * step_total

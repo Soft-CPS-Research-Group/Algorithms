@@ -55,7 +55,7 @@ def _annual_inputs(policy):
             "restricted_sites_sha256": file_hash(registry),
             "model_intervals": policy.horizon_steps,
             "configured_replay_intervals": policy.end - policy.start,
-            "initial_state": "measured_community_bau",
+            **policy.annual_origin,
         },
     )
 

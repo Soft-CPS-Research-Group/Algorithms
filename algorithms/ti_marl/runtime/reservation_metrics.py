@@ -23,6 +23,9 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
     site = bundle.agent_id
     groups = {g.group_id: g for g in snapshot.groups_for(site)}
     decisions = {d.group_id: d for d in bundle.decisions}
+    public = getattr(snapshot, "electrical_declarations", None)
+    if public is not None:
+        declared = public[site]
     if decisions.keys() != groups.keys() or not declared:
         return None
     readings = {
@@ -68,7 +71,9 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
         declaration = declared.get("grid_" + side)
         if declaration is None:
             continue
-        limit = live_rating_kw(site_meters, declaration.get("max"), export=side == "export")
+        limit = declaration.get("max")
+        if public is None:
+            limit = live_rating_kw(site_meters, limit, export=side == "export")
         net = readings.get(("self", "net_power_kw"))
         if limit is None or net is None:
             return None
@@ -98,7 +103,10 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
         for side, sign in (("import", 1.0), ("export", -1.0)):
             ratings = declared.get("phase_" + side, {}).get("max", {})
             for phase, limit in ratings.items():
-                limit = live_rating_kw(site_meters, limit, export=side == "export", phase=phase)
+                if public is None:
+                    limit = live_rating_kw(site_meters, limit, export=side == "export", phase=phase)
+                if limit is None:
+                    return None
                 net = readings.get(("self", f"charging_phase_{phase}_power_kw"))
                 if net is None:
                     return None

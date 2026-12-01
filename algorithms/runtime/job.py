@@ -360,7 +360,19 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
         # Environment construction is shared with preflight and research utilities.
         simulator_cfg = config["simulator"]
         logger.info("Loading simulator and dataset {}", simulator_cfg.get("dataset_name"))
-        env = create_environment(config, path_info["simulation_data_dir"], env_factory=CityLearnEnv)
+        community_source = initial_community = None
+        if config["training"].get("community_episodes"):
+            from algorithms.runtime.community_episodes import CommunityEpisodeSource
+
+            community_source = CommunityEpisodeSource(
+                config, path_info["simulation_data_dir"], env_factory=CityLearnEnv
+            )
+            initial_community = community_source.open(0, training=True)
+            env = initial_community.adapter.env
+        else:
+            env = create_environment(
+                config, path_info["simulation_data_dir"], env_factory=CityLearnEnv
+            )
 
         wrapper = Wrapper(
             env=env,
@@ -368,6 +380,9 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
             job_id=job_id,
             progress_path=str(path_info["progress_path"]),
         )
+        if initial_community is not None:
+            wrapper.community_episode_source = community_source
+            wrapper.community_episode = initial_community
 
         # Populate derived dimensions required by neural agents.
         set_default_config(
@@ -473,6 +488,8 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
             episodes=int(simulator_cfg.get("episodes", 1) or 1),
             deterministic_finish=bool(simulator_cfg.get("deterministic_finish", False)),
         )
+        if community_source is not None:
+            _write_resolved_config(config, resolved_config_path)
 
         # A completed training run must leave a reusable representation of its
         # final state even when the horizon is not an exact checkpoint interval.
@@ -524,8 +541,11 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
                 cleanup = getattr(wrapper, name, None)
                 if callable(cleanup):
                     finalizers.append(cleanup)
-        if env is not None:
-            close_environment = getattr(env, "close", None)
+        active_environment = (
+            wrapper.env if wrapper is not None and community_source is not None else env
+        )
+        if active_environment is not None:
+            close_environment = getattr(active_environment, "close", None)
             if callable(close_environment):
                 finalizers.append(close_environment)
         for cleanup in finalizers:

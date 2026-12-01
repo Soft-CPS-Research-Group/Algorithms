@@ -50,6 +50,11 @@ def _frame(wrapper, payload, *, reset=False):
     return rows, encoded
 
 
+def _audit_directory(index):
+    root = Path("results") / "action-audit"
+    return root / f"collector-{index}" if index else root
+
+
 def _worker(connection, config, seed):
     # The child constructs only the environment and its wrapper. All neural
     # networks, optimizers and replay storage stay in the parent process.
@@ -70,6 +75,16 @@ def _worker(connection, config, seed):
         config["simulator"]["random_seed"] = seed
         config["simulator"]["export"].update(mode="none", export_kpis_on_episode_end=False)
         config["tracking"].update(mlflow_enabled=False, metrics_enabled=False)
+        audit_settings = config["tracking"].get("action_audit")
+        if audit_settings:
+            from algorithms.comparators.interface import ComparatorView
+            from algorithms.configuration.common import ActionAuditConfig
+            from algorithms.runtime.action_audit import RequestedActionAudit
+
+            audit_view = ComparatorView(ActionAuditConfig.model_validate(audit_settings))
+            audit_folder = (
+                Path(config["runtime"]["job_dir"]) / config["runtime"]["collector_audit_directory"]
+            )
         with tempfile.TemporaryDirectory(prefix="maddpg-collector-") as directory:
             config["runtime"].update(job_dir=directory, log_dir=directory)
             expected_inputs = config["runtime"].get("input_identity")
@@ -94,14 +109,29 @@ def _worker(connection, config, seed):
                     done = False
                     wrapper._entity_model_observations_direct = data
                     wrapper._prepare_episode_reset()
-                    payload, _ = wrapper.simulator.reset()
+                    payload, info = wrapper.simulator.reset()
+                    audit = (
+                        RequestedActionAudit(
+                            wrapper, audit_view, episode, False, folder=audit_folder
+                        )
+                        if audit_settings
+                        else None
+                    )
                     raw, encoded = _frame(wrapper, payload, reset=True)
                     response = (_layout(wrapper), None if data else raw, encoded)
                 else:
                     if command != "step" or done or identity != (episode, step):
                         raise RuntimeError("Unexpected collector step")
                     applied = wrapper._clip_actions(data)
+                    if audit:
+                        wrapper._entity_current_payload = payload
+                        wrapper._entity_current_info = info
+                        wrapper._last_proposed_actions = data
+                        record = audit.before(wrapper, applied, step)
                     result = wrapper.simulator.step(wrapper._to_env_actions(applied))
+                    if audit:
+                        audit.after(record, result.info)
+                        payload, info = result.observations, result.info
                     raw, encoded = _frame(wrapper, result.observations)
                     rewards = wrapper._shape_rewards(result.rewards, raw)
                     response = (
@@ -114,6 +144,8 @@ def _worker(connection, config, seed):
                     )
                     done = result.terminated or result.truncated
                     step += 1
+                    if audit and done:
+                        audit.finish()
                 connection.send(("ok", identity, response))
     except EOFError:
         pass
@@ -138,8 +170,12 @@ class MADDPGWorker:
         self.streams = RandomStreams(derived_seed(config["training"]["seed"], "collector", index))
         context = mp.get_context("spawn")
         self.connection, self._child = context.Pipe()
+        child_config = deepcopy(config)
+        child_config.setdefault("runtime", {})["collector_audit_directory"] = str(
+            _audit_directory(index)
+        )
         self.process = context.Process(
-            target=_worker, args=(self._child, deepcopy(config), self.seed), daemon=True
+            target=_worker, args=(self._child, child_config, self.seed), daemon=True
         )
         self.pending = False
         self.closed = False
@@ -205,6 +241,7 @@ class MADDPGWorker:
                 "MADDPG collectors require matching named layouts, encoders and bounds"
             )
         self.wait_seconds = 0.0
+        self.update_seconds = 0.0
 
     def dispatch(self):
         if self.done:
@@ -222,9 +259,9 @@ class MADDPGWorker:
         self.connection.send(("step", (self.episode, self.step), actions))
         self.pending = True
 
-    def consume(self):
+    def consume(self, guard_context=None):
         if not self.pending:
-            return
+            return 0.0
         from algorithms.runtime.randomness import agent_scope
 
         started = perf_counter()
@@ -245,6 +282,8 @@ class MADDPGWorker:
         wrapper.learning_step += 1
         wrapper._refresh_update_schedule()
         learner = wrapper.model
+        wrapper._synchronize_model_cuda_for_timing()
+        update_started = perf_counter()
         with agent_scope(learner, "learning"):
             learner.update(
                 self.encoded,
@@ -259,6 +298,13 @@ class MADDPGWorker:
                 initial_exploration_done=wrapper.initial_exploration_done,
                 collector=self.policy,
             )
+        wrapper._synchronize_model_cuda_for_timing()
+        update_duration = perf_counter() - update_started
+        self.update_seconds += update_duration
+        if guard_context is not None:
+            wrapper._enforce_update_duration_guard(
+                update_duration=update_duration, step=self.step, rewards=rewards, **guard_context
+            )
         self.step += 1
         self.raw, self.encoded = raw, encoded
         wrapper.checkpoint_manager.maybe_save(
@@ -267,6 +313,7 @@ class MADDPGWorker:
             initial_exploration_done=wrapper.initial_exploration_done,
             update_step=wrapper.update_step,
         )
+        return update_duration
 
 
 def simulator_seeds(simulator, count):
@@ -304,6 +351,10 @@ class MADDPGCollectors:
         self.workers = []
         self.stack = ExitStack()
         self.report = {"simulator_seeds": self.seeds, "episodes": []}
+        if wrapper.config.get("tracking", {}).get("action_audit"):
+            self.report["training_audit_directory_per_simulator"] = [
+                str(_audit_directory(i)) for i in range(count)
+            ]
 
     def __enter__(self):
         try:
@@ -338,9 +389,28 @@ class MADDPGCollectors:
         for worker in self.workers:
             worker.dispatch()
 
-    def consume(self):
-        for worker in self.workers:
-            worker.consume()
+    def consume(self, guard_context=None):
+        return sum(worker.consume(guard_context) for worker in self.workers)
+
+    def finish_remaining_steps(self, guard_context):
+        # A longer random episode can continue after the primary simulator stops.
+        # Apply the same budgets to each collection round and each individual update.
+        while not self.done:
+            step = max(worker.step for worker in self.workers if not worker.done)
+            started = perf_counter()
+            self.dispatch()
+            update_duration = self.consume(guard_context)
+            self.wrapper._enforce_step_duration_guard(
+                step_duration=max(0.0, perf_counter() - started - update_duration),
+                step=step,
+                rewards=None,
+                **guard_context,
+            )
+            self.wrapper._enforce_resource_guards(
+                phase="collector_step_end",
+                step=step,
+                **guard_context,
+            )
 
     def finish_episode(self, primary_transitions):
         counts = [primary_transitions, *(worker.step for worker in self.workers)]
@@ -352,6 +422,7 @@ class MADDPGCollectors:
                 "primary_transitions": primary_transitions,
                 "transitions": sum(counts[1:]),
                 "transitions_per_simulator": counts,
+                "worker_update_seconds": sum(worker.update_seconds for worker in self.workers),
                 "worker_wait_seconds": sum(worker.wait_seconds for worker in self.workers),
                 "collection_and_learning_seconds": duration,
                 "joint_transitions_per_second": sum(counts) / duration,

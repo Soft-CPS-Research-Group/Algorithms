@@ -182,12 +182,15 @@ def validated_agent_assets(config):
         "schedule_path",
         "bc_oracle_schedule_path",
         "issued_forecasts_path",
+        "perfect_continuation_path",
         "samples_path",
         "archive_path",
         "archive_sources_path",
         "validation_archive_path",
         "training_tariffs_path",
         "bau_result_path",
+        "bau_handover_path",
+        "selection_record_path",
     }
 
     def agent_assets(value, label):
@@ -218,11 +221,13 @@ def validated_agent_assets(config):
             if label.rsplit(".", 1)[-1] not in ignored:
                 assets.append((label, path))
     assets.extend(agent_assets(config.get("evaluation", {}), "evaluation"))
+    assets.extend(agent_assets(config.get("experiment_protocol", {}), "experiment_protocol"))
     assets.extend(
         agent_assets((config.get("tracking") or {}).get("action_audit"), "tracking.action_audit")
     )
     file_fields = {
         "issued_forecasts_path",
+        "perfect_continuation_path",
         "simulator_bindings_path",
         "samples_path",
         "archive_path",
@@ -230,6 +235,8 @@ def validated_agent_assets(config):
         "validation_archive_path",
         "training_tariffs_path",
         "bau_result_path",
+        "bau_handover_path",
+        "selection_record_path",
     }
     missing = {}
     for label, path in assets:
@@ -255,13 +262,35 @@ def dataset_digest(inputs):
         (ref, item["sha256"])
         for item in inputs["files"]
         for ref in item["references"]
-        if not ref.startswith(("pipeline[", "evaluation.", "tracking."))
+        if not ref.startswith(("pipeline[", "evaluation.", "tracking.", "experiment_protocol."))
     )
     if not any(ref == "simulator.dataset_path" for ref, _ in files):
         raise ValueError("A local simulator dataset and its input integrity report are required")
     return hashlib.sha256(
         json.dumps(files, separators=(",", ":"), allow_nan=False).encode()
     ).hexdigest()
+
+
+def _legacy_calendar(table, path, required_end, seconds, contract):
+    # Rebuild metadata only. The identity still covers all current file hashes and references.
+    old = table["calendar"]
+    if old["column"] == "timestamp_utc" and not contract.get("timestamp_column"):
+        if any(c in table["columns"] for c in ("timestamp", "datetime", "date_time")):
+            try:
+                old = validate_table(
+                    path, required_end=required_end, seconds=seconds, contract=contract
+                )["calendar"]
+            except (ValueError, TypeError, AttributeError):
+                return None
+        elif contract.get("timezone") is None:
+            return {"kind": "indexed", "timezone": None, "absolute_dates": "not_declared"}
+        else:
+            return None
+    return {k: v for k, v in old.items() if k != "column"}
+
+
+def _input_identity(report):
+    return hashlib.sha256(json.dumps(report, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def validate_inputs(config, schema):
@@ -282,6 +311,10 @@ def validate_inputs(config, schema):
     contract_path = simulator.get("data_contract_path")
     contracts = json.loads(Path(contract_path).read_text()) if contract_path else {}
     records, checked = [], {}
+    runtime = config.setdefault("runtime", {})
+    runtime.pop("legacy_calendar_identity", None)
+    check_legacy = (config.get("checkpointing") or {}).get("resume_mode") == "episode"
+    legacy_calendars = {}
     declared_references = list(references(schema))
     future_building_ids = []
     if simulator.get("topology_mode", "static") == "dynamic":
@@ -320,13 +353,20 @@ def validate_inputs(config, schema):
                 )
                 if simulator.get("terminal_observation_padding") and required_end is not None:
                     required_end -= 1
+                contract = contracts.get("files", {}).get(filename) or {}
                 record["table"] = validate_table(
                     path,
                     required_end=required_end,
                     clock_table=kind in TIME_SERIES or kind == "calendar_file",
                     seconds=seconds,
-                    contract=contracts.get("files", {}).get(filename),
+                    contract=contract,
                 )
+                if check_legacy and record["table"]["calendar"]["kind"] == "timestamp":
+                    old = _legacy_calendar(record["table"], path, required_end, seconds, contract)
+                    if old is None:
+                        check_legacy = False  # These inputs could not pass the old validator.
+                    else:
+                        legacy_calendars[str(path)] = old
             checked[path] = record
             records.append(record)
         checked[path]["references"].append(label)
@@ -359,6 +399,10 @@ def validate_inputs(config, schema):
             # Keep the existing per-reference provenance and checkpoint digest
             # while hashing a shared forecast archive only once.
             records.append({**asset_records[path], "references": [label]})
+    if (config.get("experiment_protocol") or {}).get("phase") == "confirmation":
+        from algorithms.runtime.forecast_publication import check_confirmation
+
+        check_confirmation(config, schema, root, records, asset_records, start, end)
     report = {
         "version": "algorithms.inputs.v1",
         "resolved_schema": schema,
@@ -371,10 +415,16 @@ def validate_inputs(config, schema):
     }
     if future_building_ids:
         report["future_building_ids"] = future_building_ids
-    report["identity_sha256"] = hashlib.sha256(
-        json.dumps(report, sort_keys=True, allow_nan=False).encode()
-    ).hexdigest()
-    config.setdefault("runtime", {})["input_identity"] = report["identity_sha256"]
+    if check_legacy and legacy_calendars:
+        legacy_files = [
+            {**r, "table": {**r["table"], "calendar": legacy_calendars[r["path"]]}}
+            if "table" in r and r["path"] in legacy_calendars
+            else r
+            for r in records
+        ]
+        runtime["legacy_calendar_identity"] = _input_identity({**report, "files": legacy_files})
+    report["identity_sha256"] = _input_identity(report)
+    runtime["input_identity"] = report["identity_sha256"]
     directory = config.get("runtime", {}).get("job_dir")
     if directory:
         atomic_json(Path(directory) / "inputs.json", report)

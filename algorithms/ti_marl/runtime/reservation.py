@@ -931,28 +931,39 @@ class SiteReservation:
         if commands.keys() != self.units.keys():
             raise ReservationUnavailable("Requested actions do not cover the site's equipment")
         for key, (mode, signed_kw) in commands.items():
-            if not math.isfinite(signed_kw):
-                raise ReservationUnavailable(f"{key}: unknown requested power")
-            if mode not in self.equipment_modes(key):
-                raise ReservationInfeasible(f"{key}: requested mode is unavailable")
-            for candidate in self.modes[key]:
-                bit = self.binary.get((key, 0, candidate))
-                if bit is not None:
-                    selected = float(candidate == mode)
-                    self.model.row({bit: 1.0}, selected, selected)
-            col = self.controls.get((key, 0, mode))
-            if col is not None:
-                power = abs(signed_kw)
-                self.model.row({col: 1.0}, power, power)
+            self._require_first_command(key, mode, abs(signed_kw))
         self.model.solve()
 
-    def reconcile(self, raw):
+    def _require_first_command(self, key, mode, power):
+        if not math.isfinite(power):
+            raise ReservationUnavailable(f"{key}: unknown requested power")
+        if mode not in self.equipment_modes(key):
+            raise ReservationInfeasible(f"{key}: requested mode is unavailable")
+        for candidate in self.modes[key]:
+            bit = self.binary.get((key, 0, candidate))
+            if bit is not None:
+                selected = float(candidate == mode)
+                self.model.row({bit: 1.0}, selected, selected)
+        col = self.controls.get((key, 0, mode))
+        if col is not None:
+            self.model.row({col: 1.0}, power, power)
+
+    def reconcile(self, raw, *, fixed_group_ids=()):
         """Minimum altered modes, then minimum normalised power change (V0)."""
         if self.fixed_modes:
             raise ValueError("Reconciliation requires an empty site prefix")
         by_key = {decision.group_id: decision for decision in raw.decisions}
         if by_key.keys() != self.units.keys():
             raise ValueError("Missing or extraneous action groups in site proposal")
+        # Equipment added after fixed-inventory training is operated by BAU.
+        # Its command is an exogenous load in both optimisation stages.
+        fixed = set(fixed_group_ids)
+        if fixed - by_key.keys():
+            raise ValueError("Unknown exogenous groups in site proposal")
+        for key in fixed:
+            proposal = by_key[key]
+            power = proposal.fraction * self.power_scale_kw(key, proposal.mode) if proposal.mode in self.modes[key] else 0.0
+            self._require_first_command(key, proposal.mode, power)
         change_cost = {}
         distance = {}
         for key, proposal in by_key.items():

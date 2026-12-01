@@ -183,6 +183,10 @@ def test_one_learner_updates_from_separate_trajectories(tmp_path, monkeypatch, c
         steps_between_training_updates=2,
         target_update_interval=2,
         checkpoint_manager=Mock(),
+        _synchronize_model_cuda_for_timing=lambda: None,
+        _enforce_update_duration_guard=Mock(),
+        _enforce_step_duration_guard=Mock(),
+        _enforce_resource_guards=Mock(),
     )
     wrapper._refresh_update_schedule = lambda: SimulationController._refresh_update_schedule(
         wrapper
@@ -216,11 +220,9 @@ def test_one_learner_updates_from_separate_trajectories(tmp_path, monkeypatch, c
                 initial_exploration_done=True,
                 global_learning_step=wrapper.learning_step,
             )
-            collector.consume()
+            collector.consume({"episode": 0})
         # The third stream has one extra recorded interval after the primary ends.
-        while not collector.done:
-            collector.dispatch()
-            collector.consume()
+        collector.finish_remaining_steps({"episode": 0})
         collector.finish_episode(2)
         record = collector.report["episodes"][0]
         counts = [2, 2, 3][:count]
@@ -228,6 +230,14 @@ def test_one_learner_updates_from_separate_trajectories(tmp_path, monkeypatch, c
         assert record["transitions_per_simulator"] == counts and wrapper.learning_step == total
         assert record["joint_transitions_per_second"] > 0
         assert record["worker_wait_seconds"] >= 0
+        assert wrapper._enforce_update_duration_guard.call_count == sum(counts[1:])
+        assert wrapper._enforce_step_duration_guard.call_count == int(count == 3)
+        assert record["worker_update_seconds"] == pytest.approx(
+            sum(
+                call.kwargs["update_duration"]
+                for call in wrapper._enforce_update_duration_guard.call_args_list
+            )
+        )
     replay = learner.replay_buffer.get_state()
     expected = [1.5, 1, 15, 10, 30, 30, 20][:total]
     np.testing.assert_array_equal(replay["rewards"][:, 0, 0], expected)
@@ -258,3 +268,81 @@ def test_one_learner_updates_from_separate_trajectories(tmp_path, monkeypatch, c
         torch.equal(p, q)
         for p, q in zip(restored.actors[0].parameters(), learner.actors[0].parameters())
     )
+
+
+def test_worker_action_audit_uses_its_own_inputs_and_persistent_directory(tmp_path, monkeypatch):
+    from loguru import logger
+
+    from algorithms.runtime import maddpg_collectors as module
+
+    wrapper = Mock()
+    wrapper.simulator.reset.return_value = ({"time": 0}, {"origin": "worker"})
+    wrapper.simulator.step.side_effect = [
+        SimpleNamespace(
+            observations={"time": i},
+            info={"time": i},
+            rewards=[0.0],
+            terminated=i == 2,
+            truncated=False,
+        )
+        for i in (1, 2)
+    ]
+    wrapper._clip_actions.side_effect = lambda _: [[0.5]]
+    captured = []
+    audit = Mock()
+    audit.before.side_effect = (
+        lambda w, applied, step: captured.append(
+            (
+                w._entity_current_payload,
+                w._entity_current_info,
+                w._last_proposed_actions,
+                applied,
+                step,
+            )
+        )
+        or step
+    )
+    ctor = Mock(return_value=audit)
+    monkeypatch.setattr("algorithms.comparators.interface.ComparatorView", Mock())
+    monkeypatch.setattr("algorithms.runtime.action_audit.RequestedActionAudit", ctor)
+    monkeypatch.setattr(
+        "algorithms.runtime.controller.SimulationController", Mock(return_value=wrapper)
+    )
+    monkeypatch.setattr("algorithms.runtime.simulator.create_environment", Mock())
+    monkeypatch.setattr("algorithms.runtime.randomness.seed_all", Mock())
+    monkeypatch.setattr(module, "_layout", lambda _: "layout")
+    monkeypatch.setattr(module, "_frame", lambda w, p, **kw: (p, []))
+    monkeypatch.setattr(logger, "remove", Mock())
+    monkeypatch.setattr(logger, "add", Mock())
+    monkeypatch.setattr(torch, "set_num_threads", Mock())
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    config = {
+        "tracking": {
+            "log_level": "INFO",
+            "action_audit": {
+                "typed_interfaces_dir": "interfaces",
+                "simulator_bindings_path": "bindings",
+            },
+        },
+        "simulator": {"export": {}},
+        "runtime": {
+            "job_dir": str(tmp_path),
+            "collector_audit_directory": "results/action-audit/collector-2",
+        },
+    }
+    connection = Mock()
+    connection.recv.side_effect = [
+        ("reset", (0, 0), False),
+        ("step", (0, 0), [[2.0]]),
+        ("step", (0, 1), [[3.0]]),
+        None,
+    ]
+    module._worker(connection, config, 37)
+    assert [r.args[0][0] for r in connection.send.call_args_list] == ["ok"] * 3
+    assert ctor.call_args.kwargs["folder"] == tmp_path / "results/action-audit/collector-2"
+    assert captured == [
+        ({"time": 0}, {"origin": "worker"}, [[2.0]], [[0.5]], 0),
+        ({"time": 1}, {"time": 1}, [[3.0]], [[0.5]], 1),
+    ]
+    assert [c.args for c in audit.after.call_args_list] == [(0, {"time": 1}), (1, {"time": 2})]
+    audit.finish.assert_called_once()

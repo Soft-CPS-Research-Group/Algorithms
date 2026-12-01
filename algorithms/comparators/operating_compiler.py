@@ -1,0 +1,271 @@
+"""Chapter 7 operating boundary for mixed-action and typed policies."""
+
+import math
+from dataclasses import replace
+
+from algorithms.comparators.observed_view import (
+    announced_runtime_status,
+    release_parts,
+    released_field,
+    resolve_service_contract,
+)
+from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
+from algorithms.ti_marl.contracts.models import LocalConstraint
+from algorithms.ti_marl.runtime.reservation_inputs import physical_reading
+
+
+class ComparatorCompiler(TypedInterfaceCompiler):
+    """Compile the operating view of §7.7 with only announced disturbances."""
+
+    # The operating PV meter is derived from the exogenous solar_generation reading at t.
+    pv_measurement_lag_steps = 0
+    episode_start_time_step = 0
+
+    def _constraint_declaration(self, agent_id):
+        return self._operating_declarations[agent_id]
+
+    def _resolve_grid_contracts(self, sites, parts):
+        # The typed inventory is the commissioned fallback. The mounted
+        # service declaration supersedes it, including earlier lower ratings.
+        contracts = self.entity_specs.get("published_service_contracts", {})
+        rates = {
+            p.owner_agent_id: p.values[0]
+            for p in parts
+            if p.policy_input
+            and p.sensor_type == "building_meter"
+            and p.observation_id == "available_grid_power"
+            and p.unit == "kW"
+            and physical_reading(p)
+            and p.values[0] >= 0
+        }
+        self._operating_declarations = {}
+        self._rating_sources = {}
+        for site in sites:
+            declaration, sources = resolve_service_contract(
+                super()._constraint_declaration(site), contracts.get(site, {}), rates.get(site)
+            )
+            self._operating_declarations[site] = declaration
+            self._rating_sources[site] = sources
+
+    def _observation_parts(self, frame, samples, *args):
+        parts, paths = super()._observation_parts(frame, samples, *args)
+        active_actuators = {(site, act.actuator_id) for site, act, _ in self._action_plan}
+        active_sensors = set(active_actuators)
+        live = {
+            (entity.entity_type, entity.entity_id) for entity in frame.entities if entity.active
+        }
+        for sample in samples.values():
+            if (sample.source_entity_type, sample.source_entity_id) in live:
+                active_sensors.add((sample.agent_id, sample.sensor_id))
+        # A mounted PV panel remains present if its entire telemetry table is
+        # unavailable. Its unknown production must still enter the export bound.
+        for site in frame.active_agent_ids:
+            panels = sorted(
+                entity.entity_id
+                for entity in frame.entities
+                if entity.entity_type == "pv" and entity.owner_agent_id == site
+            )
+            pv_sensors = (
+                s
+                for s in self.interface_registry.for_agent(site).sensors
+                if s.sensor_type == "pv_monitor"
+            )
+            for index, sensor in enumerate(pv_sensors):
+                source = sensor.source_entity_id or self.adapter.bindings.sensor_entity_id(
+                    site, sensor.sensor_id
+                )
+                source = source or (panels[index] if index < len(panels) else None)
+                if ("pv", source) in live:
+                    active_sensors.add((site, sensor.sensor_id))
+        allowed = []
+        for part in parts:
+            if (
+                part.sensor_type not in {"building_meter", "community_aggregate_service"}
+                and (part.owner_agent_id, part.sensor_id) not in active_sensors
+            ):
+                continue
+            sample = samples.get(
+                f"{part.owner_agent_id}:{part.sensor_id}:{part.channel_id}:{part.observation_id}"
+            )
+            if sample and (
+                sample.source_entity_type == "ev"
+                or part.observation_id == "available_grid_power"
+                and sample.source_feature != "available_grid_power"
+                or not released_field(
+                    part.sensor_type, sample.source_feature or part.observation_id
+                )
+            ):
+                continue
+            allowed.append(part)
+        self._resolve_grid_contracts(frame.active_agent_ids, allowed)
+        released = release_parts(
+            allowed,
+            self.interface_registry,
+            seconds=self.seconds_per_time_step,
+            now=self.episode_start_time_step + frame.sequence,
+            declarations=self._operating_declarations,
+            active_actuators=active_actuators,
+            active_sensors=active_sensors,
+        )
+        for part in released:
+            paths[
+                (part.owner_agent_id, f"{part.sensor_id}.{part.channel_id}.{part.observation_id}")
+            ] = part.health
+        return released, paths
+
+    def _action_groups(self, frame, samples):
+        # The simulator's "available_*" power already projects through the
+        # shared grid headroom using its true state. The independent actors
+        # use equipment permissions here; _profiles then applies measured SOC,
+        # taper, ratings and deadbands before any joint reconciliation.
+        bindings = {entity_id: act for _, act, entity_id in self._action_plan}
+        entities = []
+        for entity in frame.entities:
+            actuator = bindings.get(entity.entity_id)
+            if actuator is not None and entity.entity_type in {"storage", "charger"}:
+                values = dict(entity.values)
+                for side in ("charge", "discharge"):
+                    # A published live equipment rating may reduce the declared port.
+                    rated = max(
+                        (
+                            a.upper_bound
+                            for a in actuator.actions
+                            if a.mode.startswith(side.upper() + "_")
+                        ),
+                        default=0.0,
+                    )
+                    observed = values.get(
+                        "max_"
+                        + (
+                            {"charge": "charging", "discharge": "discharging"}[side]
+                            if entity.entity_type == "charger"
+                            else side
+                        )
+                        + "_power_kw",
+                        rated,
+                    )
+                    bound = (
+                        min(1.0, max(0.0, observed) / rated)
+                        if math.isfinite(observed) and rated > 0
+                        else 0.0
+                    )
+                    values["available_" + side + "_action_normalized"] = bound
+                entity = replace(entity, values=values)
+            entities.append(entity)
+        return super()._action_groups(replace(frame, entities=tuple(entities)), samples)
+
+    def _default_fail_safe(self, group, actuator, interface, parts, health):
+        # Aggregate net power is unknown with missing PV even when both
+        # directional bounds remain certified. Only the canonical directional
+        # meter paths should drive the inherited equipment safety closure.
+        cache = getattr(self, "_safety_interfaces", None)
+        if cache is None:
+            self._safety_interfaces = cache = {}
+        original, safety = cache.get(interface.agent_id, (None, None))
+        if original is not interface:
+            sensors = tuple(
+                replace(
+                    sensor,
+                    observations=tuple(
+                        p
+                        for p in sensor.observations
+                        if p.observation_id
+                        in {"charging_building_headroom_kw", "charging_building_export_headroom_kw"}
+                    ),
+                )
+                if sensor.sensor_type == "building_meter"
+                else sensor
+                for sensor in interface.sensors
+            )
+            safety = replace(interface, sensors=sensors)
+            cache[interface.agent_id] = (interface, safety)
+        return super()._default_fail_safe(group, actuator, safety, parts, health)
+
+    def _constraints(self, frame, samples, groups, parts):
+        limits = super()._constraints(frame, samples, groups, parts)
+        meters = {
+            (p.owner_agent_id, p.observation_id): p
+            for p in parts
+            if p.sensor_type == "building_meter"
+        }
+        output = []
+        for limit in limits:
+            site = limit.owner_agent_id
+            key = limit.constraint_id.removeprefix(site + ":")
+            if key == "charging_headroom_kw":
+                key = "charging_building_headroom_kw"
+            elif key == "export_headroom_kw":
+                key = "charging_building_export_headroom_kw"
+            elif limit.constraint_type == "export_phase_headroom_kw":
+                phase = key.split("_")[2]
+                key = f"charging_phase_{phase}_export_headroom_kw"
+            if limit.constraint_type != "group_import_limit_kw":
+                source_key = ("phase_" if "_phase_" in key else "grid_") + (
+                    "export" if limit.constraint_type.startswith("export") else "import"
+                )
+                limit = replace(
+                    limit,
+                    rating_source=self._rating_sources[site].get(source_key, "typed_interface"),
+                )
+                part = meters.get((site, key))
+                if part is None or not physical_reading(part):
+                    limit = replace(limit, upper_bound=None)
+                elif limit.nameplate_kw is not None:
+                    net = limit.nameplate_kw - part.values[0]
+                    if limit.constraint_type.startswith("export"):
+                        net = -net
+                    limit = replace(limit, directional_meter_kw=net)
+            output.append(limit)
+        existing = {limit.constraint_id for limit in output}
+        # The generic compiler emits only phases with valid headroom. Keep a
+        # commissioned limit in the reservation even if its meter went missing.
+        for site in frame.active_agent_ids:
+            spec = self.interface_registry.for_agent(site)
+            weights = self._group_phase_weights(
+                parts, site, groups, spec.constraints.get("background_phase_weights")
+            )
+            for direction, prefix in (("import", "charging"), ("export", "export")):
+                ratings = (
+                    self._constraint_declaration(site).get("phase_" + direction, {}).get("max", {})
+                )
+                for phase, rating in ratings.items():
+                    key = f"{site}:{prefix}_phase_{phase}_headroom_kw"
+                    members = tuple(
+                        (group, shares[phase])
+                        for group, shares in weights.items()
+                        if shares.get(phase, 0) > 0
+                    )
+                    if key not in existing and members:
+                        output.append(
+                            LocalConstraint(
+                                key,
+                                site,
+                                prefix + "_phase_headroom_kw",
+                                upper_bound=None,
+                                nameplate_kw=rating,
+                                rating_source=self._rating_sources[site].get(
+                                    "phase_" + direction, "typed_interface"
+                                ),
+                                member_group_ids=tuple(m[0] for m in members),
+                                member_group_coefficients=members,
+                            )
+                        )
+        return tuple(output)
+
+    def compile(self, payload):
+        meta = payload.get("meta", {})
+        filtered = announced_runtime_status(meta.get("runtime_status") or {})
+        snapshot = super().compile({**payload, "meta": {**meta, "runtime_status": filtered}})
+        # Preserve the physical equipment inventory. Direct EV rows and the raw
+        # simulator tables must never be available to a central critic.
+        entities = tuple(
+            replace(e, feature_names=(), values=())
+            for e in snapshot.entities
+            if e.entity_type != "ev"
+        )
+        return replace(
+            snapshot,
+            entities=entities,
+            electrical_declarations=self._operating_declarations,
+            modules=tuple(m for m in snapshot.modules if m.module_type != "ev"),
+        )

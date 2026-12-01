@@ -213,6 +213,7 @@ class HybridComparator(ComparatorInterface):
             g.group_id for g in self.snapshot.action_groups if g.group_id not in covered
         )
         fallback_actions = {}
+        exogenous = {}
         if outside or uncovered:
             if self.fallback is None:
                 raise ValueError("The active equipment differs from the fixed training inventory")
@@ -226,13 +227,46 @@ class HybridComparator(ComparatorInterface):
                     b.agent_id: tuple(d for d in b.decisions if d.group_id not in covered)
                     for b in bau
                 }
+                exogenous = {
+                    site: {d.group_id for d in decisions} for site, decisions in extra.items()
+                }
                 proposals = tuple(
                     LocalActionBundle(b.agent_id, b.decisions + extra[b.agent_id])
                     for b in proposals
                 )
-        requested = tuple(self.reconcile_site(b) for b in proposals)
-        submitted = self.codec.encode(self.snapshot, requested)
         raw = self.codec.encode(self.snapshot, proposals)
+        outside_ports = set()
+        bau_slots = []
+        if exogenous:
+            for group in self.snapshot.action_groups:
+                site = group.owner_agent_id
+                if group.group_id not in exogenous.get(site, ()):
+                    continue
+                i = self.codec.building_names.index(site)
+                name = self.codec._flat_action_name(
+                    group.group_type, group.adapter_target_entity_id or group.module_id
+                )
+                j = self.codec.action_names[i].index(name)
+                value = bau_rows[i][j]
+                if not np.isclose(raw[i][j], value, atol=1e-8, rtol=0):
+                    outside_ports.add(site)
+                bau_slots.append((i, j, value))
+        requested = []
+        for bundle in proposals:
+            site = bundle.agent_id
+            if site in outside_ports:
+                command = self.isolate_site(
+                    site, "Exogenous BAU command outside the admitted port", exogenous[site], bundle
+                )
+            elif exogenous.get(site):
+                command = self.reconcile_site(bundle, fixed_group_ids=exogenous[site])
+            else:
+                command = self.reconcile_site(bundle)
+            requested.append(command)
+        requested = tuple(requested)
+        submitted = self.codec.encode(self.snapshot, requested)
+        for i, j, value in bau_slots:
+            raw[i][j] = submitted[i][j] = value
         for i, site in enumerate(self.codec.building_names):
             if site in fallback_actions:
                 raw[i] = submitted[i] = fallback_actions[site]
@@ -399,15 +433,7 @@ class HybridComparator(ComparatorInterface):
         return (
             self.family,
             layout,
-            self.settings.model_dump(
-                mode="json",
-                include={
-                    "ev_service_tolerance_ratio",
-                    "reserve_programmes_in_certified_window",
-                    "reservation_error_kw",
-                    "metered_export_reserve",
-                },
-            ),
+            self.acting_settings(),
         ), acting_state
 
     @property
@@ -429,8 +455,9 @@ class HybridComparator(ComparatorInterface):
 
     def _save(self, path):
         state = {
-            "chapter7_schema": "inventory-quality-conditional-ppo-v2",
+            "chapter7_schema": "inventory-observed-topology-ppo-v3",
             "training_seed": self.checkpoint_training_seed,
+            "acting_settings": self.acting_settings(),
             "family": self.family,
             "layout": self.layout.signature,
             "model": self.network.state_dict(),
@@ -472,10 +499,22 @@ class HybridComparator(ComparatorInterface):
 
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        if state.get("chapter7_schema") != "inventory-quality-conditional-ppo-v2":
+        if state.get("acting_settings") != self.acting_settings():
+            raise ValueError("Chapter 7 checkpoint actor architecture or operating settings differ")
+        if state.get("chapter7_schema") != "inventory-observed-topology-ppo-v3":
             raise ValueError(
                 f"{self.family} requires a Chapter 7 checkpoint trained with quality-aware observations"
             )
+        if state.get("family") != self.family:
+            raise ValueError("Chapter 7 checkpoint family differs from the job")
+        if self.padded and self.layout.signature != state["layout"]:
+            trained = PaddedInventory.from_signature(state["layout"])
+            if trained.counts != self.layout.counts:
+                raise ValueError("Padded MAPPO equipment ceilings differ from the checkpoint")
+            # Each site's observed readings are projected into the original
+            # training columns; a deployment can have no sensor of a given type.
+            self.layout = trained
+            self.network = self.learner = None
         if self.network is None:
             self.pending_restore = state
         else:

@@ -309,6 +309,14 @@ class ComparisonWeek:
             if due is not None
             else None,
         }
+        hp = controller.config["pipeline"][0].get("hyperparameters", {})
+        if hp.get("forecast") == "perfect_week":
+            result["oracle_scope"] = {
+                "objective": "minimum_service_shortfall_then_settlement_cost",
+                "optimised_intervals": WEEK + STEPS_PER_DAY,
+                "billed_intervals": WEEK,
+                "weekly_adjusted_bill_lower_bound_certified": False,
+            }
         atomic_json(
             Path(controller.config["runtime"]["job_dir"]) / "results/comparison-week.json", result
         )

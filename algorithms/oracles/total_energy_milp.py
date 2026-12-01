@@ -536,8 +536,10 @@ class TotalEnergyProblem:
 
         for name in ("import_reserve_kw", "export_reserve_kw"):
             curve = tuple(_finite(name, x, minimum=0.0) for x in getattr(self, name))
-            if curve and (len(curve) != len(prices) or curve[0] != 0):
-                raise ValueError(f"{name} must span the horizon and use a measured first interval")
+            # Directional bounds may also cover the current interval when a
+            # local PV measurement is missing but its installed rating is known.
+            if curve and len(curve) != len(prices):
+                raise ValueError(f"{name} must span the horizon")
             object.__setattr__(self, name, curve)
 
     @property

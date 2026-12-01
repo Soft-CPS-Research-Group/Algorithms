@@ -228,6 +228,8 @@ class AnnualServiceReplay:
             **self.programme_shortfall(building.name, ledger),
         }
         missing, different = [], []
+        if record.get("bau_origin_verified") is not True:
+            missing.append("measured_bau_origin")
         if not coverage:
             missing.append("incomplete_calendar")
         for component in ("ev_deficit_kwh", "programme_deficit_kwh"):

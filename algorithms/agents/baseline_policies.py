@@ -525,7 +525,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         if (
             service is None
             or not math.isfinite(service.total_import_kw)
-            or service.total_import_kw <= 0
+            or service.total_import_kw < 0
         ):
             raise ValueError(f"Thesis RBC requires the declared contracted power for {site}")
         ratios = self.thesis_thresholds

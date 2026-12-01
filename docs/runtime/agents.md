@@ -85,7 +85,12 @@ the same number of joint transitions. The update schedule follows this total.
 The final deterministic evaluation and its KPI exports run once, on the primary
 simulator. Compare the records in `results/result.json` under `training_collectors`
 for one and N. Each episode records the per-simulator counts, total transitions
-per second and time waiting for workers. Timing starts after reset and includes
+per second and the times spent waiting for workers and learning from their replies.
+The update-duration guard checks each completed learner update. For a stalled collection step, `tracking.stall_watchdog_enabled` and `tracking.stall_watchdog_timeout_seconds` enable the separate runtime watchdog. A worker whose episode lasts
+longer than the primary retains a separate step-duration budget for each remaining round.
+With `tracking.action_audit` configured, the primary writes to `results/action-audit/`
+and worker N to `results/action-audit/collector-N/`. The collector report lists the
+directories in seed order. Timing starts after reset and includes
 learning and periodic checkpoints. Account separately for process startup and
 the host memory used by each additional simulator.
 
@@ -115,6 +120,14 @@ A distinct cloning target adds one float per action. Allow separate RAM for the
 simulators, networks, optimizer, minibatches, serializer and OS file cache.
 Loading a full checkpoint also needs room for the incoming replay while the
 destination buffer is populated.
+
+For `ThesisMADDPG` and `ThesisMATD3`, dry-run reports a range for CPU replay
+tensor storage at the configured capacity, using the typed inventory of the
+mounted community. The lower estimate shares adjacent states in one uninterrupted
+trajectory ending in a terminal state that reuses its action masks and bounds.
+The upper estimate allows a separate successor at every boundary.
+Allow additional memory for Python entries and tensor headers. These checkpoints
+save networks and optimizers; their replay payload is zero.
 
 ## Verification before registration
 

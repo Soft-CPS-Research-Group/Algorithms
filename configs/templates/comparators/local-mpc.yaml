@@ -46,6 +46,8 @@ pipeline:
     # Load and PV margins come from the frozen reservation calibration in this archive.
     time_limit_seconds: 10
     mip_relative_gap: 0.01
+    # For a paired end-of-release sensitivity set both recipes to shorten_at_dataset_end.
+    horizon_boundary: full_24h
     demand_and_solar: issued
 outputs:
   model_artifacts: bundle

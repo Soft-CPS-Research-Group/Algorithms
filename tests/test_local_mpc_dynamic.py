@@ -7,12 +7,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from algorithms.comparators.local_mpc import LocalMPC, SiteMPC
+from algorithms.comparators.local_mpc import LiveObservation, LocalMPC, SiteMPC
 from algorithms.comparators.mpc_inventory import (
     SiteUnavailable,
     current_declarations,
     ev_connections,
-    local_fault,
     service_limits,
     site_schema,
     unavailable_devices,
@@ -73,38 +72,78 @@ def test_current_connections_and_faults_are_site_local():
     }
     assert ev_connections(tables, edges) == {"A/c": "second"}
     status = {
-        "sensor_channels": [{"target_type": "ev", "target_id": "second", "fault_mode": "stuck"}],
-        "active_events": [{"target_type": "district", "end_time_step": 200}],
+        "active_events": [
+            {"event_id": "hidden", "event_domain": "SENSOR_CHANNEL", "fault_mode": "stuck"},
+            {"event_id": "known", "event_domain": "ACTUATOR_CHANNEL", "fault_mode": "stuck"},
+        ],
+        "sensor_channels": [
+            {"target_type": "ev", "target_id": "second", "event_ids": ["hidden"]},
+        ],
+        "actuator_channels": [{"target_id": "B/c", "fault_mode": "stuck", "event_id": "known"}],
     }
-    assert "stuck" in local_fault(status, "A", {"second"})
-    assert local_fault(status, "B", set()) is None
+    reading = LiveObservation(
+        {"meta": {"runtime_status": status}, "edges": edges}, tables, {}, -9999
+    )
+    assert reading.fault("A") is None
+    assert "stuck" in reading.fault("B")
 
 
-def test_signed_service_limits_and_missing_headroom():
+def test_only_missing_solar_uses_local_pv_envelope():
+    fields = {"solar_generation": 0, "pv_power_kw": 1}
+    indices = {"building": ({"A": 0, "B": 1}, fields)}
+
+    def read(raw, status):
+        return LiveObservation(
+            {"meta": {"runtime_status": status}, "tables": {"building": [[raw, 50], [0.2, 20]]}},
+            {},
+            indices,
+            -99,
+        )
+
+    for mode in ("stuck", "clip", "noise", "bias"):
+        row = {
+            "target_type": "building",
+            "target_id": "A",
+            "target_feature": "solar_generation",
+            "fault_mode": mode,
+        }
+        adapted = read(0.1, {"sensor_channels": [row]})
+        assert adapted.fault("A") is None and adapted.current_solar("A") == 0.1
+    row["fault_mode"] = "missing"
+    adapted = read(0.1, {"value_quality": [row]})
+    assert adapted.fault("A") is None and adapted.current_solar("A") is None
+    assert adapted.current_solar("B") == 0.2
+    assert read(-99, {}).current_solar("A") is None
+    assert read(float("nan"), {}).current_solar("A") is None
+    row["target_feature"] = "non_shiftable_load"
+    assert "non_shiftable_load" in read(0.1, {"sensor_channels": [row]}).fault("A")
+
+
+def test_mounted_service_contract_and_current_variable_import():
     service = {
         "limits": {
-            "total": {"import_kw": 10.0, "export_kw": 6.0},
-            "per_phase": {"L1": {"import_kw": 8.0}},
+            "total": {"import_kw": 10, "export_kw": 6},
+            "per_phase": {"L1": {"import_kw": 4}},
         }
     }
-    row = {
-        "charging_total_service_power_kw": -2.0,
-        "charging_building_headroom_kw": 6.0,
-        "charging_building_export_headroom_kw": 1.0,
-        "charging_phase_L1_power_kw": -1.0,
-        "charging_phase_L1_headroom_kw": 1.0,
+    contract = {
+        "grid_import": {"unit": "kW", "max": 8},
+        "phase_import": {"unit": "kW", "max": {"L1": 6}},
     }
-    actual = service_limits(service, row.get, required=True)["limits"]
-    assert actual["total"] == {"import_kw": 4.0, "export_kw": 3.0}
-    assert actual["per_phase"]["L1"]["import_kw"] == 0
-    row["charging_phase_L1_headroom_kw"] = 9.0
-    assert (
-        service_limits(service, row.get, required=True)["limits"]["per_phase"]["L1"]["import_kw"]
-        == 8.0
-    )
-    del row["charging_building_headroom_kw"]
-    with pytest.raises(SiteUnavailable):
-        service_limits(service, row.get, required=True)
+    # A previous endogenous headroom/power pair cannot convey a changed contract.
+    old_measurements = {"charging_building_headroom_kw": 1, "charging_total_service_power_kw": 1}
+    data, sources = service_limits(service, contract, old_measurements.get)
+    assert data["limits"]["total"] == {"import_kw": 8, "export_kw": 6}
+    assert data["limits"]["per_phase"]["L1"]["import_kw"] == 6
+    assert sources["grid_import"] == "mounted_electrical_service"
+    service["available_grid_power"] = "private-future.parquet"
+    with pytest.raises(SiteUnavailable, match="available_grid_power"):
+        service_limits(service, contract, old_measurements.get)
+    for received, expected in ((2, 2), (15, 8), (0, 0)):
+        data, sources = service_limits(service, contract, {"available_grid_power": received}.get)
+        assert data["limits"]["total"]["import_kw"] == expected
+        assert "available_grid_power" not in data
+        assert sources["grid_import"] == "current_available_grid_power"
 
 
 def test_only_first_interval_has_measured_device_limits(monkeypatch):
@@ -305,7 +344,9 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     path = tmp_path / "schema.json"
     path.write_text(json.dumps(schema))
     # There is no PV record for this site. Only the perfect variant may read future load.
-    pd.DataFrame({"non_shiftable_load": np.full(96, 0.75)}).to_parquet(tmp_path / "load.parquet")
+    pd.DataFrame(
+        {"non_shiftable_load": np.full(96, 0.75), "solar_generation": np.full(96, 100.0)}
+    ).to_parquet(tmp_path / "load.parquet")
     issued = tmp_path / "issued.jsonl"
     issued.write_text(
         json.dumps(
@@ -325,12 +366,12 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     )
     policy = LocalMPC(
         {
-            "simulator": {"dataset_path": str(path), "simulation_end_time_step": 96},
+            "simulator": {"dataset_path": str(path), "simulation_end_time_step": 1},
             "algorithm": {
                 "hyperparameters": {
                     "issued_forecasts_path": str(issued),
                     "demand_and_solar": demand_and_solar,
-                    "forecast_error_kw": 0,
+                    "forecast_error_kw": 0.5,
                     "time_limit_seconds": 1,
                     "mip_relative_gap": 0.01,
                 }
@@ -355,12 +396,13 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
             [
                 "soc",
                 "capacity_kwh",
+                "nominal_power_kw",
                 "available_charge_power_kw",
                 "available_discharge_power_kw",
                 "can_charge",
                 "can_discharge",
             ],
-            [[0.5, 20, 1, 0, 1, 0]],
+            [[0.5, 20, 1, 0, 0, 0, 0]],
         ),
         "ev": (["v"], [], [[]]),
         "charger": (
@@ -371,12 +413,14 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
                 "connected_ev_departure_time_step",
                 "connected_ev_required_soc_departure",
                 "connected_ev_battery_capacity_kwh",
+                "max_charging_power_kw",
+                "max_discharging_power_kw",
                 "available_charge_power_kw",
                 "available_discharge_power_kw",
                 "can_charge",
                 "can_discharge",
             ],
-            [[1, 0.6, 8, 0.8, 20, 2, 0, 1, 0]],
+            [[1, 0.6, 8, 0.8, 20, 2, 0, 0, 0, 0, 0]],
         ),
     }
     policy.attach_environment(
@@ -404,7 +448,8 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     unit = policy.sites["A"]
     problem = unit._build_problem(0, 96, [[]])
     assert (problem.settlement, problem.horizon) == ("individual", 96)
-    assert problem.electrical_services[0].total_import_kw == 5
+    assert problem.export_reserve_kw[1] == 0.5  # Only the load can vary with no PV installed.
+    assert problem.electrical_services[0].total_import_kw == 9
     assert problem.stationary_storage[0].first_charge_kw == 1
     (ev,) = problem.ev_sessions
     assert ev.end_time_step == 7 and ev.first_charge_kw == 2
@@ -416,10 +461,18 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     del unit.live.indices["building"][1]["solar_generation"]
     no_panel = unit._build_problem(0, 96, [[]])
     np.testing.assert_array_equal(no_panel.base_net_load_kwh, problem.base_net_load_kwh)
-    # With a PV unit, a missing generation measurement is material.
+    # An attached unit requires a declared model and bounds the missing measurement.
     unit.live.indices["pv"] = ({"A/panel": 0}, {})
     with pytest.raises(SiteUnavailable, match="PV"):
         unit._build_problem(0, 96, [[]])
+    unit.declaration = {
+        **unit.declaration,
+        "pv": {"attributes": {"nominal_power": 4, "generation_mode": "per_kw"}},
+    }
+    missing_pv = unit._build_problem(0, 96, [[]])
+    assert missing_pv.base_net_load_kwh[0, 0] == 0.25
+    assert (missing_pv.import_reserve_kw[0], missing_pv.export_reserve_kw[0]) == (0, 4)
+    assert unit.current_pv_bounds_kw == (0, 4)
     del unit.live.indices["pv"]
     unit.live.status = {
         "asset_availability": [

@@ -64,6 +64,37 @@ def samples_for(snapshot, site):
     }
 
 
+ELECTRICAL_BOUNDARIES = ("charging_headroom_kw", "export_headroom_kw", *(
+    f"{direction}_phase_{phase}_headroom_kw"
+    for phase in ("L1", "L2", "L3") for direction in ("charging", "export")
+))
+
+
+
+# Fault modes exposed by the Chapter 7 operating protocol. Identical control
+# failures and missing meters have the same encoding in fixed and typed actors.
+PUBLISHED_FAULTS = ("missing", "unavailable", "outage", "power_outage", "grid_outage", "dropout", "delay", "stuck")
+
+
+def site_fault_indicators(snapshot, site):
+    active = {str(event.fault_mode).lower() for event in getattr(snapshot, "fault_evidence", ())
+              if (event.target_type == "district" or event.agent_id == site or event.target_id == site
+                  or event.target_id.startswith(site + "/"))}
+    return tuple(float(mode in active) for mode in PUBLISHED_FAULTS)
+
+
+def physical_envelope_features(snapshot, site):
+    """Fixed site/phase ordering with an availability bit for every lead."""
+    rows = np.zeros((len(ELECTRICAL_BOUNDARIES), HORIZON, 2), dtype=np.float32)
+    envelopes = getattr(snapshot, "reservation_envelopes", {})
+    for index, key in enumerate(ELECTRICAL_BOUNDARIES):
+        future = envelopes.get(f"{site}:{key}", ())[:HORIZON]
+        if len(future):
+            rows[index, :len(future), 0] = np.arcsinh(future)
+            rows[index, :len(future), 1] = 1.0
+    return rows.ravel()
+
+
 class IssuedForecastArchive:
     """Replay only deliveries received by the simulated decision time."""
 
@@ -115,6 +146,17 @@ class IssuedForecastArchive:
                     result[site] = json.loads(source.readline())
                     self.latest[site] = (offset, result[site])
         return result
+
+
+def attach_issued_forecasts(current, configured_path, metadata):
+    """A frozen reference also supplies comparator and audit views without their own path."""
+    community = metadata.get("community_episode") or {}
+    path = (metadata.get("confirmation_forecasts_path")
+            or community.get("issued_forecasts_path") or configured_path)
+    path = Path(path) if path else None
+    if path != getattr(current, "path", None):
+        current = IssuedForecastArchive(path) if path else None
+    return current, "confirmation_forecasts_path" in metadata and current is not None
 
 
 class ForecastInputs:
@@ -502,12 +544,19 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
             "export_phase_headroom_kw",
         }:
             continue
-        side = "export" if export else "import"
-        name = ("phase_" if phase else "grid_") + side
-        rating = spec.get(name, {}).get("max")
-        if phase:
-            rating = rating.get(phase[1]) if isinstance(rating, Mapping) else None
-        rating = live_rating_kw(meters[site], rating, export=export, phase=phase[1] if phase else None)
+        source = getattr(constraint, "rating_source", None)
+        if source in {"unpublished_variable_import", "current_available_grid_power"}:
+            # A present variable rating does not certify later contracted tiers.
+            continue
+        if source:
+            rating = constraint.nameplate_kw
+        else:
+            side = "export" if export else "import"
+            name = ("phase_" if phase else "grid_") + side
+            rating = spec.get(name, {}).get("max")
+            if phase:
+                rating = rating.get(phase[1]) if isinstance(rating, Mapping) else None
+            rating = live_rating_kw(meters[site], rating, export=export, phase=phase[1] if phase else None)
         if rating is None:
             continue
         bounds = []

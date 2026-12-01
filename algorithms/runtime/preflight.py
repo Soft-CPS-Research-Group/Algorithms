@@ -11,7 +11,9 @@ from typing import Any, Mapping
 from algorithms.registry import agent_spec, import_symbol
 
 
-def validate_environment_layout(config: Mapping[str, Any], wrapper: Any) -> list[dict[str, Any]]:
+def validate_environment_layout(
+    config: Mapping[str, Any], wrapper: Any, *, estimate_typed_replay: bool = False
+) -> list[dict[str, Any]]:
     from algorithms.runtime.simulator import _resolve_agent_observation_dimensions
 
     reports = []
@@ -47,6 +49,35 @@ def validate_environment_layout(config: Mapping[str, Any], wrapper: Any) -> list
             reports[-1]["replay_memory"] = budget_for_stage(
                 stage, reports[-1]["observation_dimensions"], action_dims, wrapper.action_names
             )
+        elif estimate_typed_replay and name in {"ThesisMADDPG", "ThesisMATD3"}:
+            from algorithms.comparators.hybrid_layout import InventoryLayout
+            from algorithms.comparators.interface import ComparatorCompiler
+            from algorithms.configuration.episodes import episode_plan
+            from algorithms.utils.replay_memory import chapter7_replay_memory
+
+            hp = stage["hyperparameters"]
+            capacity = hp["replay_capacity"]
+            if stage.get("frozen") or not episode_plan(config)["training"]:
+                reports[-1]["replay_memory"] = {
+                    "capacity": capacity,
+                    "training": False,
+                    "full_replay_tensor_bytes_max": 0,
+                    "active_checkpoint_payload_bytes": 0,
+                }
+            else:
+                compiler = ComparatorCompiler(
+                    contract_version="ti_marl_v1",
+                    typed_interfaces_dir=hp["typed_interfaces_dir"],
+                    simulator_bindings_path=hp["simulator_bindings_path"],
+                )
+                compiler.attach_entity_specs(
+                    wrapper.env.entity_specs,
+                    seconds_per_time_step=wrapper.env.seconds_per_time_step,
+                )
+                layout = InventoryLayout(compiler.compile(wrapper.env.observations))
+                reports[-1]["replay_memory"] = chapter7_replay_memory(
+                    capacity, len(layout.sites), layout.input_size, layout.action_slots
+                )
     return reports
 
 
@@ -85,14 +116,40 @@ def preflight_job(config: Mapping[str, Any]) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="algorithms-preflight-") as temporary:
         try:
             checked.setdefault("runtime", {}).update({"job_dir": temporary, "log_dir": temporary})
-            env = create_environment(checked, temporary)
-            wrapper = SimulationController(env, config=checked)
-            stages = validate_environment_layout(checked, wrapper)
+            calendar = checked["training"].get("community_episodes")
+            if calendar:
+                from algorithms.runtime.community_episodes import CommunityEpisodeSource
+
+                source = CommunityEpisodeSource(checked, temporary)
+                cases = []
+                for index in range(checked["simulator"]["episodes"]):
+                    opened = source.open(index, training=index < len(calendar))
+                    try:
+                        wrapper = SimulationController(opened.adapter.env, config=checked)
+                        wrapper.community_episode = opened
+                        cases.append(
+                            {
+                                **opened.metadata,
+                                "stages": validate_environment_layout(
+                                    checked, wrapper, estimate_typed_replay=True
+                                ),
+                            }
+                        )
+                    except BaseException:
+                        opened.adapter.close_after_error()
+                        raise
+                    opened.adapter.close()
+                stages = cases[0]["stages"]
+            else:
+                env = create_environment(checked, temporary)
+                wrapper = SimulationController(env, config=checked)
+                stages = validate_environment_layout(checked, wrapper, estimate_typed_replay=True)
             return {
                 "status": "environment_validated",
                 "schema_version": resolved["schema_version"],
                 "profile": resolved["job"]["profile"],
                 "stages": stages,
+                **({"community_episodes": cases} if calendar else {}),
                 "simulation_steps": 0,
                 "training_updates": 0,
                 "remote_checkpoint": "not_contacted"

@@ -35,10 +35,16 @@ class MAPPOLagrangian(ComparatorInterface):
             group_context_kind="action_conditioned",
         )
         self.reward_critic = PrefixCritic(
-            registry, d_model=settings.hidden_size, relation_layers=settings.attention_layers
+            registry,
+            d_model=settings.hidden_size,
+            relation_layers=settings.attention_layers,
+            operating_bounds=True,
         )
         self.cost_critic = PrefixCritic(
-            registry, d_model=settings.hidden_size, relation_layers=settings.attention_layers
+            registry,
+            d_model=settings.hidden_size,
+            relation_layers=settings.attention_layers,
+            operating_bounds=True,
         )
         self.optimizers = (
             torch.optim.Adam(self.actor.parameters(), lr=settings.actor_lr),
@@ -208,7 +214,7 @@ class MAPPOLagrangian(ComparatorInterface):
                             for site, values in prefix_values.items()
                         ]
                         if losses:
-                            (0.5 * torch.stack(losses).sum() / len(indices)).backward()
+                            (torch.stack(losses).sum() / len(indices)).backward()
                     torch.nn.utils.clip_grad_norm_(critic.parameters(), 0.5)
                     optimizer.step()
 
@@ -237,8 +243,8 @@ class MAPPOLagrangian(ComparatorInterface):
                 )
         actor_optimizer = self.optimizers[0]
         for _ in range(settings.ppo_epochs):
-            kl_sum, choice_count = 0.0, 0
             for indices in minibatches(len(reward_steps), settings.minibatch_size):
+                kl_sum, choice_count = 0.0, 0
                 actor_optimizer.zero_grad()
                 for i in indices:
                     step = reward_steps[i]
@@ -260,16 +266,19 @@ class MAPPOLagrangian(ComparatorInterface):
                         choice_count += len(samples)
                     if site_losses:
                         (torch.stack(site_losses).sum() / len(indices)).backward()
+                if not choice_count:
+                    continue
+                if kl_sum / choice_count > settings.target_kl:
+                    actor_optimizer.zero_grad(set_to_none=True)
+                    return
                 torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
                 actor_optimizer.step()
-            if choice_count and kl_sum / choice_count > settings.target_kl:
-                break
 
     def evaluation_policy_state(self):
         identity = (
             "MAPPOLagrangian",
             self.actor.order_seed,
-            self.settings.ev_service_tolerance_ratio,
+            self.acting_settings(),
         )
         return identity, self.actor.state_dict()
 
@@ -278,8 +287,10 @@ class MAPPOLagrangian(ComparatorInterface):
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_save(
             {
-                "chapter7_schema": "lagrangian-critic-first-v2",
+                "chapter7_schema": "lagrangian-observed-critic-first-v3",
                 "training_seed": self.checkpoint_training_seed,
+                "acting_settings": self.acting_settings(),
+                "order_seed": self.actor.order_seed,
                 "model": self.state_dict(),
                 "multiplier": self.multiplier,
                 "optimizers": [opt.state_dict() for opt in self.optimizers],
@@ -290,10 +301,15 @@ class MAPPOLagrangian(ComparatorInterface):
 
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        if state.get("chapter7_schema") != "lagrangian-critic-first-v2":
+        if state.get("chapter7_schema") != "lagrangian-observed-critic-first-v3":
             raise ValueError(
                 "MAPPO-Lagrangian requires a checkpoint trained with the critic-first Chapter 7 update"
             )
+        if (
+            state.get("acting_settings") != self.acting_settings()
+            or state.get("order_seed") != self.actor.order_seed
+        ):
+            raise ValueError("MAPPO-Lagrangian checkpoint actor architecture or order differs")
         self.load_state_dict(state["model"])
         self.checkpoint_training_seed = state["training_seed"]
         self.multiplier = state["multiplier"]

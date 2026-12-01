@@ -91,6 +91,74 @@ class ProjectConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_cross_constraints(self) -> "ProjectConfig":
+        if self.experiment_protocol and self.experiment_protocol.phase == "confirmation":
+            for stage in self.pipeline:
+                settings = stage.hyperparameters
+                if (
+                    getattr(settings, "forecast", None) == "annual_site_service"
+                    and not settings.bau_handover_path
+                ):
+                    raise ValueError(
+                        "Annual service confirmation requires the measured BAU handover"
+                    )
+        boundary = self.evaluation.bau_handover_time_step
+        if boundary is not None:
+            stage = self.pipeline[0]
+            from algorithms.configuration.agents import RuleBasedAlgorithmConfig
+
+            standard = RuleBasedAlgorithmConfig(
+                algorithm="NormalTargetPolicy",
+                hyperparameters={"storage_min_soc": 0.1, "storage_max_soc": 1.0},
+            ).hyperparameters
+            if (
+                self.job.profile != "evaluate"
+                or len(self.pipeline) != 1
+                or stage.algorithm != "NormalTargetPolicy"
+                or stage.hyperparameters != standard
+                or self.evaluation.comparison_week is not None
+                or self.simulator.simulation_start_time_step not in (0, None)
+                or self.simulator.simulation_end_time_step is None
+                or boundary >= self.simulator.simulation_end_time_step
+            ):
+                raise ValueError(
+                    "BAU handover requires standard BAU evaluation from origin through the specified boundary"
+                )
+        if self.training.community_episodes is not None:
+            stage = self.pipeline[0]
+            if (
+                self.job.profile != "train"
+                or len(self.pipeline) != 1
+                or stage.algorithm not in {"PaddedMAPPO", "MAPPOLagrangian"}
+                or stage.frozen
+                or stage.hyperparameters.reference_sites is not None
+                or self.simulator.interface != "entity"
+                or self.simulator.central_agent
+                or self.training.simulators != 1
+            ):
+                raise ValueError(
+                    "community_episodes requires one trainable PaddedMAPPO or MAPPOLagrangian "
+                    "with per-site entity actions and reference_sites=null"
+                )
+            if self.checkpointing.resume_mode == "episode":
+                raise ValueError(
+                    "A community calendar supports checkpoint initialisation with resume_mode=weights"
+                )
+            if self.checkpointing.restore_replay_buffer is True:
+                raise ValueError("A community calendar starts with an empty trajectory buffer")
+            evaluation_window = self.simulator.episode_time_steps
+            if self.simulator.deterministic_finish and (
+                evaluation_window == 1
+                or (
+                    isinstance(evaluation_window, list)
+                    and (
+                        len(evaluation_window) != 1
+                        or evaluation_window[0][0] == evaluation_window[0][1]
+                    )
+                )
+            ):
+                raise ValueError(
+                    "A community calendar evaluates one window with at least one transition"
+                )
         if self.training.simulators > 1:
             stage = self.pipeline[0]
             if (
@@ -234,6 +302,25 @@ class ProjectConfig(BaseModel):
                     or self.checkpointing.checkpoint_on_episode_end
                 ):
                     raise ValueError("evaluation runs must not write training checkpoints")
+                if (
+                    protocol.phase == "confirmation"
+                    and protocol.role == "candidate"
+                    and self.pipeline[-1].algorithm
+                    in {
+                        "GNNDT",
+                        "PASPO",
+                        "MAT",
+                        "ThesisMADDPG",
+                        "ThesisMATD3",
+                        "ThesisMAPPO",
+                        "MAPPOLagrangian",
+                        "PaddedMAPPO",
+                    }
+                    and (not protocol.selection_record_path or len(self.pipeline) != 1)
+                ):
+                    raise ValueError(
+                        "Chapter 7 confirmation requires a single selected stage and selection_record_path"
+                    )
                 if protocol.role == "candidate":
                     has_source = bool(
                         self.checkpointing.checkpoint_local_path
@@ -258,7 +345,15 @@ class ProjectConfig(BaseModel):
                             "least one trainable episode before the diagnostic evaluation"
                         )
                     episode_windows = self.simulator.episode_time_steps
-                    if (
+                    scheduled = self.training.community_episodes is not None
+                    if scheduled and not (
+                        isinstance(episode_windows, int)
+                        or (isinstance(episode_windows, list) and len(episode_windows) == 1)
+                    ):
+                        raise ValueError(
+                            "A community calendar requires a single diagnostic evaluation window"
+                        )
+                    if not scheduled and (
                         not isinstance(episode_windows, list)
                         or len(episode_windows) != self.simulator.episodes
                     ):

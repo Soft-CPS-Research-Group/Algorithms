@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import shutil
+import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -109,7 +111,7 @@ class MILPPolicy(BaseAgent):
         self._started = {}
         self._resolved_at_boundary = set()
         self._boundary_storage = {}
-        self._rows = []
+        self._temporary_log = None
         self._decision_log = None
         self._plan_step = None
         self._planned_starts = {}
@@ -142,7 +144,15 @@ class MILPPolicy(BaseAgent):
     def prepare_training(self, output_dir, context=None):
         destination = Path(output_dir)
         destination.mkdir(parents=True, exist_ok=True)
-        self._decision_log = destination / "milp_decisions.jsonl"
+        journal = destination / "milp_decisions.jsonl"
+        if self._decision_log == journal:
+            return
+        if self._decision_log is None:
+            journal.write_text("", encoding="utf-8")
+        else:
+            shutil.copyfile(self._decision_log, journal)
+        self._decision_log = journal
+        self._temporary_log = None
 
     def attach_environment(self, **kwargs):
         metadata = kwargs.get("metadata") or {}
@@ -358,7 +368,7 @@ class MILPPolicy(BaseAgent):
                 metadata={**problem.metadata, "scored_week_steps": self.horizon_steps},
             )
         block = None
-        if self.weekly and self._decision_log is not None:
+        if self.weekly and self._decision_log is not None and self._temporary_log is None:
             block = self._decision_log.parent / f"episode-{self._episode}" / f"week-{now}"
             block.mkdir(parents=True, exist_ok=True)
             # Keep the measured boundary input even if native solving fails.
@@ -465,10 +475,29 @@ class MILPPolicy(BaseAgent):
         return actions
 
     def _record(self, row):
-        self._rows.append(row)
-        if self._decision_log is not None:
-            with self._decision_log.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(row, allow_nan=False) + "\n")
+        if self._decision_log is None:
+            self._temporary_log = tempfile.TemporaryDirectory(prefix="milp-decisions-")
+            self._decision_log = Path(self._temporary_log.name) / "milp_decisions.jsonl"
+        with self._decision_log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, allow_nan=False) + "\n")
+
+    def _export_decisions(self, destination):
+        # The public bundle uses an array. Keep at most one decision in memory.
+        target = destination / "milp_decisions.json"
+        with tempfile.NamedTemporaryFile("w", dir=destination, encoding="utf-8", delete=False) as out:
+            staged = Path(out.name)
+            try:
+                out.write("[")
+                if self._decision_log is not None:
+                    with self._decision_log.open(encoding="utf-8") as rows:
+                        for index, row in enumerate(rows):
+                            out.write(",\n" if index else "\n")
+                            out.write(row.rstrip("\n"))
+                out.write("]\n")
+                out.close()
+                staged.replace(target)
+            finally:
+                staged.unlink(missing_ok=True)
 
     def update(self, *args, **kwargs):
         return None
@@ -493,7 +522,7 @@ class MILPPolicy(BaseAgent):
             "global_optimum_claim": False,
             "runtime_only_reason": "requires_live_state_forecasts_and_milp_solver",
         }
-        (destination / "milp_decisions.json").write_text(json.dumps(self._rows, indent=2) + "\n")
+        self._export_decisions(destination)
         artifacts = []
         for i, bid in enumerate(self._artifact_sites()):
             name = f"policy_agent_{i}.json"

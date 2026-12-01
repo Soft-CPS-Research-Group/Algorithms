@@ -251,6 +251,10 @@ class LocalConstraint:
     member_group_coefficients: Tuple[Tuple[str, float], ...] = ()
     active: bool = True
     nameplate_kw: Optional[float] = None
+    # Signed net flow on this side of the measured or conservatively bounded meter.
+    directional_meter_kw: Optional[float] = None
+    # Set only by a compiler that resolves the current public electrical contract.
+    rating_source: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -284,6 +288,7 @@ class InterfaceSnapshot:
     registry_hash: str = ""
     execution_feedback: Tuple[Mapping[str, Any], ...] = ()
     topology_events: Tuple[Mapping[str, Any], ...] = ()
+    electrical_declarations: Optional[Mapping[str, Mapping[str, Any]]] = None
 
     @cached_property
     def snapshot_hash(self) -> str:

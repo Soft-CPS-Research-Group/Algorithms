@@ -43,11 +43,23 @@ class LocalMPCSettings(StrictModel):
     ] = "previous_day"
     demand_and_solar: Literal["issued", "perfect"] = "issued"
     issued_forecasts_path: str
+    horizon_boundary: Literal["full_24h", "shorten_at_dataset_end"] = "full_24h"
+    perfect_continuation_path: str | None = None
     forecast_error_kw: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     time_limit_seconds: float = Field(gt=0, allow_inf_nan=False)
     mip_relative_gap: float = Field(ge=0, le=0.01, allow_inf_nan=False)
     terminal_storage_soc: float = Field(default=0.10, ge=0, le=0.99)
     solver_threads: Literal[1] = 1
+
+    @model_validator(mode="after")
+    def check_continuation(self):
+        if self.perfect_continuation_path and (
+            self.demand_and_solar != "perfect" or self.horizon_boundary != "full_24h"
+        ):
+            raise ValueError(
+                "perfect_continuation_path requires perfect load/PV and a full 24-hour horizon"
+            )
+        return self
 
 
 class LocalMPCStage(StrictModel):
@@ -200,6 +212,7 @@ class GNNDTSettings(LearnedSettings):
     archive_path: str | None = None
     validation_archive_path: str | None = None
     archive_transitions: int | None = Field(default=None, gt=0)
+    collect_transitions: int | None = Field(default=None, gt=0, strict=True)
     context_steps: Literal[20] = 20
     batch_size: Literal[64] = 64
     passes: int = Field(default=50, ge=1, le=50)
@@ -213,6 +226,12 @@ class GNNDTSettings(LearnedSettings):
     @model_validator(mode="after")
     def validate_phase(self):
         check_rule(self)
+        if self.collect_transitions is not None and self.phase != "collect":
+            raise ValueError("collect_transitions is only used while collecting a teacher archive")
+        if self.phase == "fit" and self.archive_transitions and self.archive_transitions % 3:
+            raise ValueError(
+                "The training transition budget must divide equally over three teachers"
+            )
         if self.phase != "evaluate" and not self.archive_sources_path:
             raise ValueError("GNN-DT preparation requires the Stage 1 source manifest")
         if self.width % self.heads:
@@ -248,6 +267,7 @@ class GNNDTStage(StrictModel):
 
 
 class PASPOSettings(LearnedSettings):
+    deterministic_statistic: Literal["mean", "mode"] = "mean"
     minibatch_size: int = Field(default=32, gt=0)
     target_kl: float = Field(default=0.03, gt=0, allow_inf_nan=False)
     coordinator_condition: Literal["neutral", "issued"] = "neutral"
@@ -358,6 +378,9 @@ def validate_comparator_job(stage, project):
         end = sim.simulation_end_time_step
         if end is None or not hp.eligible_start <= start < end <= hp.eligible_end_exclusive:
             raise ValueError("The teacher window and continuation must fit the eligible block")
+        permitted = end - start - (96 if hp.archive_teacher == "ideal_optimisation" else 0)
+        if hp.collect_transitions is not None and hp.collect_transitions > permitted:
+            raise ValueError("The teacher prefix exceeds its eligible decisions")
         if hp.archive_teacher == "ideal_optimisation" and (
             end - start != 768 or sim.topology_mode != "static"
         ):

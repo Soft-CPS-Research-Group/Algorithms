@@ -26,6 +26,34 @@ def read_sources(path):
     return payload
 
 
+def operating_assets_digest(inputs):
+    policy_assets = sorted(
+        (ref, item["sha256"])
+        for item in inputs["files"]
+        for ref in item["references"]
+        if ref.startswith("pipeline[0].")
+        and ref.rsplit(".", 1)[-1]
+        in {"issued_forecasts_path", "typed_interfaces_dir", "simulator_bindings_path"}
+    )
+    required = {"issued_forecasts_path", "typed_interfaces_dir", "simulator_bindings_path"}
+    if {ref.rsplit(".", 1)[-1] for ref, _ in policy_assets} != required:
+        raise ValueError("Missing hashes for Stage 1 operating forecasts, interfaces or bindings")
+    return hashlib.sha256(json.dumps(policy_assets, separators=(",", ":")).encode()).hexdigest()
+
+
+def verify_operating_assets(origin, fit, manifest):
+    source = origin["dataset_sha256"]
+    expected = manifest["datasets"][source].get("operating_inputs_sha256")
+    if source == fit["dataset_sha256"]:
+        if expected is not None and expected != fit["operating_inputs_sha256"]:
+            raise ValueError(
+                "Operating inputs in the fit job differ from the frozen source manifest"
+            )
+        expected = fit["operating_inputs_sha256"]
+    if not expected or origin.get("operating_inputs_sha256") != expected:
+        raise ValueError("GNN-DT teacher archive uses different or unregistered operating inputs")
+
+
 def collect_source(config, manifest, *, teacher):
     runtime = config["runtime"]
     inputs = json.loads((Path(runtime["job_dir"]) / "inputs.json").read_text(encoding="utf-8"))
@@ -38,18 +66,8 @@ def collect_source(config, manifest, *, teacher):
         approved_origin
     ):
         raise ValueError("Simulator calendar start differs from the approved preparation dataset")
-    policy_assets = sorted(
-        (ref, item["sha256"])
-        for item in inputs["files"]
-        for ref in item["references"]
-        if ref.startswith("pipeline[0].")
-        and ref.rsplit(".", 1)[-1]
-        in {"issued_forecasts_path", "typed_interfaces_dir", "simulator_bindings_path"}
-    )
     source = {
-        "operating_inputs_sha256": hashlib.sha256(
-            json.dumps(policy_assets, separators=(",", ":")).encode()
-        ).hexdigest(),
+        "operating_inputs_sha256": operating_assets_digest(inputs),
         "build": build_identity(),
         "dataset_sha256": digest,
         "calendar_origin": manifest["datasets"][digest]["calendar_origin"],
@@ -123,7 +141,7 @@ def civil_interval(source, index, split, *, continuation=False):
     return stamp
 
 
-def build_source_manifest(stage1_path, schemas, reduced_sites):
+def build_source_manifest(stage1_path, schemas, reduced_sites, operating_reports=()):
     """Freeze source file hashes directly from schema dependencies without starting CityLearn."""
     from algorithms.runtime.inputs import references
     from algorithms.runtime.simulator import _resolve_citylearn_schema_input
@@ -165,6 +183,14 @@ def build_source_manifest(stage1_path, schemas, reduced_sites):
                 "calendar_origin": origin.isoformat(),
                 "members": members,
             }
+    for report_path in operating_reports:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        source = dataset_digest(report)
+        if source not in payload["datasets"]:
+            raise ValueError(f"{report_path}: operating inputs belong to an unregistered dataset")
+        assets = operating_assets_digest(report)
+        if payload["datasets"][source].setdefault("operating_inputs_sha256", assets) != assets:
+            raise ValueError(f"{report_path}: conflicting operating inputs for one dataset")
     return payload
 
 
@@ -179,8 +205,20 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reduced-site", default=[], action="append", help="PASPO fixed site (repeatable)"
     )
+    parser.add_argument(
+        "--operating-inputs-report",
+        type=Path,
+        action="append",
+        default=[],
+        help="Approved inputs.json with the operating bindings and forecasts for one registered release (repeatable)",
+    )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     from algorithms.runtime.atomic import atomic_json
 
-    atomic_json(args.output, build_source_manifest(args.stage1, args.dataset, args.reduced_site))
+    atomic_json(
+        args.output,
+        build_source_manifest(
+            args.stage1, args.dataset, args.reduced_site, args.operating_inputs_report
+        ),
+    )

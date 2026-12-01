@@ -86,7 +86,7 @@ class OnPolicyLearner:
                     frame, target = samples[index]
                     if target.numel():
                         values = self.network.values(frame["inputs"][0])
-                        (0.5 * (values - target).square().sum() / len(indices)).backward()
+                        ((values - target).square().sum() / len(indices)).backward()
                 torch.nn.utils.clip_grad_norm_(self.value_params, 0.5)
                 self.critic_optimizer.step()
 
@@ -98,8 +98,8 @@ class OnPolicyLearner:
                 for frame, target in samples
             ]
         for _ in range(settings.ppo_epochs):
-            kl_sum, choice_count = 0.0, 0
             for indices in minibatches(len(samples), settings.minibatch_size):
+                kl_sum, choice_count = 0.0, 0
                 self.actor_optimizer.zero_grad()
                 for index in indices:
                     frame, target = samples[index]
@@ -123,7 +123,10 @@ class OnPolicyLearner:
                     (loss / len(indices)).backward()
                     kl_sum += kl
                     choice_count += int(active.sum())
+                if not choice_count:
+                    continue
+                if kl_sum / choice_count > settings.target_kl:
+                    self.actor_optimizer.zero_grad(set_to_none=True)
+                    return
                 torch.nn.utils.clip_grad_norm_(self.actor_params, 0.5)
                 self.actor_optimizer.step()
-            if choice_count and kl_sum / choice_count > settings.target_kl:
-                break

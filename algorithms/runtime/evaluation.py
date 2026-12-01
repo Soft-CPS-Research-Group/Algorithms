@@ -66,11 +66,6 @@ def policy_digest(unit):
 
     digest = hashlib.sha256()
     digest.update(type(unit).__name__.encode())
-    digest.update(
-        json.dumps(
-            getattr(unit, "config", {}).get("algorithm", {}), sort_keys=True, default=str
-        ).encode()
-    )
     # Some inventory-dependent actors can load weights before their modules
     # exist. The supplied names, bindings and tensors must be identical after
     # the first observation materialises the selected policy.
@@ -86,6 +81,11 @@ def policy_digest(unit):
             digest.update(f"{name}:{value.dtype}:{tuple(value.shape)}".encode())
             digest.update(value.reshape(-1).view(torch.uint8).numpy().tobytes())
         return digest.hexdigest()
+    digest.update(
+        json.dumps(
+            getattr(unit, "config", {}).get("algorithm", {}), sort_keys=True, default=str
+        ).encode()
+    )
     seen = set()
     for module in model_modules(unit):
         for name, tensor in list(module.named_parameters(recurse=False)) + list(

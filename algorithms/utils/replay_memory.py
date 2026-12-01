@@ -69,3 +69,22 @@ def replay_memory_budget(
         * capacity,
         "additional_replay_array_bytes_during_save": 0,
     }
+
+
+def chapter7_replay_memory(capacity, sites, inputs, slots):
+    """CPU tensor storage in the joint replay, excluding tensor and Python object headers."""
+    # A decision holds float32 inputs, three Boolean mode masks and three pairs
+    # of float32 bounds per slot. Contiguous decisions reuse the successor.
+    frame_bytes = sites * (inputs * 4 + slots * (3 + 6 * 4))
+    # Four float32 action values per slot, one float32 community return and a Boolean terminal.
+    transition_bytes = sites * slots * 4 * 4 + 4 + 1
+    return {
+        "capacity": capacity,
+        "sites": sites,
+        "input_features_per_site": inputs,
+        "action_slots_per_site": slots,
+        "full_replay_tensor_bytes_min": capacity * (frame_bytes + transition_bytes)
+        + sites * inputs * 4,
+        "full_replay_tensor_bytes_max": capacity * (2 * frame_bytes + transition_bytes),
+        "active_checkpoint_payload_bytes": 0,  # Chapter 7 checkpoints omit replay.
+    }

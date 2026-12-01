@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from algorithms.configuration.model import StrictModel
 
@@ -35,6 +35,14 @@ class AnnualServiceHyperparameters(MILPHyperparameters):
     mip_relative_gap: Literal[0.0] = 0.0
     time_limit_seconds: float = Field(default=3600.0, gt=0, allow_inf_nan=False)
     restricted_sites_file: str = "events/restricted_limits.csv"
+    bau_handover_path: str | None = Field(default=None, min_length=1)
+    bau_handover_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def check_origin_evidence(self):
+        if bool(self.bau_handover_path) != bool(self.bau_handover_sha256):
+            raise ValueError("Provide both the measured BAU handover and its SHA-256")
+        return self
 
 
 class MILPStageConfig(StrictModel):

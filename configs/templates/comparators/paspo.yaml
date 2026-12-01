@@ -58,6 +58,7 @@ pipeline:
     sample_domain_budget_seconds: 60
     # Example includes 672 BAU preparation intervals plus 672 online transitions.
     short_budget_transitions: 1344
+    deterministic_statistic: mode
     phase: train
     samples_path: ./datasets/thesis-controller-inputs/paspo-bau-domains.json
 outputs:

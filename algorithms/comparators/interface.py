@@ -5,10 +5,10 @@ from pathlib import Path
 from shutil import copyfile
 
 from algorithms.agents.base_agent import BaseAgent
-from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
+from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.ti_marl.operational import OperatingControl
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
-from algorithms.ti_marl.runtime.forecasts import ForecastInputs, IssuedForecastArchive
+from algorithms.ti_marl.runtime.forecasts import ForecastInputs, attach_issued_forecasts
 from algorithms.ti_marl.runtime.reservation import SiteReservation, group_order_for
 from algorithms.ti_marl.runtime.reservation_inputs import (
     Equipment,
@@ -76,52 +76,10 @@ class IndividualDomain:
         return bundle
 
 
-class ComparatorCompiler(TypedInterfaceCompiler):
-    """Compile the operating view of §7.7 with only announced disturbances."""
-
-    def compile(self, payload):
-        meta = payload.get("meta", {})
-        status = meta.get("runtime_status", {})
-
-        # SoftCPS exposes an event ledger to auditors. The same perturbed
-        # reading must reach the policy without diagnosing a stuck meter,
-        # clipped sensor, measurement noise, forecast bias or schedule error.
-        def announced(record, domain):
-            mode = record.get("fault_mode")
-            if mode is None:
-                return True  # A measured connection/quality flag has no simulator event cause.
-            mode = str(mode).lower()
-            return (
-                mode in {"missing", "unavailable", "outage", "power_outage", "grid_outage"}
-                or domain == "ACTUATOR_CHANNEL"
-                and mode in {"dropout", "delay", "stuck"}
-            )
-
-        filtered = dict(status)
-        collections = {
-            "active_events": None,
-            "asset_connections": "ASSET_CONNECTION",
-            "asset_availability": "ASSET_AVAILABILITY",
-            "sensor_channels": "SENSOR_CHANNEL",
-            "actuator_channels": "ACTUATOR_CHANNEL",
-            "communication_links": "COMMUNICATION_LINK",
-            "value_quality": "VALUE_QUALITY",
-        }
-        active = {r.get("event_id"): r for r in status.get("active_events", ())}
-        for collection, domain in collections.items():
-            kept = []
-            for row in status.get(collection, ()) or ():
-                event_id = row.get("event_id") or next(iter(row.get("event_ids") or ()), None)
-                event = active.get(event_id, {})
-                metadata = {**event, **row}
-                if announced(metadata, metadata.get("event_domain", domain)):
-                    kept.append(row)
-            filtered[collection] = kept
-        return super().compile({**payload, "meta": {**meta, "runtime_status": filtered}})
-
-
 class ComparatorView:
     """Decision-time observations and reservations shared by actors and the passive audit."""
+
+    requires_public_service_contracts = True
 
     def __init__(self, settings):
         self.settings = settings
@@ -132,8 +90,8 @@ class ComparatorView:
             simulator_bindings_path=settings.simulator_bindings_path,
         )
         self.codec = CityLearnTypedActionCodec()
-        path = settings.issued_forecasts_path
-        self.archive = IssuedForecastArchive(path) if path else None
+        self.archive = None  # The first attachment selects the correct community feed.
+        self.archive_only = False
         self.forecasts = None
         self.snapshot = None
         self.initial_population = None
@@ -151,6 +109,9 @@ class ComparatorView:
         }
         if metadata.get("interface") != "entity":
             raise ValueError("The comparator requires the CityLearn entity interface")
+        self.archive, self.archive_only = attach_issued_forecasts(
+            self.archive, self.settings.issued_forecasts_path, metadata
+        )
         seconds = float(metadata["seconds_per_time_step"])
         self.compiler.attach_entity_specs(metadata["entity_specs"], seconds_per_time_step=seconds)
         self.codec.attach(
@@ -185,6 +146,7 @@ class ComparatorView:
             )
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
+        self.compiler.episode_start_time_step = (info or {}).get("episode_start_time_step", 0)
         meta = observation_payload.get("meta", {})
         candidate = getattr(self, "next_snapshot", None) or getattr(self, "following", None)
         if (
@@ -207,25 +169,54 @@ class ComparatorView:
                 )
             self.initial_population = population
 
-    def reconcile_site(self, bundle):
+    def acting_settings(self):
+        # Changes to attention heads and ordering can change decisions without
+        # changing a single tensor shape in a PyTorch state_dict.
+        return self.settings.model_dump(
+            mode="json",
+            include={
+                "hidden_size",
+                "attention_heads",
+                "attention_layers",
+                "pad_storage",
+                "pad_ev",
+                "pad_deferrable",
+                "ev_service_tolerance_ratio",
+                "reserve_programmes_in_certified_window",
+                "reservation_error_kw",
+                "metered_export_reserve",
+                "reservation_budget_seconds",
+            },
+        )
+
+    def reconcile_site(self, bundle, *, fixed_group_ids=()):
         try:
             domain = self.reservation(bundle.agent_id)
         except ReservationUnavailable as exc:
-            return self.isolate_site(bundle.agent_id, exc)
+            return self.isolate_site(bundle.agent_id, exc, fixed_group_ids, bundle)
         try:
+            if fixed_group_ids:
+                return domain.reconcile(bundle, fixed_group_ids=fixed_group_ids)
             return domain.reconcile(bundle)
         except ReservationUnavailable as exc:
+            if fixed_group_ids:
+                return self.isolate_site(bundle.agent_id, exc, fixed_group_ids, bundle)
             try:
                 return domain.verified_fallback(bundle.agent_id, cause=exc)
             except ReservationUnavailable:
                 return self.isolate_site(bundle.agent_id, exc)
 
-    def isolate_site(self, site, reason):
+    def isolate_site(self, site, reason, fixed_group_ids=(), bundle=None):
         """Suppress new discretionary commands when the local domain cannot be certified."""
         from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
 
+        fixed = (
+            {d.group_id: d for d in bundle.decisions if d.group_id in fixed_group_ids}
+            if bundle
+            else {}
+        )
         decisions = tuple(
-            ActionDecision(group.group_id, "IDLE", 0.0, 0)
+            fixed.get(group.group_id, ActionDecision(group.group_id, "IDLE", 0.0, 0))
             for group in self.snapshot.groups_for(site)
         )
         return LocalActionBundle(site, decisions, ({"reason": str(reason), "verified": False},))

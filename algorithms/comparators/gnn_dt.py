@@ -2,8 +2,9 @@
 
 import json
 import math
-import random
+from bisect import bisect_right
 from collections import Counter, deque
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,8 +21,15 @@ from algorithms.comparators.archive_source import (
     civil_interval,
     collect_source,
     read_sources,
+    verify_operating_assets,
 )
 from algorithms.comparators.constructor import MODES
+from algorithms.comparators.graph_archive import (
+    GraphBlock,
+    GraphStore,
+    empty_offsets,
+    episode_items,
+)
 from algorithms.comparators.interface import (
     ComparatorInterface,
     preparation_artifact,
@@ -159,7 +167,17 @@ class GraphDT(nn.Module):
 
 
 def load_trajectories(
-    path, gamma, *, horizon, manifest, split, fields, reward_contract, total=None, balanced=False
+    path,
+    gamma,
+    *,
+    horizon,
+    manifest,
+    split,
+    fields,
+    reward_contract,
+    total=None,
+    balanced=False,
+    resources=None,
 ):
     """One JSONL episode per line, with an explicit raw graph and reward at each interval."""
     windows, counts, intervals = [], Counter(), Counter()
@@ -168,15 +186,29 @@ def load_trajectories(
     full_block_returns = []
     source_records = []
     unique_episodes = set()
-    with Path(path).open(encoding="utf-8") as source:
-        for line in source:
-            row = json.loads(line)
+    store = GraphStore(feature_width(fields))
+    if resources is not None:
+        resources.callback(store.file.close)
+    source_indices, rewards, offsets = [], [], {}
+    try:
+        for kind, row in episode_items(path):
+            if kind == "step":
+                sites = row["site_graphs"]
+                if not offsets:
+                    offsets = {site: empty_offsets() for site in sites}
+                if not sites or offsets.keys() != sites.keys():
+                    raise ValueError("Teacher trajectories must cover the declared Stage 1 sites")
+                for site, graph in sites.items():
+                    offsets[site].append(store.append(graph))
+                source_indices.append(row["absolute_time_step"])
+                rewards.append(float(row["reward"]))
+                continue
             if row.get("graph_schema") != GRAPH_SCHEMA:
                 raise ValueError(
                     "Regenerate the GNN-DT archive with the v3 public observation and source contract"
                 )
             teacher = row["source"]
-            if teacher not in TEACHERS or not row["steps"]:
+            if teacher not in TEACHERS or not rewards:
                 raise ValueError("Invalid GNN-DT source or empty trajectory")
             origin = row["provenance"]
             check_source(origin, manifest, teacher=teacher)
@@ -185,13 +217,11 @@ def load_trajectories(
             if row["split"] != split or tuple(row["site_fields"]) != tuple(fields):
                 raise ValueError("GNN-DT archive split or observation contract differs")
             source_records.append(origin)
-            steps = row["steps"]
-            source_indices = [int(step["absolute_time_step"]) for step in steps]
             identity = (origin["producer"], origin["input_identity"], source_indices[0])
             if identity in unique_episodes:
                 raise ValueError("GNN-DT archive repeats a teacher episode")
             unique_episodes.add(identity)
-            if source_indices != list(range(source_indices[0], source_indices[0] + len(steps))):
+            if source_indices != list(range(source_indices[0], source_indices[0] + len(rewards))):
                 raise ValueError("GNN-DT intervals must be chronological and consecutive")
             if not (
                 row["eligible_start"]
@@ -214,58 +244,27 @@ def load_trajectories(
                 for t in range(source_indices[0], row["continuation_end_exclusive"])
             ]
             information_intervals.update(civil_times)
-            counts[teacher] += len(steps)
-            intervals.update((teacher, t) for t in civil_times[: len(steps)])
-            if any(set(step["site_graphs"]) != set(origin["members"]) for step in steps):
+            counts[teacher] += len(rewards)
+            intervals.update((teacher, t) for t in civil_times[: len(rewards)])
+            if set(offsets) != set(origin["members"]):
                 raise ValueError("Teacher trajectories must cover the declared Stage 1 sites")
-            rtg, trajectories = 0.0, {}
-            block = [0.0] * horizon
-            for index in range(len(steps) - 1, -1, -1):
-                step = steps[index]
-                block_end = (index + 1) % horizon == 0
-                if block_end:
-                    rtg = 0.0
-                rtg = float(step["reward"]) + gamma * rtg
-                if not math.isfinite(rtg):
-                    raise ValueError("Invalid GNN-DT reward in the trajectory")
-                block[index % horizon] = rtg
-                if index % horizon == 0 and index + horizon <= len(steps):
-                    full_block_returns.append(tuple(block))
-                for site, graph in step["site_graphs"].items():
-                    timeline = trajectories.setdefault(site, [])
-                    if timeline and (
-                        block_end or timeline[-1][0] != step["absolute_time_step"] + 1
-                    ):
-                        windows.append([value for _, value in reversed(timeline)])
-                        timeline.clear()
-                    value = frame(
-                        graph["features"],
-                        graph["edges"],
-                        graph["actions"],
-                        graph["active"],
-                        rtg,
-                        graph["targets"],
-                        block_step=index % horizon,
-                    )
-                    if (
-                        value.features.ndim != 2
-                        or value.features.shape[-1] != feature_width(fields)
-                        or value.actions.shape != (len(value.features),)
-                        or value.active.shape != value.actions.shape
-                        or value.targets.shape != value.actions.shape
-                        or not torch.isfinite(value.features).all()
-                        or not torch.isfinite(value.actions).all()
-                        or not torch.isfinite(value.targets).all()
-                        or (value.targets < 0).any()
-                        or (value.targets > 1).any()
-                        or (value.actions < 0).any()
-                        or (value.actions > 1).any()
-                    ):
-                        raise ValueError("Invalid GNN-DT graph or reward")
-                    timeline.append((step["absolute_time_step"], value))
-            windows.extend(
-                [value for _, value in reversed(trajectory)] for trajectory in trajectories.values()
-            )
+            for start in range(0, len(rewards), horizon):
+                end = min(start + horizon, len(rewards))
+                returns = rewards[start:end]
+                rtg = 0.0
+                for index in reversed(range(len(returns))):
+                    rtg = returns[index] + gamma * rtg
+                    if not math.isfinite(rtg):
+                        raise ValueError("Invalid GNN-DT reward in the trajectory")
+                    returns[index] = rtg
+                if len(returns) == horizon:
+                    full_block_returns.append(returns)
+                for site_offsets in offsets.values():
+                    windows.append(GraphBlock(store, site_offsets[start:end], returns))
+            source_indices, rewards, offsets = [], [], {}
+    except BaseException:
+        store.file.close()
+        raise
     if not windows:
         raise ValueError("GNN-DT archive is empty")
     if total is not None and sum(counts.values()) != total:
@@ -391,6 +390,8 @@ class GNNDT(ComparatorInterface):
             self.archive_end = self.collection_end - (
                 96 if self.source == "ideal_optimisation" else 0
             )
+            if settings.collect_transitions is not None:
+                self.archive_end = self.collection_start + settings.collect_transitions
             if self.archive_end <= self.collection_start:
                 raise ValueError(
                     "No eligible archive intervals after reserving the teacher continuation"
@@ -673,6 +674,10 @@ class GNNDT(ComparatorInterface):
             self.teacher.prepare_training(output_dir, context=context)
         if self.settings.phase != "fit":
             return
+        with ExitStack() as resources:
+            self._fit_archive(output_dir, context, resources)
+
+    def _fit_archive(self, output_dir, context, resources):
         s = self.settings
         if not s.archive_path or not s.validation_archive_path or not s.archive_transitions:
             raise ValueError(
@@ -689,6 +694,7 @@ class GNNDT(ComparatorInterface):
                 split="train",
                 fields=self.site_fields,
                 reward_contract=self.reward_contract,
+                resources=resources,
             )
         )
         validation, _, _, validation_intervals, _, _, val_origins = load_trajectories(
@@ -699,9 +705,13 @@ class GNNDT(ComparatorInterface):
             split="validation",
             fields=self.site_fields,
             reward_contract=self.reward_contract,
+            resources=resources,
         )
         local_settings = self.settings.local_rule.model_dump(mode="json", exclude_none=True)
+        fit_source = collect_source(context["config"], self.source_manifest, teacher="bau")
+        verify_operating_assets(fit_source, fit_source, self.source_manifest)
         for origin in [*origins, *val_origins]:
+            verify_operating_assets(origin, fit_source, self.source_manifest)
             if origin["teacher"] == "local_rbc" and origin["teacher_parameters"] != local_settings:
                 raise ValueError("Local RBC trajectories must use the selected Chapter 7 rule")
         if train_intervals & validation_intervals:
@@ -717,15 +727,15 @@ class GNNDT(ComparatorInterface):
         self.target_profile = self.return_profiles[self.selected_percentile]
         self.target = self.target_profile[0]
         self.return_range = (
-            min(0.0, min(step.rtg for trajectory in train for step in trajectory)),
-            max(0.0, max(step.rtg for trajectory in train for step in trajectory)),
+            min(0.0, min(min(trajectory.returns) for trajectory in train)),
+            max(0.0, max(max(trajectory.returns) for trajectory in train)),
         )
         optimiser = torch.optim.AdamW(self.network.parameters(), lr=s.learning_rate)
-        rng = random.Random((context or {}).get("config", {}).get("training", {}).get("seed", 0))
-        train_windows = [
-            (i, j) for i, trajectory in enumerate(train) for j in range(len(trajectory))
-        ]
-        groups = [(i, j) for i, trajectory in enumerate(validation) for j in range(len(trajectory))]
+        rng = np.random.default_rng(
+            (context or {}).get("config", {}).get("training", {}).get("seed", 0)
+        )
+        ends = np.cumsum([len(trajectory) for trajectory in train])
+        order = np.arange(ends[-1])
         report = []
         gradient_steps = 0
         trained_sequences = 0
@@ -741,13 +751,15 @@ class GNNDT(ComparatorInterface):
             return None
 
         for epoch in range(s.passes):
-            rng.shuffle(train_windows)
-            for offset in range(0, len(train_windows), s.batch_size):
-                losses = [
-                    loss
-                    for i, j in train_windows[offset : offset + s.batch_size]
-                    if (loss := loss_for(train, i, j)) is not None
-                ]
+            rng.shuffle(order)
+            for offset in range(0, len(order), s.batch_size):
+                losses = []
+                for position in order[offset : offset + s.batch_size]:
+                    trajectory = bisect_right(ends, position)
+                    first = ends[trajectory - 1] if trajectory else 0
+                    loss = loss_for(train, trajectory, int(position - first))
+                    if loss is not None:
+                        losses.append(loss)
                 if losses:
                     optimiser.zero_grad()
                     torch.stack(losses).mean().backward()
@@ -757,14 +769,17 @@ class GNNDT(ComparatorInterface):
                     trained_sequences += len(losses)
             if (epoch + 1) % 5 == 0 or epoch + 1 == s.passes:
                 with torch.no_grad():
-                    scores = [
-                        float(loss)
-                        for i, j in groups
-                        if (loss := loss_for(validation, i, j)) is not None
-                    ]
-                if not scores:
+                    score_sum = 0.0
+                    score_count = 0
+                    for i, trajectory in enumerate(validation):
+                        for j in range(len(trajectory)):
+                            loss = loss_for(validation, i, j)
+                            if loss is not None:
+                                score_sum += float(loss)
+                                score_count += 1
+                if not score_count:
                     raise ValueError("GNN-DT validation archive has no active charger decisions")
-                report.append({"passes": epoch + 1, "imitation_mse": float(np.mean(scores))})
+                report.append({"passes": epoch + 1, "imitation_mse": score_sum / score_count})
                 self.save_checkpoint(output, epoch + 1)
         if not gradient_steps:
             raise ValueError("GNN-DT training archive has no active charger decisions")
@@ -797,6 +812,15 @@ class GNNDT(ComparatorInterface):
             encoding="utf-8",
         )
 
+    def _architecture(self):
+        return {
+            "encoder": "gcn-causal-transformer-v1",
+            "heads": self.settings.heads,
+            "width": self.settings.width,
+            "context_steps": self.settings.context_steps,
+            "return_horizon_steps": self.settings.return_horizon_steps,
+        }
+
     def evaluation_policy_state(self):
         if self.teacher is not None:
             return (self.source, self.provenance["teacher_parameters"]), {}
@@ -805,6 +829,7 @@ class GNNDT(ComparatorInterface):
         identity = {
             "graph_schema": GRAPH_SCHEMA,
             "site_fields": self.site_fields,
+            "architecture": self._architecture(),
             "return_profile": self.target_profile,
             "return_percentile": self.selected_percentile,
             "local_rule": self.settings.local_rule.model_dump(mode="json"),
@@ -818,6 +843,7 @@ class GNNDT(ComparatorInterface):
             {
                 "graph_schema": GRAPH_SCHEMA,
                 "site_fields": self.site_fields,
+                "architecture": self._architecture(),
                 "return_profiles": self.return_profiles,
                 "training_seed": self.checkpoint_training_seed,
                 "local_rule": self.settings.local_rule.model_dump(mode="json"),
@@ -833,6 +859,10 @@ class GNNDT(ComparatorInterface):
 
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if state.get("architecture") != self._architecture():
+            raise ValueError(
+                "GNN-DT checkpoint needs its fitted encoder, width, attention heads and temporal architecture"
+            )
         if state.get("graph_schema") != GRAPH_SCHEMA:
             raise ValueError(
                 "Refit the GNN-DT checkpoint with v3 graph fields and reference return profiles"

@@ -247,5 +247,9 @@ def _resume_agent_from_checkpoint(
             actual_checkpoint_sha256 if expected_checkpoint_sha256 else file_sha256(checkpoint_path)
         )
     agent.load_checkpoint(str(checkpoint_path))
+    if protocol.get("selection_record_path"):
+        from algorithms.runtime.chapter7_selection import verify_confirmation_selection
+
+        verify_confirmation_selection(protocol, config["pipeline"][-1]["algorithm"], agent)
     logger.info("Agent '{}' resumed from checkpoint {}", agent.__class__.__name__, checkpoint_path)
     return checkpoint_path

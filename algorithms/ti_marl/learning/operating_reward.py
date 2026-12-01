@@ -125,6 +125,10 @@ def operating_reward(
         if name in terms and not math.isclose(value, terms[name], rel_tol=1e-6, abs_tol=1e-8):
             raise ValueError(f"Physical ledger disagrees with the simulator for {name}")
         terms[name] = value
+    if info.get("contract_rating_issues"):
+        # An exceedance calculated against a different physical contract
+        # cannot establish the requested exceedance of this experiment.
+        terms.pop("proposal_exceedance_kwh", None)
     missing = tuple(name for name in TERM_WEIGHTS if name not in terms)
     required = tuple(TERM_WEIGHTS) if profile == THESIS_PROFILE else SMOKE_TERMS
     if profile == THESIS_PROFILE and penalties is not None:

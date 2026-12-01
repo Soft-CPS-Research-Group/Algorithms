@@ -11,11 +11,70 @@ from algorithms.comparators.observation_features import (
     READING_WIDTH,
     reading_features,
 )
+from algorithms.comparators.observed_view import released_field
 from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
+from algorithms.ti_marl.runtime.forecasts import (
+    ELECTRICAL_BOUNDARIES,
+    PUBLISHED_FAULTS,
+    physical_envelope_features,
+    site_fault_indicators,
+)
 
-OUTLOOK_WIDTH = 3 * 96 * FORECAST_WIDTH + 4
+OUTLOOK_WIDTH = 3 * 96 * FORECAST_WIDTH + 8
 # Closed ports and unconfirmed commands remain observable even for idle equipment.
-GROUP_WIDTH = 8
+GROUP_WIDTH = 19
+# Physical boundaries have a semantic position. Group constraints are ordered
+# by their slot memberships, independent of site and equipment identifiers.
+
+
+def topology_width(nslots, group_limits):
+    return (
+        len(PUBLISHED_FAULTS)
+        + (len(ELECTRICAL_BOUNDARIES) + group_limits) * (5 + nslots)
+        + len(ELECTRICAL_BOUNDARIES) * 96 * 2
+    )
+
+
+def topology_vector(snapshot, site, slots, width, group_limits):
+    members = {slot.group_id: i for i, slot in enumerate(slots) if slot}
+    result = np.zeros(topology_width(width, group_limits), dtype=np.float32)
+    matrix_size = (len(ELECTRICAL_BOUNDARIES) + group_limits) * (5 + width)
+    matrix = result[:matrix_size].reshape(-1, 5 + width)
+    result[matrix_size : -len(PUBLISHED_FAULTS)] = physical_envelope_features(snapshot, site)
+    result[-len(PUBLISHED_FAULTS) :] = site_fault_indicators(snapshot, site)
+    limits = []
+    for limit in getattr(snapshot, "constraints", ()):
+        if limit.owner_agent_id != site:
+            continue
+        coefficients = dict(limit.member_group_coefficients) or dict.fromkeys(
+            limit.member_group_ids, 1.0
+        )
+        weights = tuple(coefficients.get(slot.group_id, 0.0) if slot else 0.0 for slot in slots)
+        if limit.constraint_type == "group_import_limit_kw":
+            if any(key in members for key in coefficients):
+                limits.append((weights, limit.upper_bound, limit))
+            continue
+        key = limit.constraint_id.removeprefix(site + ":")
+        if key not in ELECTRICAL_BOUNDARIES:
+            raise ValueError(f"Unknown electrical boundary {key}")
+        index = ELECTRICAL_BOUNDARIES.index(key)
+        write_limit(matrix[index], limit, weights)
+    if len(limits) > group_limits:
+        raise ValueError("More shared charger limits than the trained inventory supports")
+    for row, (weights, _, limit) in enumerate(sorted(limits, key=lambda x: (x[0], x[1] or 0))):
+        write_limit(matrix[len(ELECTRICAL_BOUNDARIES) + row], limit, weights)
+    return result
+
+
+def write_limit(row, limit, weights):
+    row[:5] = (
+        float(limit.active),
+        np.arcsinh(limit.upper_bound or 0),
+        limit.upper_bound is not None,
+        np.arcsinh(limit.nameplate_kw or 0),
+        limit.nameplate_kw is not None,
+    )
+    row[5 : 5 + len(weights)] = weights
 
 
 def group_features(group):
@@ -30,6 +89,23 @@ def group_features(group):
         float(group.forced_mode is not None),
         float(group.degraded_mode is not None),
         *(float(i < len(modes) and modes[i] in available) for i in range(3)),
+        *(
+            np.arcsinh(getattr(group, name, 0.0))
+            for name in ("max_charge_power_kw", "max_discharge_power_kw", "activation_power_kw")
+        ),
+        *(
+            dict(getattr(group, "phase_weights", ())).get(phase, 0.0)
+            for phase in ("L1", "L2", "L3")
+        ),
+        *(
+            bound
+            for mode in (*modes[1:], None)[:2]
+            for bound in next(
+                ((p.lower_bound, p.upper_bound) for p in group.ports if p.mode == mode and p.valid),
+                (0.0, 0.0),
+            )
+        ),
+        float(getattr(group, "forced_fraction", None) or 0.0),
     )
 
 
@@ -64,11 +140,23 @@ class InventoryLayout:
             )
             for site in self.sites
         }
+        self.group_limits = max(
+            (
+                sum(
+                    limit.owner_agent_id == site
+                    and limit.constraint_type == "group_import_limit_kw"
+                    for limit in getattr(snapshot, "constraints", ())
+                )
+                for site in self.sites
+            ),
+            default=0,
+        )
         self._set_dimensions()
 
     @classmethod
     def from_signature(cls, signature):
         layout = cls.__new__(cls)
+        layout.group_limits, signature = signature
         layout.sites = tuple(site for site, _, _ in signature)
         layout.slots = {site: tuple(Slot(*slot) for slot in slots) for site, slots, _ in signature}
         layout.features = {site: fields for site, _, fields in signature}
@@ -77,14 +165,19 @@ class InventoryLayout:
 
     def _set_dimensions(self):
         self.action_slots = max(1, max(map(len, self.slots.values())))
+        self.group_limits = max(self.group_limits, self.action_slots)
         self.input_size = (
             max(map(len, self.features.values())) * READING_WIDTH
             + self.action_slots * GROUP_WIDTH
+            + topology_width(self.action_slots, self.group_limits)
             + OUTLOOK_WIDTH
         )
-        self.signature = tuple(
-            (site, tuple((s.group_id, s.kind) for s in self.slots[site]), self.features[site])
-            for site in self.sites
+        self.signature = (
+            self.group_limits,
+            tuple(
+                (site, tuple((s.group_id, s.kind) for s in self.slots[site]), self.features[site])
+                for site in self.sites
+            ),
         )
 
     def surviving_slots(self, snapshot):
@@ -121,10 +214,14 @@ class InventoryLayout:
                 start = READING_WIDTH * j
                 result[i, start : start + READING_WIDTH] = values.get(key, EMPTY_READING)
             groups = {g.group_id: g for g in snapshot.groups_for(site)}
-            start = self.input_size - OUTLOOK_WIDTH - self.action_slots * GROUP_WIDTH
+            section = topology_width(self.action_slots, self.group_limits)
+            start = self.input_size - OUTLOOK_WIDTH - section - self.action_slots * GROUP_WIDTH
             for slot in self.slots[site]:
                 result[i, start : start + GROUP_WIDTH] = group_features(groups.get(slot.group_id))
                 start += GROUP_WIDTH
+            result[i, -OUTLOOK_WIDTH - section : -OUTLOOK_WIDTH] = topology_vector(
+                snapshot, site, self.slots[site], self.action_slots, self.group_limits
+            )
             result[i, -OUTLOOK_WIDTH:] = outlook_vector(
                 curves.get(site), getattr(snapshot, "clock_seconds", 0.0)
             )
@@ -145,7 +242,7 @@ def outlook_vector(curve, clock_seconds):
     result = np.zeros(OUTLOOK_WIDTH, dtype=np.float32)
     if curve is None:
         return result
-    readings = result[:-4].reshape(3, 96, FORECAST_WIDTH)
+    readings = result[:-8].reshape(3, 96, FORECAST_WIDTH)
     values = np.asarray(curve.values, dtype=float)[:, :96]
     quality = np.asarray(curve.quality)[:, :96]
     valid = (quality > 0) & np.isfinite(values)
@@ -153,8 +250,11 @@ def outlook_vector(curve, clock_seconds):
     readings[:, : values.shape[1], 1] = np.where(valid, quality, 0)
     for i, stamp in enumerate((curve.issued_at_seconds, curve.received_at_seconds)):
         if stamp is not None:
-            result[-4 + 2 * i] = np.log1p(max(clock_seconds - stamp, 0.0))
-            result[-3 + 2 * i] = 1.0
+            result[-8 + 2 * i] = np.log1p(max(clock_seconds - stamp, 0.0))
+            result[-7 + 2 * i] = 1.0
+    for i, amount in enumerate(getattr(curve, "calibration_error_kw", None) or ()):
+        result[-4 + 2 * i] = np.arcsinh(amount)
+        result[-3 + 2 * i] = 1.0
     return result
 
 
@@ -213,12 +313,40 @@ class PaddedInventory:
                     else types.get(sensor.sensor_id, "site")
                 )
                 for part in sensor.observations:
-                    if part.policy_input:
+                    if part.policy_input and released_field(
+                        sensor.sensor_type, part.observation_id
+                    ):
                         key = self.field_key(
                             kind, sensor.sensor_id, part.channel_id, part.observation_id
                         )
                         fields[kind].add(key)
         self.spec = {kind: tuple(sorted(keys)) for kind, keys in fields.items()}
+        self.group_limits = max(
+            self.counts["ev_session"],
+            max(
+                (
+                    sum(
+                        bool(entry.get("members"))
+                        for entry in getattr(d, "constraints", {}).values()
+                    )
+                    for d in registry.interfaces.values()
+                ),
+                default=0,
+            ),
+        )
+        self._set_dimensions()
+
+    @classmethod
+    def from_signature(cls, signature):
+        """Keep trained columns when the deployment declares fewer sensor types."""
+        layout = cls.__new__(cls)
+        layout.group_limits, counts, spec = signature
+        layout.counts = dict(counts)
+        layout.spec = dict(spec)
+        layout._set_dimensions()
+        return layout
+
+    def _set_dimensions(self):
         self.action_slots = sum(self.counts.values())
         self.input_size = (
             READING_WIDTH * len(self.spec["site"])
@@ -229,8 +357,9 @@ class PaddedInventory:
                 for kind, n in self.counts.items()
             )
             + OUTLOOK_WIDTH
+            + topology_width(self.action_slots, self.group_limits)
         )
-        self.signature = tuple(self.counts.items()), tuple(self.spec.items())
+        self.signature = self.group_limits, tuple(self.counts.items()), tuple(self.spec.items())
 
     @staticmethod
     def field_key(kind, sensor, channel, observation):
@@ -297,6 +426,9 @@ class PaddedInventory:
                         self.spec[kind], {} if group is None else observed.get(group.module_id, {})
                     )
                     allocated.append(None if group is None else Slot(group.group_id, kind))
+            row.extend(
+                topology_vector(snapshot, site, allocated, self.action_slots, self.group_limits)
+            )
             row.extend(outlook_vector(curves.get(site), getattr(snapshot, "clock_seconds", 0.0)))
             sites.append(site)
             rows.append(row)

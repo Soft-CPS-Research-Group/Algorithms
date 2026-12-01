@@ -18,6 +18,7 @@ from algorithms.ti_marl.runtime.forecasts import (
     ForecastInputs,
     IssuedForecastArchive,
     OperatingSnapshot,
+    attach_issued_forecasts,
     reservation_envelopes,
 )
 
@@ -32,8 +33,9 @@ class OperatingControl:
         self.forecasts = None
         self.reservation_error = hyper.get("reservation_error_kw")
         self.metered_export_reserve = hyper.get("metered_export_reserve", False)
-        archive_path = hyper.get("issued_forecasts_path")
-        self.archive = IssuedForecastArchive(archive_path) if archive_path else None
+        self.archive_path = hyper.get("issued_forecasts_path")
+        self.archive = IssuedForecastArchive(self.archive_path) if self.archive_path else None
+        self.archive_only = False
         default_reward = "thesis_common_reward_v1" if self.thesis_method else "environment"
         self.reward_profile = hyper.get("operating_reward", default_reward)
         self.reference_sites = int(hyper.get("reference_sites", 30))
@@ -85,6 +87,9 @@ class OperatingControl:
         super().attach_environment(**kwargs)
         if not self.thesis_method:
             return
+        self.archive, self.archive_only = attach_issued_forecasts(
+            self.archive, self.archive_path, kwargs["metadata"]
+        )
         seconds = float(kwargs["metadata"]["seconds_per_time_step"])
         if self.manager and (
             seconds > BLOCK_SECONDS or not math.isclose(BLOCK_SECONDS % seconds, 0)
@@ -92,14 +97,18 @@ class OperatingControl:
             raise ValueError("Local decision steps must divide the 15-minute coordinator period")
         if self.forecasts is None or seconds != self.forecasts.step_seconds:
             self.forecasts = ForecastInputs(
-                seconds, metered_export_reserve=self.metered_export_reserve
+                seconds,
+                metered_export_reserve=self.metered_export_reserve,
+                frozen_calibration=self.method_variant == "v0",
             )
 
     def on_episode_start(self, *, episode, training):
         super().on_episode_start(episode=episode, training=training)
         if self.forecasts:
             self.forecasts = ForecastInputs(
-                self.forecasts.step_seconds, metered_export_reserve=self.metered_export_reserve
+                self.forecasts.step_seconds,
+                metered_export_reserve=self.metered_export_reserve,
+                frozen_calibration=self.method_variant == "v0",
             )
         if self.manager:
             if self.manager.phase == "coordinator":
@@ -113,7 +122,8 @@ class OperatingControl:
         start = (info or {}).get("episode_start_time_step", 0)
         now = (start + snapshot.time_step) * self.forecasts.step_seconds
         records = self.archive.at(now) if self.archive else {}
-        for site, record in payload.get("meta", {}).get("ti_marl_forecasts", {}).items():
+        live = {} if self.archive_only else payload.get("meta", {}).get("ti_marl_forecasts", {})
+        for site, record in live.items():
             if record["received_at_seconds"] <= now and (
                 site not in records
                 or record["issued_at_seconds"] >= records[site]["issued_at_seconds"]
@@ -127,6 +137,7 @@ class OperatingControl:
         pv_lag_steps = None
         if decision_step is not None and metered_step is not None and decision_step > 0:
             pv_lag_steps = decision_step - metered_step
+        pv_lag_steps = getattr(self.compiler, "pv_measurement_lag_steps", pv_lag_steps)
         enriched = self.forecasts.snapshot(
             snapshot, records, now, error_kw=self.reservation_error, pv_lag_steps=pv_lag_steps
         )
@@ -186,7 +197,9 @@ class OperatingControl:
 
             # A supervised step has no policy proposal. Its independently
             # verified fallback is the command proposed to the hardware.
-            # For a regular step (including V0), measure before projection.
+            # Entity-MAPPO reconciles independent proposals before submitting them.
+            # The common hardware audit measures that reconciled command.
+            independent = getattr(self, "method_variant", None) == "v0"
             traces = self._pending["prefix_traces"]
             verified = {bundle.agent_id: bundle for bundle in self._pending["final_bundles"]}
             proposals = []
@@ -195,8 +208,12 @@ class OperatingControl:
                 if traces[site].supervised:
                     if not self._pending["reservations"][site].get("verified"):
                         raise ValueError(f"Unverified supervised proposal at {site}")
+                if independent or traces[site].supervised:
                     proposal = verified[site]
                 proposals.append(proposal)
+            ledger = info.get("thesis_reward_terms", {})
+            if independent and ledger.get("proposal_exceedance_kwh") is not None:
+                proposals = []
             violations = [
                 prelimit_exceedance_kwh(
                     current,
@@ -208,7 +225,7 @@ class OperatingControl:
                 )
                 for bundle in proposals
             ]
-            if all(value is not None for value in violations):
+            if violations and all(value is not None for value in violations):
                 info["thesis_reward_terms"] = merge_reward_evidence(
                     info.get("thesis_reward_terms", {}),
                     {"proposal_exceedance_kwh": math.fsum(violations)},
