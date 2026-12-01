@@ -66,6 +66,9 @@ class ExecutionUnit(ABC):
     # remain frozen (useful for two-phase HIRO training).
     frozen: bool = False
 
+    # Opt in only for decisions that use neither torch modules nor global RNGs.
+    deterministic_numpy_policy: bool = False
+
     # Learners that retain their own emitted environment action may only be
     # used as the leaf of a Pipeline.
     requires_final_pipeline_stage: bool = False
@@ -78,6 +81,11 @@ class ExecutionUnit(ABC):
         context: Optional[StageContext] = None,
     ) -> Any:
         """Typed runtime entry; legacy numerical predict methods keep their API."""
+        if deterministic and self.deterministic_numpy_policy:
+            return self.predict(
+                observations, deterministic, context=None if context is None else context.value
+            )
+
         from contextlib import nullcontext
 
         from algorithms.runtime.evaluation import evaluation_mode

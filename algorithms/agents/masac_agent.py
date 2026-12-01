@@ -20,6 +20,7 @@ class MASAC(MADDPG):
     """Multi-Agent SAC with centralized twin critics and decentralized actors."""
 
     def _initialize_networks(self):
+        self.critic_update_count = 0
         logger.debug("Initializing MASAC stochastic actor and twin critic networks.")
         actor_cfg = self.config["algorithm"]["networks"]["actor"]
         critic_cfg = self.config["algorithm"]["networks"]["critic"]
@@ -115,6 +116,7 @@ class MASAC(MADDPG):
         context: Any = None,
     ) -> List[List[float]]:
         _ = context
+        observations = self._prepare_policy_actor_observations(observations)
         if not deterministic:
             self.exploration_step += 1
         if not deterministic and self.exploration_step <= self.random_exploration_steps:
@@ -154,6 +156,9 @@ class MASAC(MADDPG):
         update_start_time = time.time()
 
         done = bool(terminated or truncated)
+        observations, next_observations = self._prepare_transition_actor_observations(
+            observations, next_observations, done=done
+        )
         self._update_reward_normalizer(rewards)
         behavior_actions = self._transition_behavior_actions(actions)
         next_behavior_actions = self._transition_next_behavior_actions(behavior_actions)
@@ -163,7 +168,8 @@ class MASAC(MADDPG):
             actions=actions,
             rewards=rewards,
             next_observations=next_observations,
-            done=done,
+            done=bool(terminated),
+            truncated=bool(truncated),
             behavior_actions=behavior_actions,
             next_behavior_actions=next_behavior_actions,
             priority_boost=priority_boost,
@@ -209,20 +215,19 @@ class MASAC(MADDPG):
             global_next_actions = torch.cat(next_policy_actions, dim=1)
 
             q_targets = []
+            bootstrap_gamma = self._sampled_bootstrap_discount()
             for agent_idx in range(self.num_agents):
                 q1_next = self.critic_targets[agent_idx](global_next_state, global_next_actions)
                 q2_next = self.critic_targets_2[agent_idx](global_next_state, global_next_actions)
                 min_q_next = torch.minimum(q1_next, q2_next)
                 alpha = self._alpha(agent_idx).detach()
                 soft_value = min_q_next - alpha * next_log_probs[agent_idx]
-                bootstrap_gamma = float(getattr(self, "n_step_gamma", getattr(self, "gamma", 0.99))) ** int(
-                    getattr(self, "n_step_returns", 1) or 1
-                )
                 target = rewards_all[agent_idx] + bootstrap_gamma * soft_value * (1 - dones_all[agent_idx])
                 if self.critic_target_clip_abs > 0.0:
                     target = torch.clamp(target, -self.critic_target_clip_abs, self.critic_target_clip_abs)
                 q_targets.append(target)
 
+        critics_updated = True
         critic_loss_values: List[float] = []
         critic_2_loss_values: List[float] = []
         critic_td_abs_values: List[float] = []
@@ -254,9 +259,12 @@ class MASAC(MADDPG):
                 [*critic_1.parameters(), *critic_2.parameters()],
                 max_norm=1.0,
             )
+            scale_before = self.scaler.get_scale() if self.use_amp else None
             self.scaler.step(optimizer_1)
             self.scaler.step(optimizer_2)
             self.scaler.update()
+            if scale_before is not None and self.scaler.get_scale() < scale_before:
+                critics_updated = False
 
             critic_loss_values.append(float(critic_1_loss.detach().item()))
             critic_2_loss_values.append(float(critic_2_loss.detach().item()))
@@ -266,7 +274,9 @@ class MASAC(MADDPG):
             q1_expected_tensors.append(q1_expected.detach())
             q2_expected_tensors.append(q2_expected.detach())
 
-        actor_update_due = global_learning_step % self.actor_update_interval == 0
+        if critics_updated:
+            self.critic_update_count += 1
+        actor_update_due = critics_updated and self.critic_update_count % self.actor_update_interval == 0
         actor_loss_values: List[float] = []
         actor_log_prob_values: List[float] = []
         alpha_loss_values: List[float] = []
@@ -409,7 +419,7 @@ class MASAC(MADDPG):
         return metrics
 
     def save_checkpoint(self, output_dir: str, step: int) -> str:
-        checkpoint: Dict[str, Any] = {}
+        checkpoint: Dict[str, Any] = {"critic_update_count": self.critic_update_count}
         for agent_idx in range(self.num_agents):
             checkpoint[f"actor_state_dict_{agent_idx}"] = self.actors[agent_idx].state_dict()
             checkpoint[f"actor_target_state_dict_{agent_idx}"] = self.actor_targets[agent_idx].state_dict()
@@ -453,6 +463,7 @@ class MASAC(MADDPG):
         if not checkpoint_file.exists():
             raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_file}")
         checkpoint = torch.load(checkpoint_file, map_location=self.device, weights_only=False)
+        self.critic_update_count = 0 if self.fine_tune else self._checkpoint_critic_updates(checkpoint)
         for agent_idx in range(self.num_agents):
             self.actors[agent_idx].load_state_dict(checkpoint[f"actor_state_dict_{agent_idx}"])
             self.actor_targets[agent_idx].load_state_dict(

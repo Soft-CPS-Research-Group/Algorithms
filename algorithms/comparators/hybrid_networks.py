@@ -5,6 +5,14 @@ from torch import nn
 from torch.distributions import Beta, Categorical
 from torch.nn import functional as F
 
+from algorithms.comparators.hybrid_layout import (
+    ELECTRICAL_BOUNDARIES,
+    GROUP_WIDTH,
+    OUTLOOK_WIDTH,
+    PUBLISHED_FAULTS,
+    READING_WIDTH,
+)
+
 
 def mlp(in_features, width, output):
     return nn.Sequential(
@@ -29,6 +37,76 @@ def padded_encoder(inputs, width):
         nn.LayerNorm(width),
         nn.GELU(),
     )
+
+
+class PaddedSiteEncoder(nn.Module):
+    """Pool present equipment within each site, preserving each port's published limits."""
+
+    def __init__(self, layout, width):
+        super().__init__()
+        self.slots = layout.action_slots
+        self.grid_rows = len(ELECTRICAL_BOUNDARIES)
+        self.limit_rows = self.grid_rows + layout.group_limits
+        self.kinds = [(kind, n) for kind, n in layout.counts.items() if n]
+        site_width = READING_WIDTH * len(layout.spec["site"])
+        pv_width = 1 + READING_WIDTH * len(layout.spec["pv"])
+        port_widths = {
+            kind: GROUP_WIDTH + READING_WIDTH * len(layout.spec[kind]) for kind, _ in self.kinds
+        }
+        # A row ends with the limits matrix, physical envelopes, fault flags and outlook.
+        tail_width = self.grid_rows * 96 * 2 + len(PUBLISHED_FAULTS) + OUTLOOK_WIDTH
+        self.widths = (
+            site_width,
+            pv_width,
+            *(port_widths[k] * n for k, n in self.kinds),
+            self.limit_rows * (5 + self.slots),
+            tail_width,
+        )
+        self.pv = padded_encoder(pv_width, width)
+        self.group = nn.Sequential(nn.Linear(6, width), nn.GELU())
+        self.ports = nn.ModuleDict(
+            {
+                k: padded_encoder(port_widths[k] + self.grid_rows + width, width)
+                for k, _ in self.kinds
+            }
+        )
+        self.site = padded_encoder(site_width + tail_width + self.grid_rows * 5 + width + 1, width)
+
+    def forward(self, rows):
+        common, pv, *ports, limits, tail = rows.split(self.widths, dim=-1)
+        count = len(rows)
+        matrix = limits.reshape(count, self.limit_rows, 5 + self.slots)
+        grid, groups = matrix.split((self.grid_rows, self.limit_rows - self.grid_rows), dim=1)
+        # Group rows can reorder along with a slot permutation. Summing their
+        # embeddings through the incidence matrix keeps each limit with its ports.
+        weights = groups[:, :, 5:]
+        sizes = weights.ne(0).sum(-1, keepdim=True).to(rows.dtype)
+        embedded = self.group(torch.cat((groups[:, :, :5], sizes), dim=-1))
+        shared_limits = weights.transpose(1, 2) @ embedded
+        port_limits = torch.cat((grid[:, :, 5:].transpose(1, 2), shared_limits), dim=-1)
+
+        present = pv[:, :1]
+        pooled = self.pv(pv) * present
+        start = 0
+        for (kind, n), block in zip(self.kinds, ports, strict=True):
+            block = block.reshape(count, n, -1)
+            mask = block[:, :, :1]
+            features = torch.cat((block, port_limits[:, start : start + n]), dim=-1)
+            pooled = pooled + (self.ports[kind](features) * mask).sum(dim=1)
+            present = present + mask.sum(dim=1)
+            start += n
+        return self.site(
+            torch.cat(
+                (
+                    common,
+                    tail,
+                    grid[:, :, :5].flatten(1),
+                    pooled / present.clamp_min(1),
+                    present / (1 + self.slots),
+                ),
+                dim=-1,
+            )
+        )
 
 
 def chosen_bounds(bounds, modes):
@@ -77,7 +155,7 @@ def mixed_distribution(logits, params, mask, bounds, deterministic, given=None):
 class OnPolicyNetwork(nn.Module):
     """Independent local heads, or MAT's causal action decoder over sites."""
 
-    def __init__(self, family, inputs, slots, site_count, settings):
+    def __init__(self, family, inputs, slots, site_count, settings, *, layout=None):
         super().__init__()
         self.family = family
         self.slots = slots
@@ -103,7 +181,12 @@ class OnPolicyNetwork(nn.Module):
             self.value = nn.Linear(width, 1)
         elif family == "PaddedMAPPO":
             self.actor = nn.Sequential(padded_encoder(inputs, width), nn.Linear(width, slots * 9))
-            self.state = padded_encoder(inputs, width)
+            if settings.critic_pooling == "legacy_site":
+                self.state = padded_encoder(inputs, width)
+            else:
+                if layout is None:
+                    raise ValueError("The equipment-pooled critic requires the padded inventory")
+                self.state = PaddedSiteEncoder(layout, width)
             self.value = nn.Linear(width, 1)
         else:
             self.heads = nn.ModuleList(mlp(inputs, width, slots * 9) for _ in range(site_count))

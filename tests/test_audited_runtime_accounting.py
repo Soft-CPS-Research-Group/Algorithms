@@ -1,0 +1,119 @@
+"""Regression cases for evaluation artifacts without a simulator or a trained model."""
+
+import json
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from algorithms.agents.fixed_price_signal_agent import FixedPriceSignalAgent
+from algorithms.pipeline import Pipeline
+from algorithms.runtime.action_audit import _requested_measurement
+from algorithms.runtime.community_episodes import CommunityEpisodeSource
+from algorithms.runtime.evaluation import policy_digest
+from algorithms.runtime.inputs import dataset_digest
+from algorithms.runtime.kpis import write_scorecard
+from algorithms.runtime.loop import RewardStatistics
+from algorithms.runtime.validation_return import _validation_identity
+
+
+def test_requested_power_precedes_charger_minimum():
+    ops = NS(
+        _estimate_non_controllable_base_power=lambda: (9.5, {"L1": 9.5}),
+        _split_power_by_connection=lambda power, phase: {phase: power},
+    )
+    devices = {"EV": {"intent_kw": 1.0, "electrical_request_kw": 0.0, "phase": "L1"}}
+    limits = {"total": {"import_kw": 10.0}, "per_phase": {"L1": {"import_kw": 10.0}}}
+    measured = _requested_measurement(NS(_ops_service=ops), devices, limits, 900)
+    assert measured["exceedance_kwh"] == pytest.approx(0.125)
+
+
+def test_policy_identity_preserves_configuration_and_stage_order():
+    def signal(multiplier):
+        return FixedPriceSignalAgent({"algorithm": {"hyperparameters": {"multiplier": multiplier}}})
+
+    a, b = signal(0.9), signal(1.1)
+    assert policy_digest(a) != policy_digest(b)
+    assert policy_digest(a) == policy_digest(signal(0.9))
+    assert policy_digest(Pipeline([a, b])) != policy_digest(Pipeline([b, a]))
+
+
+def test_online_reward_summary_handles_inventory_changes():
+    stats = RewardStatistics()
+    assert stats.summary()["sum"].size == 0
+    for row in ([1.0, np.nan], [3.0], [2.0, np.nan, -2.0], [0.0, np.nan, 0.0]):
+        stats.observe(row)
+    summary = stats.summary()
+    for key, expected in {
+        "sum": [6.0, 0.0, -2.0],
+        "mean": [1.5, 0.0, -1.0],
+        "min": [0.0, 0.0, -2.0],
+        "max": [3.0, 0.0, 0.0],
+    }.items():
+        np.testing.assert_array_equal(summary[key], expected)
+
+
+def test_calendar_uses_frozen_episode_inputs(tmp_path):
+    runtime = {"job_dir": str(tmp_path)}
+    source = CommunityEpisodeSource(
+        {"runtime": runtime, "training": {"community_episodes": []}}, None
+    )
+    for index in (0, 1):
+        inputs = {
+            "identity_sha256": str(index),
+            "building_order": ["b1"],
+            "files": [{"sha256": str(index), "references": ["simulator.dataset_path"]}],
+            "resolved_schema": {"start_date": "2023-01-01", "timezone": "UTC"},
+        }
+        directory = tmp_path / "community-inputs" / str(index + 1)
+        directory.mkdir(parents=True)
+        (directory / "inputs.json").write_text(json.dumps(inputs))
+        meta = {"calendar_episode": index, "input_identity": str(index)}
+        source._record_inputs(index, meta)
+    ctrl = NS(
+        config={"runtime": runtime, "simulator": {}},
+        evaluated_policy={"window": [0, 1]},
+        community_episode=NS(index=index, metadata=meta),
+        _episode_execution_history=[{"tracker_episode": 0}],
+    )
+    result = _validation_identity(ctrl, 1, 900)
+    assert result["dataset_sha256"] == dataset_digest(inputs)
+    assert result["civil_end_exclusive"] == "2023-01-01T00:15:00+00:00"
+
+
+def test_weekly_scorecard_excludes_prefix_and_follow_up(tmp_path):
+    paths = {k: tmp_path / k for k in ("results_dir", "simulation_data_dir")}
+    for path in paths.values():
+        path.mkdir()
+    paths["job_dir"] = tmp_path
+    (paths["simulation_data_dir"] / "exported_kpis.csv").write_text(
+        "KPI,District\ndistrict_cost_eur,99999\n"
+    )
+    report = {
+        "schema": "comparison-week-v2",
+        "controller": "MILP",
+        "start_time_step": 96,
+        "scored_steps": 672,
+        "continuation_steps": 96,
+        "billed_eur": 25.0,
+        "adjusted_eur": 27.0,
+        "equal_service_billed_eur": None,
+        "equal_service_adjusted_eur": None,
+    }
+    (paths["results_dir"] / "comparison-week.json").write_text(json.dumps(report))
+    context = NS(
+        paths=paths,
+        config={
+            "simulator": {"export": {"include_business_as_usual": False}},
+            "evaluation": {"comparison_week": {"start_time_step": 96}},
+            "pipeline": [{"algorithm": "MILP"}],
+        },
+    )
+    data = write_scorecard(context, NS(evaluated_policy={"window": [96, 864]}))
+    assert data["eligible_for_scorecard"]
+    assert data["scoring_window"] == {"start_step": 96, "end_step_exclusive": 768}
+    assert [row["value"] for row in data["metrics"]] == [25.0, 27.0, None, None]
+    assert data["sources"][0]["path"].endswith("comparison-week.json")
+    from scripts.collect_remote_results import _community_cost_value, _runtime_kpi_matrix
+
+    assert _community_cost_value(_runtime_kpi_matrix(data)) == 25.0

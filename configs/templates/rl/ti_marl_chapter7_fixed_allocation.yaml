@@ -1,0 +1,77 @@
+# Development recipe. Use the eligible schemas and calendar for campaign training.
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: TI-MARL Chapter 7
+  run_name: V5-Choice-Critic fixed charging allocation
+job:
+  profile: train
+tracking:
+  action_audit:
+    typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
+    simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+  mlflow_enabled: false
+simulator:
+  dataset_name: core_30
+  dataset_path: ./datasets/rec_pt_2023_core_30_v2/evaluation/core_30_normal.json
+  interface: entity
+  topology_mode: static
+  central_agent: false
+  random_seed: 22
+  building_ids:
+  - Member_025
+  reward_function: RewardFunction
+  community_market:
+    enabled: true
+    local_price_ratio_to_grid_import: 0.8
+    grid_export_price: 0
+  simulation_start_time_step: 0
+  simulation_end_time_step: 672
+  episode_time_steps: 673
+  export:
+    profile: final
+    mode: end
+    include_business_as_usual: false
+training:
+  episodes: 1
+  seed: 22
+  steps_between_training_updates: 1
+  determinism: strict
+checkpointing:
+  checkpoint_on_episode_end: true
+  save_final: true
+evaluation:
+  episodes: 1
+pipeline:
+- algorithm: TIMARL
+  count: 1
+  hyperparameters:
+    typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
+    simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+    method_variant: V5-Choice-Critic
+    operating_reward: thesis_common_reward_v1
+    reserve_programmes_in_certified_window: true
+    actor:
+      d_model: 128
+      attention_heads: 4
+      relation_layers: 2
+    rollout_steps: 256
+    minibatch_steps: 32
+    ppo_epochs: 4
+    learning_rate: 0.0003
+    entropy_coeff: 0.01
+    gamma: 0.99
+    discount_timebase_seconds: 3600
+    target_kl: 0.03
+    critic_loss: mse
+    fixed_allocation_modes:
+      Member_025:battery_1: IDLE
+      Member_025:charger_1: IDLE
+      Member_025:charger_2: CHARGE_EV
+      Member_025:charger_3: CHARGE_EV
+      Member_025:charger_4: IDLE
+outputs:
+  model_artifacts: both
+bundle:
+  require_deployable: false

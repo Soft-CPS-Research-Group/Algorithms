@@ -379,10 +379,10 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
             config=config,
             job_id=job_id,
             progress_path=str(path_info["progress_path"]),
+            **({"community_episode": initial_community} if initial_community is not None else {}),
         )
         if initial_community is not None:
             wrapper.community_episode_source = community_source
-            wrapper.community_episode = initial_community
 
         # Populate derived dimensions required by neural agents.
         set_default_config(

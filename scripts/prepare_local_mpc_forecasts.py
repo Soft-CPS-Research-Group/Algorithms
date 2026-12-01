@@ -244,7 +244,7 @@ def prepare(
                 and sunshine["interval_seconds"] == 900
             ):
                 raise ValueError(f"Irradiance forecast was unavailable or misaligned for {site}")
-            load, pv = histories[site].forecast(
+            load, pv, expected_arrivals = histories[site].forecast_components(
                 prefix + seconds // 900,
                 candidate,
                 irradiance=sunshine["irradiance"] if sunshine else None,
@@ -256,6 +256,8 @@ def prepare(
                 mpc_candidate=candidate,
                 mpc_calendar_origin_utc=origin.isoformat(),
             )
+            if expected_arrivals is not None:
+                record["expected_arrivals_kw"] = public_vector(expected_arrivals)
             # The protocol fixes both MPC contrasts to the same site margins
             # as the reservation constructor. Changing the point forecaster
             # must not recalibrate its safety reserve on validation or test.

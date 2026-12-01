@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
-from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -14,15 +12,30 @@ from typing import Mapping
 import numpy as np
 
 from algorithms.ti_marl.contracts.models import InterfaceSnapshot
+from algorithms.ti_marl.runtime.issued_forecasts import (
+    BLOCK_SECONDS,
+    CHANNELS,
+    HORIZON,
+    DeliveryWindow,
+    JoinedForecast,
+    LiveForecasts,
+    project_single,
+)
+from algorithms.ti_marl.runtime.issued_forecasts import (
+    IssuedForecastArchive as IssuedForecastArchive,
+)
 from algorithms.ti_marl.runtime.passive_export import PassiveExportFeedback
 from algorithms.ti_marl.runtime.programme_envelope import ProgrammeMeterEnvelope
 
-BLOCK_SECONDS = 900
-HORIZON = 96
-CHANNELS = ("price_eur_per_kwh", "non_shiftable_kw", "solar_kw")
 # Quality of each forecast value, supplied to both policies.
 MISSING, ESTIMATED, PUBLISHED, PERSISTENCE = 0, 1, 2, 3
 _NATIVE_POINT = re.compile(r"forecast_(price|pv)_next_(\d+)(m|h)(?:_kw)?$")
+
+
+def causal_native_forecast(signal, config):
+    if signal == "price":
+        return config.get("price_source") in {"publication_aware_day_ahead_market_input", "daily_persistence"}
+    return config.get("load_pv_method") == "daily_persistence"
 
 
 @dataclass(frozen=True)
@@ -44,6 +57,15 @@ class SiteOutlook:
     passive_export_error_kw: tuple[float | None, ...] = ()
     historical_export_upper_kw: tuple[float | None, ...] = ()
     programme_meter_bounds: tuple[tuple[float, ...], ...] = ()
+    policy_values: tuple[tuple[float, ...], ...] | None = None
+    policy_quality: tuple[tuple[int, ...], ...] | None = None
+    # Slot IDs are one-based indexes of (issue, receipt, source cadence).
+    # Zero denotes a native fallback or an unavailable delivery.
+    delivery_timings: tuple[tuple[float, float, float], ...] = ()
+    delivery_source_ids: tuple[tuple[int, ...], ...] = ()
+    # Independent demand/PV extrema within each delivery quarter (kW).
+    physical_min_kw: tuple[tuple[float, ...], ...] = ()
+    physical_max_kw: tuple[tuple[float, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -53,6 +75,17 @@ class OperatingSnapshot(InterfaceSnapshot):
     measured_peak_kw: float | None = None
     clock_seconds: float = 0.0
     reservation_envelopes: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
+    incentives_by_site: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
+    # Native decision-time passive power, including already running programmes.
+    # None denotes an input without the separate settled and decision clocks.
+    decision_background_kw: Mapping[str, Mapping[str, float]] | None = None
+
+
+def policy_forecast_series(curve):
+    """Return the values and quality admitted to policy inputs."""
+    values = getattr(curve, "policy_values", None)
+    quality = getattr(curve, "policy_quality", None)
+    return curve.values if values is None else values, curve.quality if quality is None else quality
 
 
 def samples_for(snapshot, site):
@@ -95,57 +128,30 @@ def physical_envelope_features(snapshot, site):
     return rows.ravel()
 
 
-class IssuedForecastArchive:
-    """Replay only deliveries received by the simulated decision time."""
+def forecast_source_parts(snapshot, site, *, policy_only):
+    for part in snapshot.parts_for(site):
+        if (part.owner_agent_id != site or part.use in {"trace_only", "excluded"}
+                or (policy_only and not part.policy_input)):
+            continue
+        native = _NATIVE_POINT.fullmatch(part.observation_id)
+        tariff = part.observation_id == "electricity_pricing" or (native is not None and native[1] == "price")
+        if part.scope == "community" and part.sensor_type == "community_aggregate_service" and tariff:
+            yield part
+        elif part.scope == "local" and part.sensor_type == "building_meter" and part.source_entity_id == site and (
+            tariff or native is not None or part.observation_id in {"non_shiftable_load", "pv_power_kw"}
+        ):
+            yield part
 
-    def __init__(self, path):
-        self.path = Path(path)
-        self.latest = {}
-        pending = {}
-        # Index delivery order once. Keep only the currently visible curves
-        # in memory, including when replaying a full year across many sites.
-        with self.path.open("rb") as source:
-            offset = 0
-            for line_number, line in enumerate(source, 1):
-                if line.strip():
-                    record = json.loads(line)
-                    issue = float(record["issued_at_seconds"])
-                    receipt = float(record["received_at_seconds"])
-                    if not (math.isfinite(issue) and math.isfinite(receipt) and receipt >= issue):
-                        raise ValueError(f"Invalid forecast timestamps on line {line_number}")
-                    pending.setdefault(record["site"], []).append((receipt, issue, offset))
-                offset += len(line)
-        self.timelines = {}
-        for site, records in pending.items():
-            times, offsets = [], []
-            newest_issue = -math.inf
-            for receipt, issue, offset in sorted(records):
-                if issue >= newest_issue:
-                    newest_issue = issue
-                    times.append(receipt)
-                    offsets.append(offset)
-            self.timelines[site] = (times, offsets)
 
-    def at(self, now):
-        result = {}
-        reads = []
-        for site, (times, offsets) in self.timelines.items():
-            index = bisect_right(times, now) - 1
-            if index < 0:
-                continue
-            offset = offsets[index]
-            cached = self.latest.get(site)
-            if cached is not None and cached[0] == offset:
-                result[site] = cached[1]
-            else:
-                reads.append((offset, site))
-        if reads:
-            with self.path.open("rb") as source:
-                for offset, site in sorted(reads):
-                    source.seek(offset)
-                    result[site] = json.loads(source.readline())
-                    self.latest[site] = (offset, result[site])
-        return result
+def forecast_source_slot(name, now):
+    current = ("electricity_pricing", "non_shiftable_load", "pv_power_kw")
+    if name in current:
+        return current.index(name), -1
+    match = _NATIVE_POINT.fullmatch(name)
+    if match is not None:
+        delay = int(match[2]) * (60 if match[3] == "m" else 3600)
+        slot = math.floor((now + delay) / BLOCK_SECONDS) - math.floor(now / BLOCK_SECONDS)
+        return (0 if match[1] == "price" else 2), slot
 
 
 def attach_issued_forecasts(current, configured_path, metadata):
@@ -166,7 +172,12 @@ class ForecastInputs:
     forecast_load includes deferrable programmes and is not a substitute.
     """
 
-    def __init__(self, step_seconds: float, *, metered_export_reserve=False, frozen_calibration=False):
+    def __init__(
+        self, step_seconds: float, *, metered_export_reserve=False, adaptive_reservation_error=None,
+        frozen_calibration=False,
+    ):
+        from algorithms.ti_marl.runtime.forecast_disturbances import ForecastDisturbances
+
         if not math.isfinite(step_seconds) or step_seconds <= 0:
             raise ValueError("step_seconds must be positive")
         self.step_seconds = step_seconds
@@ -174,7 +185,11 @@ class ForecastInputs:
         self.calibration_cutoff = None
         self.issued_margins = {}
         self.history = {}
+        self.policy_history = {}
         self.feedback = defaultdict(PhysicalForecastFeedback)
+        self.adaptive_reservation_error = not frozen_calibration and (
+            metered_export_reserve if adaptive_reservation_error is None else adaptive_reservation_error
+        )
         self.export_feedback = (
             defaultdict(PassiveExportFeedback)
             if metered_export_reserve and step_seconds == BLOCK_SECONDS
@@ -183,9 +198,43 @@ class ForecastInputs:
         self.historical_export_feedback = {}
         self.programme_feedback = defaultdict(ProgrammeMeterEnvelope)
         self.last_timestamp = None
+        self.disturbances = ForecastDisturbances()
+        self.live = LiveForecasts()
+
+    def _causal_points(self, site, obs, origins, history, block, now, new_instant):
+        size = HORIZON + int(now % BLOCK_SECONDS != 0)
+        current_bin = history.setdefault(block, {})
+        load = obs.get("non_shiftable_load")
+        load_kw = None if load is None else load * 3600 / self.step_seconds
+        if new_instant and load_kw is not None:
+            total, count = current_bin.get(site, (0.0, 0))
+            current_bin[site] = (total + load_kw, count + 1)
+        values = np.zeros((3, size))
+        quality = np.zeros((3, size), dtype=np.int8)
+        for channel, current in enumerate(
+            (obs.get("electricity_pricing"), load_kw, obs.get("pv_power_kw"))
+        ):
+            if current is not None:
+                values[channel].fill(current)
+                quality[channel].fill(PERSISTENCE)
+        for slot in range(1, size):
+            historical = history.get(block + slot - HORIZON, {}).get(site)
+            if historical and slot < HORIZON:
+                values[1, slot] = historical[0] / historical[1]
+                quality[1, slot] = ESTIMATED
+        native = {}
+        for name, point in obs.items():
+            location = forecast_source_slot(name, now)
+            if location is not None and 0 <= location[1] < size:
+                channel, slot = location
+                values[channel, slot] = point
+                quality[channel, slot] = ESTIMATED
+                native[channel, slot] = origins[name]
+        return values, quality, native
 
     def snapshot(
-        self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0
+        self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0,
+        forecast_disturbances=None,
     ) -> OperatingSnapshot:
         block = math.floor(now / BLOCK_SECONDS)
         if self.calibration_cutoff is None:
@@ -194,78 +243,101 @@ class ForecastInputs:
             raise ValueError("Forecast clock went backwards within an episode")
         new_instant = now != self.last_timestamp
         self.last_timestamp = now
-        if block - HORIZON - 1 in self.history:
-            del self.history[block - HORIZON - 1]
-        # Following a gap, drop any other expired measurements.
-        if len(self.history) > HORIZON + 1:
-            self.history = {b: h for b, h in self.history.items() if b >= block - HORIZON}
-        current_bin = self.history.setdefault(block, {})
+        disturbances = forecast_disturbances or {}
+        self.disturbances.begin(disturbances)
         # A sub-quarter-hour decision sees two partial delivery blocks at the
         # edges of its rolling day. Keep both of them for the physical solver.
-        slot_count = HORIZON + int(now % BLOCK_SECONDS != 0)
+        for history in (self.history, self.policy_history):
+            for expired in tuple(b for b in history if b < block - HORIZON):
+                del history[expired]
         outlooks = []
         for site in base.agent_ids:
-            obs = samples_for(base, site)
-            load = obs.get("non_shiftable_load")
-            load_kw = None if load is None else load * 3600 / self.step_seconds
-            if new_instant and load_kw is not None:
-                total, count = current_bin.get(site, (0.0, 0))
-                current_bin[site] = (total + load_kw, count + 1)
-            values = np.zeros((3, slot_count))
-            quality = np.zeros((3, slot_count), dtype=np.int8)
-            for channel, current in enumerate(
-                (obs.get("electricity_pricing"), load_kw, obs.get("pv_power_kw"))
-            ):
-                if current is not None:
-                    values[channel].fill(current)
-                    quality[channel].fill(PERSISTENCE)
-            for slot in range(slot_count):
-                historical = self.history.get(block + slot - HORIZON, {}).get(site)
-                if historical and slot and block + slot - HORIZON < block:
-                    values[1, slot] = historical[0] / historical[1]
-                    quality[1, slot] = ESTIMATED
-            for name, point in obs.items():
-                match = _NATIVE_POINT.fullmatch(name)
-                if match is None:
-                    continue
-                seconds = int(match[2]) * (60 if match[3] == "m" else 3600)
-                slot = math.floor((now + seconds) / BLOCK_SECONDS) - block
-                if 0 <= slot < slot_count:
-                    channel = 0 if match[1] == "price" else 2
-                    values[channel, slot] = point
-                    quality[channel, slot] = ESTIMATED
+            sources = forecast_source_parts(base, site, policy_only=False)
+            observed, admitted = {}, {}
+            origins, admitted_origins = {}, {}
+            for part in sources:
+                if part.valid and len(part.values) == 1 and math.isfinite(part.values[0]):
+                    observed[part.observation_id] = float(part.values[0])
+                    origin = (
+                        "district" if part.scope == "community" else "building",
+                        part.source_entity_id, part.source_feature or part.observation_id,
+                    )
+                    origins[part.observation_id] = origin
+                    if part.policy_input:
+                        admitted[part.observation_id] = float(part.values[0])
+                        admitted_origins[part.observation_id] = origin
+            values, quality, native = self._causal_points(
+                site, observed, origins, self.history, block, now, new_instant,
+            )
+            policy_values, policy_quality, policy_native = self._causal_points(
+                site, admitted, admitted_origins, self.policy_history, block, now, new_instant,
+            )
             record = issued.get(site)
-            issue = receipt = error = None
+            minimum = maximum = None
+            issue = receipt = error = prepared_margin = None
+            timings, source_ids = (), None
             if record is not None:
-                self._overlay(record, now, block, values, quality)
+                if record.get("site", site) != site:
+                    raise ValueError(f"Forecast delivery for {site} identifies a different site")
+                record = project_single(record, now)
+                timings, source_ids = self._overlay(
+                    record, now, block, (values, quality, native), (policy_values, policy_quality, policy_native)
+                )
+                if isinstance(record, JoinedForecast) and record.minimum is not None:
+                    minimum = np.where(np.isfinite(record.minimum), record.minimum, values)
+                    maximum = np.where(np.isfinite(record.maximum), record.maximum, values)
                 if float(record["received_at_seconds"]) <= now:
-                    issue = float(record["issued_at_seconds"])
-                    receipt = float(record["received_at_seconds"])
-                    if "calibration_error_kw" in record:
-                        error = tuple(float(v) for v in record["calibration_error_kw"])
-                        stop = float(record["calibration_end_seconds"])
-                        if not (
-                            len(error) == 2
-                            and all(math.isfinite(v) and v >= 0 for v in error)
-                            and math.isfinite(stop)
-                            and stop <= issue
-                        ):
-                            raise ValueError("Invalid or non-causal reservation calibration")
+                    error = self._issued_calibration(record)
+                    if self.frozen_calibration:
+                        prepared_margin = self._issued_calibration(record, cutoff=self.calibration_cutoff)
+                    if isinstance(record, JoinedForecast):
+                        # Auxiliary paired-meter certificates require one fresh
+                        # original delivery. Joined curves have no such claim.
+                        record = record.primary
+            if disturbances:
+                # The same monotone event applies to both endpoints. Keep
+                # their stuck histories even across a source-cadence switch.
+                if minimum is None:
+                    minimum, maximum = values.copy(), values.copy()
+                for label, series in (("minimum", minimum), ("maximum", maximum)):
+                    self.disturbances.apply(
+                        disturbances, site, now, self.step_seconds, (series, quality.copy()), native, policy=label,
+                    )
+                self.disturbances.apply(
+                    disturbances, site, now, self.step_seconds, (values, quality), native, policy=False,
+                )
+                self.disturbances.apply(
+                    disturbances, site, now, self.step_seconds, (policy_values, policy_quality),
+                    policy_native, policy=True,
+                )
+            if source_ids is not None:
+                source_ids[policy_quality == MISSING] = 0
+                visible = np.unique(source_ids)
+                visible = visible[visible != 0]
+                if len(visible) != len(timings):
+                    remap = np.zeros(len(timings) + 1, dtype=int)
+                    remap[visible] = np.arange(1, len(visible) + 1)
+                    source_ids = remap[source_ids]
+                    timings = tuple(timings[i - 1] for i in visible)
+                if timings:
+                    issue, receipt, _ = max(timings)
             if error_kw is not None:
                 if self.export_feedback is not None and error is not None:
                     error = tuple(max(error_kw, e) for e in error)
                 else:
                     error = (error_kw, error_kw)
             if self.frozen_calibration:
-                calibrated = record is not None and "calibration_error_kw" in record
-                if calibrated and receipt is not None and stop <= self.calibration_cutoff:
-                    prepared = tuple(map(float, record["calibration_error_kw"]))
-                    if site in self.issued_margins and self.issued_margins[site] != prepared:
+                if prepared_margin is not None:
+                    if site in self.issued_margins and self.issued_margins[site] != prepared_margin:
                         raise ValueError(f"{site}: inconsistent frozen calibration for one episode")
-                    self.issued_margins[site] = prepared
+                    self.issued_margins[site] = prepared_margin
                 error = self.issued_margins.get(site)
                 if error_kw is not None:
                     error = tuple(max(error_kw, v) for v in (error or (0.0, 0.0)))
+            elif not self.adaptive_reservation_error:
+                if error is not None:
+                    self.issued_margins.setdefault(site, error)
+                error = self.issued_margins.get(site)
             feedback = self.feedback[site]
             # Only a fresh local meter can validate the forecast. The
             # policy can still consume stale estimates with a quality flag.
@@ -274,6 +346,7 @@ class ForecastInputs:
                 for p in base.parts_for(site)
                 if p.owner_agent_id == site
                 and p.sensor_id == "self"
+                and p.use != "trace_only"
                 and p.observation_id in {"non_shiftable_load", "pv_power_kw"}
                 and p.valid
                 and not p.estimated
@@ -299,6 +372,7 @@ class ForecastInputs:
             if not self.frozen_calibration and self.export_feedback is not None and now == block * BLOCK_SECONDS:
                 paired = self.export_feedback[site]
                 eligible = self._paired_slots(record, now, paired.LEADS)
+                eligible &= (quality[1, paired.LEADS] != MISSING) & (quality[2, paired.LEADS] != MISSING)
                 if (
                     record is not None
                     and "programme_meter_envelope" in record
@@ -344,7 +418,7 @@ class ForecastInputs:
                     tuple(map(tuple, quality.tolist())),
                     issue,
                     receipt,
-                    error if self.frozen_calibration else feedback.effective_margin(error),
+                    feedback.effective_margin(error) if self.adaptive_reservation_error else error,
                     feedback.residual_block,
                     feedback.residual_as_of,
                     feedback.residual,
@@ -352,10 +426,40 @@ class ForecastInputs:
                     export_errors,
                     historical_upper,
                     programme_bounds,
+                    policy_values=tuple(map(tuple, policy_values.tolist())),
+                    policy_quality=tuple(map(tuple, policy_quality.tolist())),
+                    physical_min_kw=tuple(map(tuple, minimum[1:].tolist())) if minimum is not None else (),
+                    physical_max_kw=tuple(map(tuple, maximum[1:].tolist())) if maximum is not None else (),
+                    delivery_timings=timings,
+                    delivery_source_ids=tuple(map(tuple, source_ids.tolist())) if source_ids is not None else (),
                 )
             )
         attrs = {f.name: getattr(base, f.name) for f in fields(InterfaceSnapshot)}
         return OperatingSnapshot(**attrs, outlooks=tuple(outlooks), clock_seconds=now)
+
+    @staticmethod
+    def _issued_calibration(record, *, cutoff=None):
+        def read(row):
+            if "calibration_error_kw" not in row:
+                return None
+            error = tuple(float(v) for v in row["calibration_error_kw"])
+            stop = float(row["calibration_end_seconds"])
+            if not (len(error) == 2 and all(math.isfinite(v) and v >= 0 for v in error)
+                    and math.isfinite(stop) and stop <= row["issued_at_seconds"]):
+                raise ValueError("Invalid or non-causal reservation calibration")
+            return error if cutoff is None or stop <= cutoff else None
+
+        if not isinstance(record, JoinedForecast):
+            return read(record)
+        margins = []
+        for channel in (1, 2):
+            used = record.calibration_sources[channel]
+            sources = [record.contributors[i - 1] for i in used] or [record.primary]
+            errors = [read(row) for row in sources]
+            if any(error is None for error in errors):
+                return None
+            margins.append(max(error[channel - 1] for error in errors))
+        return tuple(margins)
 
     @staticmethod
     def _historical_export(record, now, eligible):
@@ -399,41 +503,41 @@ class ForecastInputs:
         )
 
     @staticmethod
-    def _overlay(record, now, block, values, quality):
-        """Times are in seconds on the episode's declared physical clock."""
-        if not isinstance(record, Mapping):
-            raise ValueError("Expected a forecast record for each supplied site")
-        issue, receipt, start, period = (
-            float(record[key])
-            for key in (
-                "issued_at_seconds",
-                "received_at_seconds",
-                "valid_from_seconds",
-                "interval_seconds",
-            )
-        )
-        if (
-            not all(map(math.isfinite, (issue, receipt, start, period)))
-            or period <= 0
-            or receipt < issue
-        ):
-            raise ValueError("Invalid forecast interval or publication timestamps")
-        if receipt > now:
-            return
+    def _overlay(record, now, block, physical, policy):
+        """Install the same issued data in both views before applying disturbances."""
+        window = DeliveryWindow.from_record(record)
+        if window.receipt > now:
+            return (), None
+        size = physical[0].shape[1]
+        source_ids = np.zeros((len(CHANNELS), size), dtype=np.int32)
+        joined = isinstance(record, JoinedForecast)
+        timings = record.timings if joined else ((window.issue, window.receipt, window.period),)
+        if joined and record.partial is not None:
+            # Partial coverage cannot supply a whole delivery's energy or
+            # certify its electrical peaks, even when persistence is available.
+            for values, quality, native in (physical, policy):
+                values[record.partial] = 0
+                quality[record.partial] = MISSING
+                for location in zip(*np.nonzero(record.partial)):
+                    native.pop(location, None)
+        published = record.get("published_price", ())
         for channel, key in enumerate(CHANNELS):
             series = record.get(key, ())
-            published = record.get("published_price", ())
-            for slot in range(values.shape[1]):
+            for slot in range(size):
                 target = max(now, (block + slot) * BLOCK_SECONDS)
-                index = math.floor((target - start) / period)
+                index = math.floor((target - window.start) / window.period)
                 if index < 0 or index >= len(series) or series[index] is None:
                     continue
                 number = float(series[index])
                 if not math.isfinite(number) or (channel and number < 0):
                     raise ValueError(f"Invalid forecast for {key}")
-                values[channel, slot] = number
                 firm = channel == 0 and index < len(published) and published[index] is True
-                quality[channel, slot] = PUBLISHED if firm else ESTIMATED
+                for values, quality, native in (physical, policy):
+                    values[channel, slot] = number
+                    quality[channel, slot] = PUBLISHED if firm else ESTIMATED
+                    native.pop((channel, slot), None)
+                source_ids[channel, slot] = record.source_ids[channel, index] if joined else 1
+        return timings, source_ids
 
 
 class PhysicalForecastFeedback:
@@ -512,8 +616,9 @@ class PhysicalForecastFeedback:
 def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=False):
     """Bounds conditional on the declared net-load error and equipment ratings.
 
-    A configured scalar bounds each channel separately. Without calibration
-    we leave future limits unknown. On a
+    A configured scalar bounds each channel separately. A missing solar
+    forecast uses the declared or metered installed generation rating for
+    export and contributes no guaranteed generation to import. On a
     phase with unknown baseload distribution, assign all demand (or all PV for
     export) to this phase, and credit no offset from the opposite flow.
     """
@@ -521,6 +626,12 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
 
     curves = {curve.site: curve for curve in snapshot.outlooks}
     meters = {site: _parts_by_sensor(snapshot, site).get("self", {}) for site in curves}
+    installed = {}
+    for part in snapshot.observation_parts:
+        if (part.sensor_type == "pv_monitor" and part.observation_id == "installed_power_kw"
+                and part.valid and part.unit == "kW" and len(part.values) == 1
+                and math.isfinite(part.values[0]) and part.values[0] >= 0):
+            installed.setdefault(part.owner_agent_id, []).append(part.values[0])
     result = {}
     for constraint in snapshot.constraints:
         site = constraint.owner_agent_id
@@ -529,12 +640,7 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
         margin = curve.calibration_error_kw
         if error_kw is not None and not frozen_calibration:
             floor = margin or (error_kw, error_kw)
-            margin = tuple(
-                max(error_kw, old, observed)
-                for old, observed in zip(floor, curve.max_abs_residual_kw)
-            )
-        if margin is None:
-            continue
+            margin = tuple(max(error_kw, old) for old in floor)
         phase = re.search(r"_phase_(L[123])_", constraint.constraint_id)
         export = constraint.constraint_type.startswith("export")
         if constraint.constraint_type not in {
@@ -559,21 +665,43 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
             rating = live_rating_kw(meters[site], rating, export=export, phase=phase[1] if phase else None)
         if rating is None:
             continue
+        rated_pv = spec.get("pv_generation", {}).get("max")
+        if rated_pv is not None and (not math.isfinite(rated_pv) or rated_pv < 0):
+            raise ValueError(f"{site}: invalid installed PV rating")
+        observed_pv = installed.get(site)
+        if observed_pv:
+            rated_pv = max(rated_pv or 0.0, math.fsum(observed_pv))
+        rated_load = spec.get("non_controllable_demand", {}).get("max")
+        if rated_load is not None and (not math.isfinite(rated_load) or rated_load < 0):
+            raise ValueError(f"{site}: invalid non-controllable demand limit")
         bounds = []
         for load, pv, lq, pq in zip(
             curve.values[1], curve.values[2], curve.quality[1], curve.quality[2]
         ):
+            # A corrupted forecast may be negative. It cannot certify negative
+            # passive demand or PV when calculating electrical headroom.
+            load, pv = max(0.0, load), max(0.0, pv)
+            lead = len(bounds)
+            low = getattr(curve, "physical_min_kw", ())
+            high = getattr(curve, "physical_max_kw", ())
+            load_min, pv_min = (max(0.0, row[lead]) for row in low) if low else (load, pv)
+            load_max, pv_max = (max(0.0, row[lead]) for row in high) if high else (load, pv)
+            # Meter envelopes calibrated on quarter means cannot reduce an
+            # observed within-quarter peak.
+            constant = load_min == load_max and pv_min == pv_max
             # Flat extrapolations are useful policy inputs but cannot silently
             # become a calibrated lower bound on demand or future solar.
-            if lq in (MISSING, PERSISTENCE) and not export:
+            load_calibrated = margin is not None and lq not in (MISSING, PERSISTENCE)
+            pv_calibrated = margin is not None and pq not in (MISSING, PERSISTENCE)
+            if not export and not load_calibrated and rated_load is None:
                 break
-            if pq in (MISSING, PERSISTENCE) and export:
+            if export and not pv_calibrated and rated_pv is None:
                 break
             # Independent physical envelopes cannot cross zero. Split passive
             # demand and PV by their declared electrical connection if available.
-            load_lo = max(0.0, load - margin[0]) if lq not in (MISSING, PERSISTENCE) else 0.0
-            pv_lo = max(0.0, pv - margin[1]) if pq not in (MISSING, PERSISTENCE) else 0.0
-            load_hi, pv_hi = load + margin[0], pv + margin[1]
+            load_lo = max(0.0, load_min - margin[0]) if load_calibrated else 0.0
+            pv_lo = max(0.0, pv_min - margin[1]) if pv_calibrated else 0.0
+            pv_hi = pv_max + margin[1] if pv_calibrated else rated_pv
             share = 1.0
             if phase:
                 weights = spec.get("background_phase_weights", {})
@@ -581,7 +709,7 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
             if export:
                 background = pv_hi if share is None else share * (pv_hi - load_lo)
                 lead = len(bounds)
-                if share is not None and 1 <= lead <= len(curve.passive_export_error_kw):
+                if constant and pv_calibrated and load_calibrated and share is not None and 1 <= lead <= len(curve.passive_export_error_kw):
                     paired = curve.passive_export_error_kw[lead - 1]
                     if paired is not None and lq == pq == ESTIMATED and background > rating:
                         # If only the independent extremes imply overload, a measured
@@ -595,10 +723,12 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
                         if share * upper <= rating:
                             background = float(rating)
             else:
+                load_hi = load_max + margin[0] if load_calibrated else rated_load
                 background = load_hi if share is None else share * (load_hi - pv_lo)
             lead = len(bounds)
             if (
-                curve.programme_meter_bounds
+                curve.programme_meter_bounds and constant
+                and pv_calibrated and load_calibrated
                 and share is not None
                 and lq == pq == ESTIMATED
                 and 0 < lead <= len(curve.programme_meter_bounds[int(export)])

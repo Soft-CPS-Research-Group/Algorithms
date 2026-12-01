@@ -42,6 +42,82 @@ def test_two_chargers_and_washer_running_example():
     assert site.diagnostics["verified"]
 
 
+def test_softcps_reservation_uses_the_decision_interval_for_site_and_phase(tmp_path):
+    from types import SimpleNamespace
+
+    from algorithms.runtime.simulator import SimulatorAdapter
+    from algorithms.ti_marl.contracts.enums import HealthState
+    from algorithms.ti_marl.contracts.models import (
+        ActionDecision,
+        LocalActionBundle,
+        LocalConstraint,
+    )
+    from algorithms.ti_marl.operational import OperatingControl
+    from algorithms.ti_marl.runtime.forecasts import ForecastInputs
+    from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs
+    from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
+    from algorithms.ti_marl.runtime.reservation_solver import (
+        ReservationInfeasible,
+        ReservationUnavailable,
+    )
+    from tests.test_ti_marl_prefix import storage_site
+
+    agent, base = storage_site(tmp_path)
+    site, = base.agent_ids
+    battery = base.groups_for(site)[0]
+    template = base.observation_parts[0]
+    meters = [
+        replace(template, part_id=name, source_entity_id=site, sensor_id="self", sensor_type="building_meter",
+                observation_id=name, values=(value,))
+        for name, value in (("net_power_kw", 2.0), ("charging_phase_L1_power_kw", 2.0), ("non_shiftable_load", 2.0))
+    ]
+    constraints = tuple(
+        LocalConstraint(f"{site}:{name}", site, kind, upper_bound=8.0, nameplate_kw=10.0,
+                        member_group_ids=(battery.group_id,))
+        for name, kind in (
+            ("charging_headroom_kw", "charging_headroom_kw"),
+            ("charging_phase_L1_headroom_kw", "charging_phase_headroom_kw"),
+        )
+    )
+    base = replace(base, time_step=1, action_groups=(battery,), constraints=constraints,
+                   observation_parts=(*base.observation_parts, *meters))
+    payload = {"meta": {"spec_version": "entity_v1", "time_step": 1, "endogenous_time_step": 0}}
+    building = SimpleNamespace(
+        name=site, electrical_service_enabled=True, time_step=1,
+        _ops_service=SimpleNamespace(_estimate_non_controllable_base_power=lambda: (8.0, {"L1": 8.0})),
+    )
+    wrapper = SimulatorAdapter(SimpleNamespace(buildings=[building], reset=lambda: (payload, {})))
+    raw, info = wrapper.reset()
+    controller = SimpleNamespace(forecasts=ForecastInputs(900), compiler=agent.compiler, archive=None, reservation_error=None)
+    snapshot = OperatingControl._prepare_outlook(controller, base, raw, info)
+    inputs = read_site_inputs(snapshot, site, 900, 0.05)
+    assert {limit.scope: limit.current_kw for limit in inputs.limits} == {"site": 2.0, "phase": 2.0}
+    domain = SiteReservation(inputs)
+    with pytest.raises(ReservationInfeasible):
+        domain.check_request({battery.group_id: ("CHARGE_STATIONARY", 4.5)})
+    domain = SiteReservation(inputs)
+    domain.check_request({battery.group_id: ("CHARGE_STATIONARY", 2.0)})
+    assert domain.diagnostics["verified"]
+    assert snapshot.constraints == constraints
+    bundle = LocalActionBundle(site, (ActionDecision(battery.group_id, "CHARGE_STATIONARY", 0.9, 0),))
+    declared = {"grid_import": {"max": 10.0}}
+    assert prelimit_exceedance_kwh(snapshot, bundle, step_seconds=900, declared=declared) == pytest.approx(0.625)
+    stale = replace(snapshot, observation_parts=(*base.observation_parts[:-1], replace(meters[-1], health=HealthState.STALE)))
+    wrong_clock = {"meta": {**raw["meta"], "algorithms_decision_background": {
+        **raw["meta"]["algorithms_decision_background"], "time_step": 0,
+    }}}
+    unavailable_frames = [stale, OperatingControl._prepare_outlook(controller, base, wrong_clock, info)]
+    for reading in (None, (8.0, None)):
+        building._ops_service._estimate_non_controllable_base_power = lambda: reading
+        malformed, malformed_info = wrapper.reset()
+        unavailable_frames.append(OperatingControl._prepare_outlook(controller, base, malformed, malformed_info))
+    for unavailable in unavailable_frames:
+        with pytest.raises(ReservationUnavailable, match="missing decision-time passive power"):
+            read_site_inputs(unavailable, site, 900, 0.05)
+        with_phase = {**declared, "phase_import": {"max": {"L1": 10.0}}}
+        assert prelimit_exceedance_kwh(unavailable, bundle, step_seconds=900, declared=with_phase) is None
+
+
 def test_same_deadline_fairness_is_fixed_before_policy_choice():
     a, b, _ = example().equipment
     b = replace(b, deadline_seconds=900.0, target_kwh=21.5)
@@ -55,6 +131,20 @@ def test_same_deadline_fairness_is_fixed_before_policy_choice():
     for key in site.group_order:
         assert site.fraction_bounds(key) == pytest.approx((3 / 7.0, 3 / 7.0))
         site.select_fraction(key, 3 / 7.0)
+
+
+def test_charger_only_service_cannot_rely_on_future_rbc_discharge():
+    from algorithms.ti_marl.contracts.models import ActionDecision
+
+    ev = Equipment("EV", (IDLE, CHARGE), Battery(50, 20), 1800, 22)
+    discharge = PowerMode("DISCHARGE_STATIONARY", -1, 0, 4, 4)
+    battery = Equipment("B", (IDLE, discharge), Battery(10, 5))
+    limit = PowerLimit("site", {"EV": 1.0, "B": 1.0}, "import", 4, (4, 0))
+    inputs = SiteInputs((ev, battery), (limit,))
+    assert SiteReservation(inputs).protected["EV"] == pytest.approx(1.0)
+    domain = SiteReservation(inputs, charging_rule_decisions={"B": ActionDecision("B", "IDLE", 0, 0)})
+    assert domain.protected["EV"] == pytest.approx(0.5)
+    assert all(key != "B" or t == 0 for key, t, _ in domain.controls)
 
 
 def test_missing_future_headroom_cannot_be_carried_forward():
@@ -531,6 +621,16 @@ def test_available_absorption_preserves_the_full_export_witness():
     assert site.diagnostics["verified"]
 
 
+def test_full_horizon_certification_does_not_drop_future_service():
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible
+
+    car = Equipment("A", (IDLE, CHARGE), Battery(60, 10), deadline_seconds=3600, target_kwh=11)
+    export = PowerLimit("phase", {}, "export", 1, (1, -3, -3, -3), scope="phase")
+    data = SiteInputs((car,), (export,))
+    with pytest.raises(ReservationInfeasible, match="Unavoidable forecast export"):
+        SiteReservation.plan(data, allow_partial_forecast_horizon=False)
+
+
 def test_softcps_programme_uses_last_occupied_slot_and_separate_last_start():
     from types import SimpleNamespace
 
@@ -547,6 +647,7 @@ def test_softcps_programme_uses_last_occupied_slot_and_separate_last_start():
     )
     values = dict(
         pending=1,
+        running=0,
         cycle_duration_steps=4,
         cycle_peak_power_kw=1,
         hours_until_deadline=0.75,
@@ -622,6 +723,25 @@ def test_certified_window_protects_a_complete_cycle_without_relaxing_export():
     assert blocked.service_status["W"] == "beyond_reservation_horizon"
 
 
+def test_missing_running_state_cannot_certify_a_programme_as_stopped():
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.runtime.reservation_inputs import _profiles
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+
+    group = SimpleNamespace(
+        group_id="washer", group_type="deferrable", reservation_profile={}, ports=[],
+        max_charge_power_kw=0, max_discharge_power_kw=0, output_unconfirmed=False,
+    )
+    pending = {"pending": 1.0, "cycle_peak_power_kw": 2.0}
+    with pytest.raises(ReservationUnavailable, match="unknown running programme state"):
+        _profiles(group, pending, 900, 0.05, [])
+    with pytest.raises(ReservationUnavailable, match="unknown running programme state"):
+        _profiles(group, {**pending, "pending": 0.0}, 900, 0.05, [])
+    stopped = _profiles(group, {**pending, "running": 0.0}, 900, 0.05, [])
+    assert stopped.unconfirmed_service and stopped.measured_request == 1.0
+
+
 def test_running_programme_can_certify_its_tail_from_metered_energy():
     from types import SimpleNamespace
 
@@ -655,7 +775,7 @@ def test_running_programme_can_certify_its_tail_from_metered_energy():
     washer = equipment(values)
     limit = PowerLimit("site", {"washer": 1}, "import", 1.0, (1, 0.5, 0.5), scope="site")
     inputs = SiteInputs((washer,), (limit,))
-    reservation = SiteReservation.plan(inputs)
+    reservation = SiteReservation.plan(inputs, allow_partial_forecast_horizon=False)
     assert reservation.diagnostics["verified"]
     assert reservation.edges == [0, 900, 1800, 2700]
     assert reservation.units["washer"].programme_kw == pytest.approx((1.6, 0.4, 0.4), abs=1e-5)
@@ -731,6 +851,7 @@ def test_measured_pending_energy_opens_a_verified_start_under_a_later_power_limi
     )
     values = dict(
         pending=1,
+        running=0,
         can_start=1,
         cycle_duration_steps=3,
         cycle_peak_power_kw=2.0,
@@ -767,3 +888,29 @@ def test_current_programme_preview_cannot_justify_delaying_a_certified_start():
     limit = PowerLimit("site", {"dryer": 1}, "import", 2.1, (2.1, 2.1, 2.1, 0.2), scope="site")
     domain = SiteReservation.plan(SiteInputs((unit,), (limit,)))
     assert domain.admissible_modes("dryer") == ("START",)
+
+
+def test_single_thread_site_models_can_hold_the_scheduler_together():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    import highspy
+
+    from algorithms.utils.highs_scheduler import highs_scheduler
+
+    ready = Barrier(2, timeout=2)
+
+    def verify_site():
+        with highs_scheduler(highspy, 1, timeout=1):
+            ready.wait()
+            model = highspy.Highs()
+            model.setOptionValue("output_flag", False)
+            model.setOptionValue("threads", 1)
+            model.addVar(1.0, 1.0)
+            assert model.run() == highspy.HighsStatus.kOk
+            assert model.getSolution().col_value == [1.0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(verify_site) for _ in range(2)]
+        for future in futures:
+            future.result()

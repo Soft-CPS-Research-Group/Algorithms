@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Mapping
 
 from algorithms.ti_marl.contracts.enums import HealthState
@@ -64,6 +64,8 @@ class Equipment:
     running_tail_max_kw: float | None = None
     # A pending device advertises this tighter shape for a start issued now.
     start_now_upper_kw: tuple[float, ...] | None = None
+    unconfirmed_service_reason: str = "actuation_unconfirmed"
+    local_charge_max_kw: float | None = None
 
 
 @dataclass(frozen=True)
@@ -76,11 +78,14 @@ class PowerLimit:
     future_kw: tuple[float, ...] = ()
     constant: bool = False
     scope: str | None = None
+    require_forecast: bool = False
 
     def at(self, t, offset=0.0):
         if self.constant or t <= 0:
             return self.current_kw
         index = int((t + offset) // 900)
+        if self.require_forecast and index >= len(self.future_kw):
+            raise ReservationUnavailable(f"{self.key}: no certified passive {self.direction} bound")
         return self.future_kw[index] if index < len(self.future_kw) else 0.0
 
 
@@ -182,7 +187,34 @@ def _pending_programme_upper_kw(upper, first, peak, values, dt):
     return tuple(power if i in (0, index) else remaining for i, power in enumerate(upper))
 
 
+def _idle_modes(modes):
+    return tuple(
+        replace(mode, available_now=mode.name == "IDLE", available_later=False, forced_fraction=None)
+        for mode in modes
+    )
+
+
+def _measured_ev_request(values, tolerance):
+    soc = values.get("connected_ev_soc")
+    target = values.get("connected_ev_required_soc_departure")
+    capacity = values.get("connected_ev_battery_capacity_kwh")
+    if soc is not None and target is not None and capacity is not None:
+        if 0 <= soc <= 1 and 0 <= target <= 1 and capacity > 0:
+            return max(0.0, target - tolerance - soc) * capacity
+    return None
+
+
 def _profiles(group, values, dt, tolerance, diagnostics):
+    if getattr(group, "retired_pending_service", False):
+        return Equipment(
+            group.group_id, (PowerMode("IDLE", 0, 0.0, 0.0, 0.0),),
+            unconfirmed_service=True, unconfirmed_service_reason="retired_charger_pending",
+            measured_request=group.pending_service_kwh,
+        )
+    retained = getattr(group, "retained_service", ())
+    if retained:
+        values = {**values, **{name: value for name, value, _age in retained}}
+        diagnostics.extend(f"{group.group_id}:accepted_{name}" for name, _, _ in retained)
     physics = dict(group.reservation_profile)
     charge = group.max_charge_power_kw
     discharge = group.max_discharge_power_kw
@@ -220,8 +252,16 @@ def _profiles(group, values, dt, tolerance, diagnostics):
     kwargs = {}
     is_ev = group.group_type in {"charger", "ev_charger"} or any("EV" in m.name for m in modes)
     if group.group_type == "deferrable":
+        if "running" not in values:
+            raise ReservationUnavailable(f"{group.group_id}: unknown running programme state")
+        running = values["running"] > 0.5
+        if "pending" not in values and not running and not group.output_unconfirmed:
+            diagnostics.append(f"{group.group_id}:programme_service_state_unavailable")
+            return Equipment(
+                group.group_id, _idle_modes(modes), unconfirmed_service=True,
+                unconfirmed_service_reason="service_state_unavailable",
+            )
         pending = values.get("pending", 0.0) > 0.5
-        running = values.get("running", 0.0) > 0.5
         if pending or running:
             steps = int(
                 values.get("remaining_duration_steps" if running else "cycle_duration_steps", 0.0)
@@ -229,6 +269,13 @@ def _profiles(group, values, dt, tolerance, diagnostics):
             peak = values.get("cycle_peak_power_kw", 0.0)
             until = values.get("hours_until_deadline")
             if steps < 1 or until is None or peak <= 0:
+                if not running and not group.output_unconfirmed:
+                    diagnostics.append(f"{group.group_id}:programme_service_state_unavailable")
+                    return Equipment(
+                        group.group_id, _idle_modes(modes), unconfirmed_service=True,
+                        unconfirmed_service_reason="service_state_unavailable",
+                        measured_request=1.0,
+                    )
                 raise ReservationUnavailable(f"{group.group_id}: incomplete active programme")
             # The public interface exposes the first power and a peak, rather than
             # the complete shape. An upper envelope protects each occupied slot.
@@ -262,12 +309,13 @@ def _profiles(group, values, dt, tolerance, diagnostics):
                 diagnostics.append(f"{group.group_id}:programme_peak_envelope")
     elif is_ev:
         connected = values.get("connected_state", 0.0) > 0.5
-        if (
-            "connected_state" not in values
-            and group.enabled
-            and any(m.direction and m.available_now for m in modes)
-        ):
-            raise ReservationUnavailable(f"{group.group_id}: unknown connection state")
+        if "connected_state" not in values and not group.output_unconfirmed:
+            diagnostics.append(f"{group.group_id}:connection_state_unavailable")
+            return Equipment(
+                group.group_id, _idle_modes(modes), unconfirmed_service=True,
+                unconfirmed_service_reason="service_state_unavailable",
+                measured_request=_measured_ev_request(values, tolerance),
+            )
         if connected and not group.output_unconfirmed:
             keys = (
                 "connected_ev_battery_capacity_kwh",
@@ -276,7 +324,38 @@ def _profiles(group, values, dt, tolerance, diagnostics):
                 "hours_until_departure",
             )
             if any(k not in values or values[k] < 0.0 for k in keys):
-                raise ReservationUnavailable(f"{group.group_id}: incomplete connected EV session")
+                diagnostics.append(f"{group.group_id}:ev_service_state_unavailable")
+                energy = values.get("available_charge_energy_kwh_step")
+                local_power = values.get("available_charge_power_kw")
+                if energy is None and local_power is not None:
+                    energy = values.get("connected_ev_energy_to_full_kwh")
+                local_mode = next(
+                    (mode for mode in modes if mode.name == "CHARGE_EV" and mode.available_now),
+                    None,
+                )
+                if energy is not None and energy > 0 and local_mode is not None:
+                    maximum = min(local_mode.current_max_kw, energy * 3600.0 / dt)
+                    if local_power is not None:
+                        maximum = min(maximum, local_power)
+                    if maximum > 0 and maximum >= local_mode.min_kw:
+                        local_modes = tuple(
+                            replace(mode, available_now=True, available_later=False, forced_fraction=None)
+                            if mode.name in {"IDLE", "CHARGE_EV"} else
+                            replace(mode, available_now=False, available_later=False)
+                            for mode in modes
+                        )
+                        diagnostics.append(f"{group.group_id}:local_charge_envelope")
+                        return Equipment(
+                            group.group_id, local_modes, unconfirmed_service=True,
+                            local_charge_max_kw=maximum,
+                            unconfirmed_service_reason="service_state_unavailable",
+                            measured_request=_measured_ev_request(values, tolerance),
+                        )
+                return Equipment(
+                    group.group_id, _idle_modes(modes), unconfirmed_service=True,
+                    unconfirmed_service_reason="service_state_unavailable",
+                    measured_request=_measured_ev_request(values, tolerance),
+                )
             capacity, soc, target, hours = (values[k] for k in keys)
             eta = values.get(
                 "charge_efficiency_at_max_ratio", values.get("charger_efficiency_ratio")
@@ -321,7 +400,8 @@ def _profiles(group, values, dt, tolerance, diagnostics):
         capacity = values.get("degraded_capacity_kwh", values.get("capacity_kwh"))
         soc = values.get("electrical_storage_soc_ratio", values.get("soc"))
         if capacity is None or soc is None:
-            raise ReservationUnavailable(f"{group.group_id}: missing storage capacity/SoC")
+            diagnostics.append(f"{group.group_id}:storage_state_unavailable")
+            return Equipment(group.group_id, _idle_modes(modes))
         if not {"battery_efficiency", "hourly_loss"} <= physics.keys():
             raise ReservationUnavailable(
                 f"{group.group_id}: missing declared storage reservation profile"
@@ -354,18 +434,7 @@ def _profiles(group, values, dt, tolerance, diagnostics):
             kwargs.update(unconfirmed_import_kw=charge, unconfirmed_export_kw=discharge)
         if is_ev and values.get("connected_state", 1.0) > 0.5:
             kwargs["unconfirmed_service"] = True
-            soc = values.get("connected_ev_soc")
-            target = values.get("connected_ev_required_soc_departure")
-            capacity = values.get("connected_ev_battery_capacity_kwh")
-            if (
-                soc is not None
-                and target is not None
-                and capacity is not None
-                and 0 <= soc <= 1
-                and 0 <= target <= 1
-                and capacity > 0
-            ):
-                kwargs["measured_request"] = max(0.0, target - tolerance - soc) * capacity
+            kwargs["measured_request"] = _measured_ev_request(values, tolerance)
             hours = values.get("hours_until_departure")
             if hours is not None and hours >= 0.0:
                 kwargs["deadline_seconds"] = hours * 3600.0
@@ -380,8 +449,24 @@ def _profiles(group, values, dt, tolerance, diagnostics):
     return Equipment(group.group_id, tuple(modes), **kwargs)
 
 
+def decision_background(snapshot, agent):
+    rows = getattr(snapshot, "decision_background_kw", None)
+    if rows is None:
+        return None
+    if any(
+        not physical_reading(part)
+        for part in snapshot.parts_for(agent)
+        if part.sensor_id == "self"
+        and part.observation_id in {"non_shiftable_load", "pv_power_kw", "solar_generation"}
+        and part.use not in {"trace_only", "excluded"}
+    ):
+        return {}
+    return rows.get(agent, {})
+
+
 def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
     by_sensor = _parts_by_sensor(snapshot, agent)
+    background = decision_background(snapshot, agent)
     diagnostics = []
     groups = snapshot.groups_for(agent)
     units = tuple(
@@ -410,7 +495,9 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
             direction = "import"
         else:
             raise ReservationUnavailable(f"Unsupported active reservation constraint {kind!r}")
-        members = limit.member_group_ids or tuple(unit.key for unit in units)
+        members = limit.member_group_ids
+        if not members and "_phase_" not in kind:
+            members = tuple(unit.key for unit in units)
         coeff = dict(limit.member_group_coefficients) or dict.fromkeys(members, 1.0)
         constant = kind == "group_import_limit_kw"
         future = tuple(envelopes.get(limit.constraint_id, ()))
@@ -419,16 +506,19 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
         if not future and not constant:
             diagnostics.append(f"{limit.constraint_id}:future_flexible_headroom_reserved_at_zero")
         current = limit.upper_bound
-        phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id)
+        phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id, flags=re.IGNORECASE)
+        if phase_match is None and "_phase_" in kind:
+            raise ReservationUnavailable(f"{limit.constraint_id}: missing canonical phase")
+        phase = phase_match[1].upper() if phase_match else None
         measured = by_sensor.get("self", {})
         rating = None if constant else limit.nameplate_kw
         if not constant and not getattr(limit, "rating_source", None):
             rating = live_rating_kw(
                 measured, rating, export=direction == "export",
-                phase=phase_match[1] if phase_match else None,
+                phase=phase,
             )
         if rating is not None:
-            meter = f"charging_phase_{phase_match[1]}_power_kw" if phase_match else "net_power_kw"
+            meter = f"charging_phase_{phase}_power_kw" if phase else "net_power_kw"
             net = limit.directional_meter_kw
             if net is None:
                 net = by_sensor.get("self", {}).get(meter)
@@ -436,32 +526,37 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
                 raise ReservationUnavailable(
                     f"{limit.constraint_id}: missing net meter for signed limit"
                 )
-            previous = 0.0
-            for group in groups:
-                if group.group_id not in coeff or group.group_type == "deferrable":
-                    continue
-                power = by_sensor.get(group.module_id, {}).get("last_applied_power_kw")
-                if power is None and group.output_unconfirmed:
-                    # Reconstruct the worst background when the last command is
-                    # also unknown. Net = background + old physical output.
-                    unit = unit_by_key[group.group_id]
-                    power = (
-                        -unit.unconfirmed_export_kw
-                        if direction == "import"
-                        else unit.unconfirmed_import_kw
-                    )
-                if power is None:
+            if background is not None:
+                passive = background.get(phase or "total")
+                if passive is None or not math.isfinite(passive):
                     raise ReservationUnavailable(
-                        f"{limit.constraint_id}: missing previous power of {group.group_id}"
+                        f"{limit.constraint_id}: missing decision-time passive power"
                     )
-                previous += coeff[group.group_id] * power
-            # Subtract old signed commands once before replacing them. Legacy
-            # directional headroom can otherwise allow too much import just
-            # after a battery discharge, or too much export after charging.
+            else:
+                previous = 0.0
+                for group in groups:
+                    if (group.group_id not in coeff or group.group_type == "deferrable"
+                            or getattr(group, "retired_pending_service", False)):
+                        continue
+                    power = by_sensor.get(group.module_id, {}).get("last_applied_power_kw")
+                    if power is None and group.output_unconfirmed:
+                        # Reconstruct the worst background when the last
+                        # command is also unknown.
+                        unit = unit_by_key[group.group_id]
+                        power = -unit.unconfirmed_export_kw if direction == "import" else unit.unconfirmed_import_kw
+                    if power is None:
+                        raise ReservationUnavailable(
+                            f"{limit.constraint_id}: missing previous power of {group.group_id}"
+                        )
+                    previous += coeff[group.group_id] * power
+                passive = net - previous
             sign = 1.0 if direction == "import" else -1.0
-            current = rating - sign * (net - previous)
+            current = rating - sign * passive
         scope = "group" if constant else "phase" if "_phase_" in kind else "site"
         limits.append(
-            PowerLimit(limit.constraint_id, coeff, direction, current, future, constant, scope)
+            PowerLimit(
+                limit.constraint_id, coeff, direction, current, future, constant, scope,
+                require_forecast=not constant and hasattr(snapshot, "reservation_envelopes"),
+            )
         )
     return SiteInputs(units, tuple(limits), tuple(diagnostics))

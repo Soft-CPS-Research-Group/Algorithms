@@ -135,13 +135,13 @@ class BoundaryActor(EVActor):
         entropy = which.entropy() + which.probs[1] * (inside.entropy() + logw)
         return logp, entropy
 
-    def _choose(self, c, group_context, state, deterministic):
+    def _choose(self, c, group_context, state, deterministic, rng=None):
         if c.stage != "power" or not c.sampled:
-            return super()._choose(c, group_context, state, deterministic)
+            return super()._choose(c, group_context, state, deterministic, rng)
         which, inside = self._distribution(group_context, state, c)
-        component = int(which.probs.argmax() if deterministic else which.sample())
+        component = int(self._draw(which, deterministic, rng))
         if component == 1:
-            u = float((inside.mean if deterministic else inside.sample()).clamp(1e-9, 1.0 - 1e-9))
+            u = float(self._draw(inside, deterministic, rng).clamp(1e-9, 1.0 - 1e-9))
         else:
             u = 0.0 if component == 0 else 1.0
         c = replace(c, unit_sample=u, fraction=c.lower + (c.upper - c.lower) * u)

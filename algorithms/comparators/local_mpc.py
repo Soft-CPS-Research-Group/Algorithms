@@ -46,6 +46,7 @@ from algorithms.oracles.total_energy_milp import (
     TotalEnergyProblem,
 )
 from algorithms.ti_marl.runtime.forecasts import IssuedForecastArchive
+from algorithms.ti_marl.runtime.issued_forecasts import JoinedForecast
 
 ObservationRows = list[npt.NDArray[np.float64]]
 EntityIndices = dict[str, tuple[dict[str, int], dict[str, int]]]
@@ -265,6 +266,12 @@ class SiteMPC(MILPPolicy):
         raise SiteUnavailable(f"missing current {names} for {self.site}")
 
     def _source(self, root: Path, filename: str) -> pd.DataFrame:
+        supplied = getattr(self, "serving_tables", None)
+        if supplied is not None:
+            if filename not in supplied:
+                raise SiteUnavailable(f"Missing announced appliance data: {filename}")
+            table = supplied[filename]
+            return pd.DataFrame.from_records(table["rows"], columns=table["columns"])
         path = (root / filename).resolve()
         if path not in self.forecast._cache:
             columns = None
@@ -316,10 +323,22 @@ class SiteMPC(MILPPolicy):
         match = schedule.loc[
             (schedule.earliest_start_time_step == first) & (schedule.latest_start_time_step == last)
         ]
+        trace = getattr(self, "serving_evidence", None)
+        if trace is not None:
+            key = declaration["flexibility_schedule_file"]
+            table = trace.setdefault(key, {"columns": list(schedule.columns), "rows": []})
+            for row in match.to_dict(orient="records"):
+                if row not in table["rows"]:
+                    table["rows"].append(row)
         if len(match) != 1:
             raise SiteUnavailable(f"no unique model for the observed request on {aid}")
         request = match.iloc[0]
         profiles = self._source(root, declaration["cycle_profiles_file"])
+        if trace is not None:
+            trace[declaration["cycle_profiles_file"]] = {
+                "columns": list(profiles.columns),
+                "rows": profiles.to_dict(orient="records"),
+            }
         match_profile = profiles.loc[profiles.profile_id.astype(str) == str(request.profile_id)]
         if len(match_profile) != 1:
             raise SiteUnavailable(f"missing declared load profile for {aid}")
@@ -445,14 +464,28 @@ class SiteMPC(MILPPolicy):
         passive_frame = None
 
         def received(channel: str, current: float, scale: float) -> list[float]:
-            if forecast["interval_seconds"] != 900:
+            sources = forecast.contributors if isinstance(forecast, JoinedForecast) else (forecast,)
+            if any(
+                row["interval_seconds"] != 900 or row["valid_from_seconds"] % 900 for row in sources
+            ):
                 raise ValueError("LocalMPC requires forecasts on the 15-minute grid")
             values = [current]
             for t in range(now + 1, end):
+                source = forecast
+                if channel == "expected_arrivals_kw" and isinstance(forecast, JoinedForecast):
+                    # The expected arrivals accompany the load revision selected for this delivery.
+                    delivery = t - int(forecast["valid_from_seconds"] // 900)
+                    load_sources = forecast.source_ids[1]
+                    source_id = load_sources[delivery] if 0 <= delivery < len(load_sources) else 0
+                    if not source_id:
+                        raise SiteUnavailable(
+                            f"{self.site}: missing load forecast for interval {t}"
+                        )
+                    source = forecast.contributors[source_id - 1]
                 ix = math.floor(
-                    (900 * t - forecast["valid_from_seconds"]) / forecast["interval_seconds"]
+                    (900 * t - source["valid_from_seconds"]) / source["interval_seconds"]
                 )
-                samples = forecast.get(channel, ())
+                samples = source.get(channel, ())
                 if ix < 0 or ix >= len(samples) or samples[ix] is None:
                     raise SiteUnavailable(
                         f"{self.site}: received {channel} does not cover interval {t}"
@@ -474,16 +507,37 @@ class SiteMPC(MILPPolicy):
                         self.site, self._source(root, name), now, end, scale
                     )
                     data.loc[0, ["non_shiftable_load", "solar_generation"]] = [load_now, pv_now]
-                    passive_frame = data
-                    return data
-                passive_frame = pd.DataFrame(
-                    {
-                        "non_shiftable_load": received("non_shiftable_kw", load_now, 0.25),
-                        "solar_generation": received("solar_kw", pv_now, 0.25)
-                        if pv_active
-                        else np.zeros(size),
-                    }
-                )
+                    if (
+                        stage.forecast_candidate == "four_matching_days_with_ev"
+                        and "expected_arrivals_kw" not in forecast
+                    ):
+                        raise ValueError(
+                            "Perfect LocalMPC requires a reissued EV-augmented forecast "
+                            "with a separate expected_arrivals_kw curve"
+                        )
+                else:
+                    data = pd.DataFrame(
+                        {
+                            "non_shiftable_load": received("non_shiftable_kw", load_now, 0.25),
+                            "solar_generation": received("solar_kw", pv_now, 0.25)
+                            if pv_active
+                            else np.zeros(size),
+                        }
+                    )
+                # The current EVs are modelled individually. Both forecast arms
+                # also see the same anticipated demand from future arrivals.
+                # Older issued-only archives already included it in demand.
+                if "expected_arrivals_kw" in forecast:
+                    expected = received("expected_arrivals_kw", 0.0, 0.25)
+                    if (
+                        stage.forecast_candidate != "four_matching_days_with_ev"
+                        or min(expected) < 0
+                    ):
+                        raise ValueError(
+                            f"{self.site}: invalid expected EV arrivals for this forecast"
+                        )
+                    data["non_shiftable_load"] += expected
+                passive_frame = data
                 return passive_frame
             if name == str(definition["pricing"]):
                 return pd.DataFrame(
@@ -537,11 +591,22 @@ class SiteMPC(MILPPolicy):
                 return self._request_frame(
                     aid, declaration, definition, root, now, observations, running, end=end
                 )
-            return self._source(root, name)
+            data = self._source(root, name)
+            trace = getattr(self, "serving_evidence", None)
+            if trace is not None:
+                trace[name] = {
+                    "columns": list(data.columns),
+                    "rows": data.to_dict(orient="records"),
+                }
+            return data
 
+        root_override = (
+            self.forecast.schema_path.parent if hasattr(self, "serving_tables") else None
+        )
         problem = build_citylearn_total_energy_problem(
             schema_path=self.forecast.schema_path,
             effective_schema=schema,
+            data_root=root_override,
             start_time_step=0,
             end_time_step=size,
             settlement="individual",
@@ -705,11 +770,17 @@ class LocalMPC(BaseAgent):
     requires_final_pipeline_stage = True
     _use_raw_observations = True
 
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(
+        self, config: dict[str, Any], *, archive=None, forecast=None, serving_lengths=None
+    ) -> None:
         super().__init__()
         self.config = config
         self.settings = LocalMPCSettings.model_validate(config["algorithm"]["hyperparameters"])
-        self.archive = IssuedForecastArchive(self.settings.issued_forecasts_path)
+        self.archive = (
+            archive
+            if archive is not None
+            else IssuedForecastArchive(self.settings.issued_forecasts_path)
+        )
         self.calendar_origin: str | None = None
         self._issue_time: int | None = None
         self._calibration_cutoff: int | None = None
@@ -718,15 +789,23 @@ class LocalMPC(BaseAgent):
         self.sites: dict[str, SiteMPC] = {}
         self.log_dir: Path | None = None
         simulator = config["simulator"]
-        self.forecast = BoundedDatasetForecast(
-            simulator["dataset_path"],
-            simulator_config={
-                **simulator,
-                "building_ids": None,
-            },
+        self.forecast = (
+            forecast
+            if forecast is not None
+            else BoundedDatasetForecast(
+                simulator["dataset_path"],
+                simulator_config={
+                    **simulator,
+                    "building_ids": None,
+                },
+            )
         )
         self.boundary = ForecastBoundary(
-            self.forecast.schema_path, self.forecast.schema, simulator, self.settings
+            self.forecast.schema_path,
+            self.forecast.schema,
+            simulator,
+            self.settings,
+            serving_lengths=serving_lengths,
         )
         self.order: tuple[str, ...] = ()
         self.tables: dict[str, Any] = {}
@@ -739,25 +818,37 @@ class LocalMPC(BaseAgent):
             self._issued_records = self.archive.at(now)
             self._issue_time = now
         record = self._issued_records.get(site)
-        if record and "mpc_calendar_origin_utc" in record:
-            if self.calendar_origin is None:
-                root = _dataset_root(self.forecast.schema_path, self.forecast.schema)
-                self.calendar_origin = calendar_origin(self.forecast.schema, root).isoformat()
-            if record["mpc_calendar_origin_utc"] != self.calendar_origin:
-                raise ValueError(f"{site}: issued MPC archive belongs to a different UTC calendar")
         if self._calibration_cutoff is None:
             self._calibration_cutoff = now
-        if record is not None and "calibration_error_kw" in record:
-            errors = tuple(float(v) for v in record["calibration_error_kw"])
-            cutoff = float(record.get("calibration_end_seconds", math.inf))
-            if (
-                len(errors) != 2
-                or not all(math.isfinite(v) and v >= 0 for v in errors)
-                or not math.isfinite(cutoff)
-                or cutoff > min(self._calibration_cutoff, record["issued_at_seconds"])
-                or self._frozen_errors.setdefault(site, errors) != errors
-            ):
-                raise ValueError(f"{site}: invalid or changing preparation calibration")
+        if record is None:
+            return None
+        sources = record.contributors if isinstance(record, JoinedForecast) else (record,)
+        for source in sources:
+            if "mpc_calendar_origin_utc" in source:
+                if self.calendar_origin is None:
+                    root = _dataset_root(self.forecast.schema_path, self.forecast.schema)
+                    self.calendar_origin = calendar_origin(self.forecast.schema, root).isoformat()
+                if source["mpc_calendar_origin_utc"] != self.calendar_origin:
+                    raise ValueError(
+                        f"{site}: issued MPC archive belongs to a different UTC calendar"
+                    )
+            if ("calibration_error_kw" in source) != ("calibration_error_kw" in record):
+                raise ValueError(f"{site}: inconsistent calibration in joined MPC deliveries")
+            if ("expected_arrivals_kw" in source) != ("expected_arrivals_kw" in record):
+                raise ValueError(
+                    f"{site}: incompatible EV arrival conventions in joined MPC deliveries"
+                )
+            if "calibration_error_kw" in source:
+                errors = tuple(float(v) for v in source["calibration_error_kw"])
+                cutoff = float(source.get("calibration_end_seconds", math.inf))
+                if (
+                    len(errors) != 2
+                    or not all(math.isfinite(v) and v >= 0 for v in errors)
+                    or not math.isfinite(cutoff)
+                    or cutoff > min(self._calibration_cutoff, source["issued_at_seconds"])
+                    or self._frozen_errors.setdefault(site, errors) != errors
+                ):
+                    raise ValueError(f"{site}: invalid or changing preparation calibration")
         return record
 
     def prepare_training(
@@ -770,6 +861,7 @@ class LocalMPC(BaseAgent):
     def attach_environment(self, *, metadata: dict[str, Any] | None = None, **kwargs: Any) -> None:
         if metadata is None:
             raise ValueError("LocalMPC requires entity metadata")
+        self._attachment = {"metadata": metadata, **kwargs}
         names = tuple(metadata["building_names"])
         if (
             metadata.get("interface") != "entity"
@@ -831,6 +923,27 @@ class LocalMPC(BaseAgent):
     def set_entity_observation_context(
         self, *, observation_payload: dict[str, Any], info: dict[str, Any] | None = None
     ) -> None:
+        samples = getattr(self, "_export_references", None)
+        capture = (
+            samples is not None
+            and len(samples) < self._export_reference_limit
+            and self.settings.demand_and_solar == "issued"
+        )
+        for unit in self.sites.values():
+            unit.serving_evidence = {} if capture else None
+        if capture:
+            from algorithms.export.entity_policy import pack_deliveries
+
+            start = (info or {}).get("episode_start_time_step", 0)
+            step = observation_payload["meta"]["time_step"]
+            self._export_mpc_frame = {
+                "payload": observation_payload,
+                "episode_start_time_step": start,
+                "issued": pack_deliveries(self.archive.at((start + step) * 900)),
+                "appliance_tables": {
+                    site: self.sites[site].serving_evidence for site in self.order
+                },
+            }
         missing = (self.forecast.schema.get("robustness") or {}).get(
             "missing_replacement_value", -9999.0
         )

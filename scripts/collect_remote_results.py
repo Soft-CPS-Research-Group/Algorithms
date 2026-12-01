@@ -272,6 +272,8 @@ def _community_cost_value(matrix: dict[str, dict[str, float | None]]) -> float |
     as 0.0. In that case, the usable official simulator cost is the regular
     control cost.
     """
+    if "district_comparison_week_billed_eur" in matrix:
+        return _district_value(matrix, "district_comparison_week_billed_eur")
     for key in (
         "district_cost_community_market_settled_total_eur",
         "district_community_settled_cost_total_eur",
@@ -418,6 +420,17 @@ def _collect_one(base_url: str, job_id: str, output_dir: Path, tail_lines: int, 
         except (URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
             errors.append(f"{name}: {exc}")
 
+    kpi_source = result.get("kpi_source") or ""
+    # The orchestrator can replace the runtime source label with the first
+    # simulator CSV it finds. A declared scorecard owns its scoring window.
+    completed = (result.get("status") or status.get("status")) in {"completed", "finished", "success", "succeeded"}
+    legacy_csv = (
+        bool(result)
+        and completed
+        and not result.get("output_contract_version")
+        and not _as_dict(result.get("kpis")).get("path")
+        and kpi_source != "comparison_week"
+    )
     try:
         _, session_default = _extract_simulation_data_defaults(result)
         index = _request_json(
@@ -460,7 +473,7 @@ def _collect_one(base_url: str, job_id: str, output_dir: Path, tail_lines: int, 
             errors.append(f"training_metrics: {exc}")
             training_metrics_status = "not_exposed_by_api"
 
-        if kpi_file:
+        if kpi_file and legacy_csv:
             kpi_content = _request_text(
                 base_url,
                 "/simulation-data/file",
@@ -502,9 +515,8 @@ def _collect_one(base_url: str, job_id: str, output_dir: Path, tail_lines: int, 
     except (URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         errors.append(f"simulation_data: {exc}")
 
-    # Simulator 2 exports Parquet. Older orchestrators list only CSV files, so
-    # use the shared runtime's exact final-KPI artifact rather than reporting
-    # an apparently successful collection with every KPI missing.
+    # Modern jobs publish the official scorecard for both CSV and Parquet
+    # simulator exports. Weekly simulator files include the unscored intervals.
     if not kpi_matrix:
         try:
             runtime_kpis = _request_json(
@@ -514,6 +526,8 @@ def _collect_one(base_url: str, job_id: str, output_dir: Path, tail_lines: int, 
             )
             _write_json(job_dir / "kpis.json", runtime_kpis)
             kpi_matrix = _runtime_kpi_matrix(runtime_kpis)
+            if runtime_kpis.get("scoring_window"):
+                kpi_source = "comparison_week"
             _write_text(job_dir / "exported_kpis.csv", _matrix_csv(kpi_matrix))
             row["kpi_file"] = "results/kpis.json"
         except (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError, TypeError) as exc:
@@ -550,7 +564,7 @@ def _collect_one(base_url: str, job_id: str, output_dir: Path, tail_lines: int, 
             "deucalion_gpus": deucalion_options.get("gpus") or "",
             "device_selected": _extract_device(full_logs or logs),
             "simulation_data_available": result.get("simulation_data_available"),
-            "kpi_source": result.get("kpi_source") or "",
+            "kpi_source": kpi_source,
             "training_metrics_status": training_metrics_status,
             "training_metrics_records": training_metrics_records,
             "errors": "; ".join(errors),

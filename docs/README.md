@@ -22,7 +22,7 @@ Na raiz de um clone, com Python 3.10 em Linux x86-64, executa os comandos abaixo
 python3.10 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements/lock-cpu-py310-linux-x86_64.txt
-python -m pip install '.[export]'
+python -m pip install '.[export,offline]' -c constraints/runtime-py310.txt
 
 config=configs/templates/experimental/transformer_maddpg_smoke.yaml
 algorithms-job --config "$config" --validate
@@ -39,7 +39,7 @@ A UI do worker mostra as fases do job e o avanço do episódio em `logs/<job_id>
 - **Teses de mestrado e artigos previstos.** O P18 do Guilherme compara políticas offline partilhadas e por membro. O P19 do Gustavo compara MATD3 e Transformers quando muda o equipamento. O P20 do Pedro coordena controladores locais por preço. O guia identifica os datasets, os pesos já recuperados e as alternativas de treino para cada artigo. [Configurações e dados para Docker](../configs/templates/research/README.md)
 - **Controladores.** O catálogo inclui MADDPG, MATD3, agentes Transformer, TI-MARL, coordenadores hierárquicos e agentes com aprendizagem offline. `algorithms-job --list-agents` mostra os nomes registados e as capacidades de cada um. [Catálogo (EN)](agent_catalogue.md)
 - **Comparação.** As referências Core30 são os dois BAU (carregar até ao alvo do utilizador ou até 100%), Basic, Smart, Community e o oráculo semanal de custo. A poupança é calculada face ao BAU com limite do utilizador. Falta a comparação de longa duração dos candidatos MARL com este conjunto. [Referências Core30](baseline_comparison_core30.md) · [Critérios de avaliação](community_optimization_success_scorecard_pt.md)
-- **Inferência.** O job pode exportar a política avaliada. As políticas neuronais suportadas usam ONNX e as políticas por regras suportadas usam JSON executável. Confirma a elegibilidade para inferência no manifesto do pacote. O TI-MARL e os pipelines completos de coordenação ainda precisam de adaptadores especializados. [Formatos e suporte (EN)](inference_bundle.md#delivery-formats)
+- **Inferência.** Com `outputs.model_artifacts: bundle`, o job exporta a política avaliada. O manifesto identifica o motor de execução, as entradas e as unidades de saída. Uma casa pode reproduzir as decisões de um ator ONNX, de um controlador por regras ou de uma política nativa suportada, como o TI-MARL V5-Choice-Critic autónomo com controlo de todo o equipamento. As políticas comunitárias precisam de dados sincronizados dos membros. O oráculo semanal reproduz as decisões gravadas. [Formatos e preparação para uma casa (EN)](inference_bundle.md#delivery-formats)
 
 ## Guias por tarefa
 

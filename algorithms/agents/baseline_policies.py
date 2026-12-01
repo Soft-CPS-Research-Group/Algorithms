@@ -95,6 +95,17 @@ class _OperationalBaselinePolicy(RulePolicyBase):
     uses_community_dispatch = False
     defer_ev_on_reduction = True
 
+    @staticmethod
+    def migrate_json_state(state: dict) -> None:
+        """Restore observation defaults for bundles predating the typed service contract."""
+        state.setdefault("_missing_observation_value", -9999.0)
+        state.setdefault("_charger_observations_only", False)
+        state.setdefault("thesis_thresholds", None)
+        state.setdefault("_last_demand_kw", {})
+        state.setdefault("_applied_inventory", ())
+
+    deterministic_numpy_policy = True
+
     def __init__(self, config: Dict[str, Any]) -> None:
         hyper = config.get("algorithm", {}).get("hyperparameters") or {}
         self._charger_observations_only = bool(hyper.get("thesis_thresholds")) or (

@@ -14,6 +14,34 @@ from algorithms.transformer_matd3.types import (
 )
 
 
+class _ReplayBucket:
+    """FIFO eviction with O(1) random indexing of the occupied rows."""
+
+    def __init__(self):
+        self.rows = []
+        self.start = 0
+
+    def __len__(self):
+        return len(self.rows) - self.start
+
+    def __getitem__(self, index):
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return self.rows[self.start + index]
+
+    def append(self, transition):
+        self.rows.append(transition)
+
+    def popleft(self):
+        item = self.rows[self.start]
+        self.rows[self.start] = None
+        self.start += 1
+        if self.start >= 1024 and self.start >= len(self):
+            del self.rows[:self.start]
+            self.start = 0
+        return item
+
+
 class SignatureBucketedReplayBuffer:
     STATE_FORMAT = "signature_bucketed_v1"
 
@@ -29,7 +57,7 @@ class SignatureBucketedReplayBuffer:
         self.capacity = int(capacity)
         self.num_agents = int(num_agents)
         self.batch_size = int(batch_size)
-        self._buckets: dict[LayoutSignature, deque[ReplayTransition]] = {}
+        self._buckets: dict[LayoutSignature, _ReplayBucket] = {}
         self._global_fifo: deque[tuple[int, LayoutSignature]] = deque()
         self._next_sequence_id = 0
         self._total_size = 0
@@ -45,6 +73,7 @@ class SignatureBucketedReplayBuffer:
         terminated: Any,
         truncated: Any,
         layout_signature: LayoutSignature,
+        bootstrap_discount: Optional[float] = None,
         proposed_actions: Optional[Sequence[Any]] = None,
         executed_actions: Optional[Sequence[Any]] = None,
         base_actions: Optional[Sequence[Any]] = None,
@@ -99,6 +128,7 @@ class SignatureBucketedReplayBuffer:
         )
         transition = ReplayTransition(
             sequence_id=self._next_sequence_id,
+            bootstrap_discount=bootstrap_discount,
             signature=layout_signature,
             observations=observations,
             next_observations=next_observations,
@@ -137,7 +167,7 @@ class SignatureBucketedReplayBuffer:
                 f"signature bucket contains {len(bucket)} transitions; "
                 f"cannot sample {k}"
             )
-        transitions = self._rng.sample(list(bucket), k)
+        transitions = [bucket[i] for i in self._rng.sample(range(len(bucket)), k)]
         return self._build_batch(signature, transitions)
 
     def signatures(self) -> Iterable[LayoutSignature]:
@@ -147,22 +177,27 @@ class SignatureBucketedReplayBuffer:
         self._validate_signature(signature)
         return len(self._buckets.get(signature, ()))
 
+    def first(self, signature: LayoutSignature) -> Optional[ReplayTransition]:
+        bucket = self._buckets.get(signature)
+        return bucket[0] if bucket else None
+
     def total_size(self) -> int:
         return self._total_size
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, *, copy_arrays: bool = True) -> dict[str, Any]:
+        """Share a single immutable transition across both checkpoint indexes."""
         transitions_by_id = {
-            transition.sequence_id: transition
+            transition.sequence_id: self._copy_transition(transition) if copy_arrays else transition
             for bucket in self._buckets.values()
             for transition in bucket
         }
         transitions = [
-            self._copy_transition(transitions_by_id[sequence_id])
+            transitions_by_id[sequence_id]
             for sequence_id, _ in self._global_fifo
         ]
         buckets = {
             signature: tuple(
-                self._copy_transition(transition) for transition in bucket
+                transitions_by_id[transition.sequence_id] for transition in bucket
             )
             for signature, bucket in self._buckets.items()
         }
@@ -312,7 +347,8 @@ class SignatureBucketedReplayBuffer:
     @staticmethod
     def _transitions_equal(left: ReplayTransition, right: ReplayTransition) -> bool:
         if (
-            left.sequence_id != right.sequence_id
+            left.bootstrap_discount != right.bootstrap_discount
+            or left.sequence_id != right.sequence_id
             or left.signature != right.signature
             or not np.array_equal(left.rewards, right.rewards)
             or not np.array_equal(left.terminated, right.terminated)
@@ -351,13 +387,13 @@ class SignatureBucketedReplayBuffer:
                 f"({self.num_agents})"
             )
         for building_index, building in enumerate(signature):
-            if not isinstance(building, tuple) or len(building) != 6:
+            if not isinstance(building, tuple) or len(building) not in (6, 7):
                 raise ValueError(
                     f"layout_signature building {building_index} must contain "
                     "six fields"
                 )
             n_sro, n_ca, action_names, segments, excluded_names, type_widths = (
-                building
+                building[:6]
             )
             self._validate_non_negative_count(n_sro, building_index, "n_sro")
             self._validate_non_negative_count(n_ca, building_index, "n_ca")
@@ -372,6 +408,13 @@ class SignatureBucketedReplayBuffer:
                     f"but {len(action_names)} action names"
                 )
             self._validate_segments(segments, building_index, n_sro, n_ca)
+            if len(building) == 7:
+                indices = building[6]
+                if (not isinstance(indices, tuple) or len(indices) != len(segments)
+                        or any(not isinstance(row, tuple) or len(row) != len(segment[3])
+                               or any(type(i) is not int or i < 0 for i in row)
+                               for row, segment in zip(indices, segments))):
+                    raise ValueError("Invalid physical observation indices in layout signature")
             self._validate_string_tuple(
                 excluded_names,
                 building_index,
@@ -516,6 +559,9 @@ class SignatureBucketedReplayBuffer:
             )
 
     def _validate_restored_transition(self, transition: ReplayTransition) -> None:
+        discount = transition.bootstrap_discount
+        if discount is not None and (not isinstance(discount, (int, float)) or not 0 <= discount <= 1):
+            raise ValueError("Replay bootstrap discount must be finite and in [0, 1]")
         self._validate_sequence_id(transition.sequence_id)
         self._validate_signature(transition.signature)
 
@@ -744,7 +790,9 @@ class SignatureBucketedReplayBuffer:
         self._total_size -= 1
 
     def _append_transition(self, transition: ReplayTransition) -> None:
-        bucket = self._buckets.setdefault(transition.signature, deque())
+        bucket = self._buckets.get(transition.signature)
+        if bucket is None:
+            bucket = self._buckets[transition.signature] = _ReplayBucket()
         bucket.append(transition)
         self._global_fifo.append((transition.sequence_id, transition.signature))
         self._total_size += 1
@@ -770,6 +818,7 @@ class SignatureBucketedReplayBuffer:
         truncated.setflags(write=False)
         return ReplayTransition(
             sequence_id=transition.sequence_id,
+            bootstrap_discount=transition.bootstrap_discount,
             signature=transition.signature,
             observations=copied(transition.observations) or (),
             next_observations=copied(transition.next_observations) or (),
@@ -818,6 +867,10 @@ class SignatureBucketedReplayBuffer:
             terminated=terminated,
             truncated=truncated,
             done=np.logical_or(terminated, truncated),
+            bootstrap_discount=(
+                np.array([transition.bootstrap_discount for transition in transitions], dtype=np.float32)[:, None]
+                if all(t.bootstrap_discount is not None for t in transitions) else None
+            ),
             proposed_actions=action_stacked("proposed_actions"),
             executed_actions=action_stacked("executed_actions"),
             base_actions=optional_stacked("base_actions"),

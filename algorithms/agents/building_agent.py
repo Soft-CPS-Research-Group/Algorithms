@@ -210,6 +210,7 @@ class BuildingAgent(BaseAgent):
         with torch.no_grad():
             action, log_prob, _, value = self.actor_critic.get_action_and_value(state_tensor, deterministic=bool(deterministic))
 
+        self._cached_action = action.squeeze(0).numpy().copy()
         self._cached_logprob = float(log_prob.item())
         self._cached_value   = float(value.item())
 
@@ -248,7 +249,12 @@ class BuildingAgent(BaseAgent):
 
         # Action stored in buffer should be the tanh-squashed value that was
         # sampled in predict().
-        stored_action = np.asarray(actions[0], dtype=np.float32) if actions else np.zeros(self._action_dim, dtype=np.float32)
+        stored_action = self._cached_action
+
+        # Bootstrap once from the cutoff observation. Keep done in the buffer
+        # so GAE cannot leak into the following episode.
+        if truncated and not terminated:
+            scaled_reward = scaled_reward + self._gamma * self._successor_value(next_observations)
 
         self.rollout_buffer.add(
             obs     = self._cached_obs,
@@ -269,12 +275,7 @@ class BuildingAgent(BaseAgent):
     # Internal: learning
     # ------------------------------------------------------------------
 
-    def _learn_from_rollout(
-        self,
-        next_observations: List[np.ndarray],
-        done: bool,
-    ) -> None:
-        """Compute GAE and run a PPO update."""
+    def _successor_value(self, next_observations):
         next_obs_raw = np.asarray(next_observations[0], dtype=np.float32)
         next_input_raw = np.concatenate([next_obs_raw, [self._last_o1]], dtype=np.float32)
         norm_next = self._normalize_obs(next_input_raw, update_stats=False)
@@ -282,12 +283,11 @@ class BuildingAgent(BaseAgent):
         next_tensor = torch.tensor(norm_next, dtype=torch.float32).unsqueeze(0)
         with torch.no_grad():
             last_value = float(self.actor_critic.critic(next_tensor).item())
+        return last_value
 
+    def _learn_from_rollout(self, next_observations, done: bool) -> None:
         self.rollout_buffer.compute_gae(
-            last_value=last_value,
-            last_done=done,
-            gamma=self._gamma,
-            gae_lambda=self._gae_lambda,
+            self._successor_value(next_observations), done, self._gamma, self._gae_lambda
         )
         self._run_ppo_update()
         self.rollout_buffer.reset()

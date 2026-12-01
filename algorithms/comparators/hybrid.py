@@ -111,9 +111,7 @@ class HybridComparator(ComparatorInterface):
 
     def set_entity_transition_context(self, *, observation_payload, next_observation_payload, info):
         self.info = info or {}
-        self.next_snapshot = self._prepare_outlook(
-            self.compiler.compile(next_observation_payload), next_observation_payload, self.info
-        )
+        self.next_snapshot = self._compile_outlook(next_observation_payload, self.info)
 
     def _rank(self, site, kind, key):
         if not self.training_episode:
@@ -153,11 +151,32 @@ class HybridComparator(ComparatorInterface):
                 self.family, inputs, slots, sites, self.settings
             )
         else:
-            self.network = OnPolicyNetwork(self.family, inputs, slots, len(sites), self.settings)
+            self.network = OnPolicyNetwork(
+                self.family,
+                inputs,
+                slots,
+                len(sites),
+                self.settings,
+                layout=self.layout if self.padded else None,
+            )
             self.learner = OnPolicyLearner(self.network, self.settings)
         if self.pending_restore is not None:
             state, self.pending_restore = self.pending_restore, None
-            self._restore(state)
+            if getattr(self, "_serving_weights_only", False):
+                self._restore_model(state)
+            else:
+                self._restore(state)
+
+    def load_serving_weights(self, state):
+        if state.get("acting_settings") != self.acting_settings():
+            raise ValueError("Serving actor settings differ from training")
+        if self.padded:
+            trained = PaddedInventory.from_signature(state["layout"])
+            if trained.counts != self.layout.counts:
+                raise ValueError("Padded MAPPO equipment ceilings differ from the serving layout")
+            self.layout = trained
+        self._serving_weights_only = True
+        self.pending_restore = state
 
     def _inputs(self, snapshot, selected, slots):
         domains = {
@@ -464,6 +483,8 @@ class HybridComparator(ComparatorInterface):
         }
         if self.family == "MAT":
             state["actor_architecture"] = "site_encoder_causal_decoder"
+        if self.padded:
+            state["critic_pooling"] = self.settings.critic_pooling
         if self.off_policy:
             state.update(
                 actor_optimizers=[
@@ -479,7 +500,7 @@ class HybridComparator(ComparatorInterface):
             state["critic_optimizer"] = self.learner.critic_optimizer.state_dict()
         atomic_save(state, path)
 
-    def _restore(self, state):
+    def _restore_model(self, state):
         if state["family"] != self.family or state["layout"] != self.layout.signature:
             raise ValueError("Checkpoint family or inventory differs from the job")
         if (
@@ -488,6 +509,9 @@ class HybridComparator(ComparatorInterface):
         ):
             raise ValueError("MAT requires a checkpoint trained with the encoder–decoder actor")
         self.network.load_state_dict(state["model"])
+
+    def _restore(self, state):
+        self._restore_model(state)
         if self.off_policy:
             for kind in ("actor_optimizers", "critic_optimizers"):
                 for opt, value in zip(getattr(self.learner, kind), state[kind], strict=True):
@@ -507,6 +531,12 @@ class HybridComparator(ComparatorInterface):
             )
         if state.get("family") != self.family:
             raise ValueError("Chapter 7 checkpoint family differs from the job")
+        if (
+            self.padded
+            and state.get("critic_pooling", "legacy_site") != self.settings.critic_pooling
+        ):
+            pooling = state.get("critic_pooling", "legacy_site")
+            raise ValueError(f"Padded MAPPO checkpoint requires critic_pooling={pooling!r}")
         if self.padded and self.layout.signature != state["layout"]:
             trained = PaddedInventory.from_signature(state["layout"])
             if trained.counts != self.layout.counts:

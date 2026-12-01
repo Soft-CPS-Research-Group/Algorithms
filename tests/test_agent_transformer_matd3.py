@@ -80,7 +80,7 @@ def _make_agent(*, buildings: int = 2, **overrides):
     return agent, len(observation_names)
 
 
-def _transition(agent, obs_dim: int, step: int, *, rewards=None, terminal=False):
+def _transition(agent, obs_dim: int, step: int, *, rewards=None, terminal=False, update_targets=True):
     rng = np.random.default_rng(step)
     observations = [rng.standard_normal(obs_dim).astype(np.float32) for _ in agent._per_building]
     next_observations = [
@@ -95,7 +95,7 @@ def _transition(agent, obs_dim: int, step: int, *, rewards=None, terminal=False)
         next_observations,
         terminal,
         False,
-        update_target_step=True,
+        update_target_step=update_targets,
         global_learning_step=step,
         update_step=True,
         initial_exploration_done=True,
@@ -402,6 +402,23 @@ def test_actor_delay_counts_successful_critic_updates_not_environment_steps() ->
     assert agent.target_update_count == 1
 
 
+def test_target_tick_survives_checkpoint_until_delayed_actor_step(tmp_path) -> None:
+    agent, width = _make_agent(buildings=1, batch_size=1, actor_update_interval=2)
+    _transition(agent, width, 0, update_targets=True)
+    assert agent.critic_update_count == 1 and agent.target_update_count == 0
+    checkpoint = agent.save_checkpoint(str(tmp_path), 1)
+
+    restored, _ = _make_agent(buildings=1, batch_size=1, actor_update_interval=2)
+    restored.load_checkpoint(checkpoint)
+    before = _parameters(restored._per_building[0].actor_target)
+    _transition(restored, width, 1, update_targets=False)
+    assert restored.actor_update_count == restored.target_update_count == 1
+    assert _changed(before, restored._per_building[0].actor_target)
+    _transition(restored, width, 2, update_targets=False)
+    _transition(restored, width, 3, update_targets=False)
+    assert restored.actor_update_count == 2 and restored.target_update_count == 1
+
+
 def test_disabled_bc_does_not_advance_bc_main_update_count() -> None:
     agent, obs_dim = _make_agent(
         buildings=1,
@@ -599,3 +616,40 @@ def test_learning_skips_actor_update_for_building_without_actions() -> None:
     metrics = agent.consume_latest_training_metrics()
     assert metrics["TransformerMATD3/actor_update_performed"] == 1.0
     assert np.isfinite(metrics["TransformerMATD3/actor_loss_mean"])
+
+
+def test_timeout_bootstraps_using_actual_n_step_tail_length():
+    agent, width = _make_agent(buildings=1, batch_size=4, n_step_returns=3, n_step_gamma=0.5)
+    obs = [np.zeros(width, dtype=np.float32)]
+    for truncated in (False, True):
+        action = agent.predict(obs, deterministic=True)
+        agent.update(obs, action, [2.0], obs, False, truncated, update_target_step=False,
+                     global_learning_step=0, update_step=False, initial_exploration_done=False)
+    replay = agent.replay_buffer.get_state()
+    assert [t.bootstrap_discount for t in replay["transitions"]] == [0.25, 0.5]
+    assert [float(t.rewards[0]) for t in replay["transitions"]] == [3.0, 2.0]
+    sig = agent._layout_signature
+    assert replay["buckets"][sig][0] is replay["transitions"][0]
+    batch = agent.replay_buffer.sample(sig, 2)
+    assert not batch.terminated.any()
+    assert sorted(batch.bootstrap_discount.ravel()) == [0.25, 0.5]
+
+
+def test_layout_signature_tracks_physical_columns_and_rejects_replaced_member(monkeypatch):
+    agent, _ = _make_agent(buildings=1)
+    state = agent._per_building[0]
+    layout = state.layout
+    first = layout.segments[0]
+    swapped = replace(first, feature_indices=tuple(i + 1 for i in first.feature_indices))
+    changed = replace(layout, segments=(swapped, *layout.segments[1:]))
+    assert agent._build_layout_signature([changed]) != agent._layout_signature
+    names, actions = agent._attached_names[0]
+    edge = dict(observation_names=[list(names)], action_names=[list(actions)],
+                action_space=[_Box([-2.0, -0.5], [1.0, 0.75])], observation_space=[None])
+    with monkeypatch.context() as mp:
+        def unexpected_snapshot():
+            raise AssertionError("An unchanged layout copied the replay")
+        mp.setattr(agent, "snapshot_topology_state", unexpected_snapshot)
+        agent.attach_environment(**edge, metadata={"building_names": [state.building_id]})
+    with pytest.raises(ValueError, match="changed identity"):
+        agent.attach_environment(**edge, metadata={"building_names": ["different"]})

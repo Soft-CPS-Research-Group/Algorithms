@@ -270,20 +270,19 @@ def test_teacher_assets_are_bound_to_each_release_and_fit_job():
         verify_operating_assets(other, fit, {"datasets": {"2023": {}, "2024": {}}})
 
 
-def test_minibatch_alignment_leaves_joint_thesis_updates_in_chronological_order():
+@pytest.mark.parametrize("variant", ["V1-Independent", "V5-Choice-Critic"])
+def test_thesis_minibatches_cover_the_rollout_once_per_epoch(variant):
     from algorithms.ti_marl.learning.prefix_ppo import PrefixPPO
 
     ppo = object.__new__(PrefixPPO)
     ppo.minibatch_steps = 32
-    ppo.variant = "v2"
-    assert [b.tolist() for b in ppo._minibatches(128)] == [list(range(128))]
-    ppo.variant = "v0"
+    ppo.variant = variant
     batches = ppo._minibatches(128)
     assert [len(b) for b in batches] == [32] * 4
     assert sorted(torch.cat(batches).tolist()) == list(range(128))
 
 
-@pytest.mark.parametrize("variant,frozen", [("v0", True), ("v1", False), ("v2", False)])
+@pytest.mark.parametrize("variant,frozen", [("V1-Independent", True), ("V2-Site-Return", False), ("V5-Choice-Critic", False)])
 def test_entity_mappo_keeps_frozen_forecast_calibration_after_reset(variant, frozen):
     from algorithms.ti_marl.operational import OperatingControl
 
@@ -301,7 +300,8 @@ def test_entity_mappo_keeps_frozen_forecast_calibration_after_reset(variant, fro
     policy.method_variant = variant
     policy.thesis_method = True
     policy.manager = policy.forecasts = None
-    policy.archive = policy.archive_path = None
+    policy.archive = policy._default_archive_path = None
+    policy.adaptive_reservation_error = None
     policy.metered_export_reserve = False
     policy.attach_environment(metadata={"seconds_per_time_step": 900})
     assert policy.forecasts.frozen_calibration is frozen

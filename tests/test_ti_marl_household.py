@@ -31,12 +31,12 @@ def test_each_port_uses_its_own_service_and_efficiency():
 def test_excess_requires_measured_delivery_only_when_priced():
     ledger = dict.fromkeys(TERM_WEIGHTS, 0.0)
     info = {"thesis_reward_terms": ledger}
-    assert operating_reward(info, reference_sites=1).value == 0
-    fee = TIMARLRewardPenalties(ev_excess_kwh=0.05)
+    no_fee = TIMARLRewardPenalties(ev_excess_kwh=0.0)
+    assert operating_reward(info, reference_sites=1, penalties=no_fee).value == 0
     with pytest.raises(ValueError, match="ev_excess_kwh"):
-        operating_reward(info, reference_sites=1, penalties=fee)
+        operating_reward(info, reference_sites=1)
     ledger["ev_excess_kwh"] = 0.4
-    assert operating_reward(info, reference_sites=1, penalties=fee).value == pytest.approx(-0.02)
+    assert operating_reward(info, reference_sites=1).value == pytest.approx(-0.02)
 
 
 def test_post_action_excess_excludes_arrival_energy_and_carried_excess():

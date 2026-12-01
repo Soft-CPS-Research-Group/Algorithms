@@ -42,7 +42,7 @@ def export(third_only=False):
             )["actor"]
             a.actor.load_state_dict(weights)
             parameters = dict(
-                base["pipeline"][0]["hyperparameters"]["actor"], d_model=w, variant="v2"
+                base["pipeline"][0]["hyperparameters"]["actor"], d_model=w, variant="V5-Choice-Critic"
             )
             path = dest / f"v2-{w}-{s}.pth"
             torch.save(

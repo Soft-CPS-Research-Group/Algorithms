@@ -35,6 +35,8 @@ class MultiAgentReplayBuffer:
         self.position = 0
         self.size = 0
         self._last_insert_index = -1
+        self._short_bootstrap_steps = {}
+        self._sampled_indices = None
         self._state_dims: list[int] = []
         self._action_dims: list[int] = []
         self._behavior_action_dims: list[int] = []
@@ -60,6 +62,7 @@ class MultiAgentReplayBuffer:
         next_behavior_actions=None,
         cloning_actions=None,
         priority_boost=None,
+        bootstrap_steps=None,
     ):
         """
         Store experiences for each agent in CPU memory.
@@ -158,6 +161,10 @@ class MultiAgentReplayBuffer:
             reward_value = rewards[agent_idx] if agent_idx < len(rewards) else 0.0
             self._rewards[insert_index, agent_idx, 0] = self._safe_float32(reward_value)
         self._dones[insert_index, 0] = 1.0 if bool(done) else 0.0
+        if bootstrap_steps is None:
+            self._short_bootstrap_steps.pop(insert_index, None)
+        else:
+            self._short_bootstrap_steps[insert_index] = int(bootstrap_steps)
 
         self.position = (insert_index + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
@@ -305,6 +312,15 @@ class MultiAgentReplayBuffer:
             include_cloning_actions=True,
         )
 
+    def sampled_bootstrap_discount(self, gamma, default_steps, device):
+        """Short nonterminal tails at a timeout have their own discount exponent."""
+        if not self._short_bootstrap_steps:
+            return gamma ** default_steps
+        if self._sampled_indices is None:
+            raise RuntimeError("Sample a replay batch before requesting its discounts")
+        horizons = [self._short_bootstrap_steps.get(int(idx), default_steps) for idx in self._sampled_indices]
+        return torch.as_tensor([gamma ** n for n in horizons], device=device, dtype=torch.float32).view(-1, 1)
+
     def _build_sample(
         self,
         indices: np.ndarray,
@@ -313,6 +329,7 @@ class MultiAgentReplayBuffer:
         include_next_behavior_actions: bool = False,
         include_cloning_actions: bool = False,
     ):
+        self._sampled_indices = indices
         if self._states is None or self._actions is None or self._next_states is None:
             raise ValueError("Replay buffer storage is not initialized.")
         if self._rewards is None or self._dones is None or self._behavior_actions is None:
@@ -419,6 +436,7 @@ class MultiAgentReplayBuffer:
             "behavior_action_dims": list(self._behavior_action_dims),
             "next_behavior_action_dims": list(self._next_behavior_action_dims),
             "cloning_action_dims": list(self._cloning_action_dims),
+            "short_bootstrap_steps": dict(self._short_bootstrap_steps),
             "states": [rows(array) for array in self._states],
             "actions": [rows(array) for array in self._actions],
             "behavior_actions": [rows(array) for array in self._behavior_actions],
@@ -488,6 +506,8 @@ class MultiAgentReplayBuffer:
         self.position = 0
         self.size = 0
         self._last_insert_index = -1
+        self._short_bootstrap_steps = {}
+        self._sampled_indices = None
         self._state_dims = []
         self._action_dims = []
         self._behavior_action_dims = []
@@ -582,6 +602,11 @@ class MultiAgentReplayBuffer:
             self._dones[:size] = dones[:size].reshape(size, 1)
         self.size = size
         self.position = int(state.get("position", size % self.capacity)) % self.capacity
+
+        self._short_bootstrap_steps = {
+            int(i): int(n) for i, n in state.get("short_bootstrap_steps", {}).items()
+            if 0 <= int(i) < self.size
+        }
 
     def _push_legacy_transition(self, experience) -> None:
         states, actions, rewards, next_states, done, behavior_actions = self._unpack_transition(experience)
@@ -763,6 +788,7 @@ class RewardWeightedMultiAgentReplayBuffer(MultiAgentReplayBuffer):
         next_behavior_actions=None,
         cloning_actions=None,
         priority_boost=None,
+        bootstrap_steps=None,
     ):
         super().push(
             states,
@@ -774,6 +800,7 @@ class RewardWeightedMultiAgentReplayBuffer(MultiAgentReplayBuffer):
             next_behavior_actions=next_behavior_actions,
             cloning_actions=cloning_actions,
             priority_boost=priority_boost,
+            bootstrap_steps=bootstrap_steps,
         )
         insert_index = getattr(self, "_last_insert_index", len(self.priorities))
         self._update_behavior_action_positive_events(insert_index)

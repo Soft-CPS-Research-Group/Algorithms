@@ -71,6 +71,8 @@ def test_simulator_and_mapping_gateway_frames_compile_identically(tmp_path):
     from_simulator = compiler.compile_frame(simulator_frame)
     from_gateway = compiler.compile_frame(mapped)
     assert from_simulator.snapshot_hash == from_gateway.snapshot_hash
+    group = next(group for group in from_simulator.action_groups if group.group_type == "ev_session")
+    assert group.related_entity_ids == ("EV_1",)
 
 
 @pytest.mark.parametrize("agent_count", [1, 17, 50, 100])
@@ -324,6 +326,52 @@ def test_simulator_binding_translates_physical_names_outside_public_interface(tm
     assert "native_meter_power" not in (interfaces / "Building_1.yaml").read_text(
         encoding="utf-8"
     )
+
+
+@pytest.mark.parametrize(
+    ("binding", "match"),
+    [
+        ({"sensors": {"self": {"entity_type": "building", "entity_id": "Building_2"}}}, "belongs"),
+        ({"actuators": {"battery_1": {"entity_type": "storage", "entity_id": "missing"}}}, "absent"),
+    ],
+)
+def test_simulator_binding_rejects_wrong_owner_or_missing_active_device(tmp_path, binding, match):
+    sites = ("Building_1", "Building_2")
+    interfaces = write_typed_interfaces(tmp_path / "interfaces", sites)
+    path = tmp_path / "bindings.yaml"
+    path.write_text(yaml.safe_dump({
+        "version": "ti_marl_simulator_bindings_v1", "agents": {"Building_1": binding},
+    }))
+    compiler = TypedInterfaceCompiler(
+        contract_version="ti_marl_v1", typed_interfaces_dir=interfaces, simulator_bindings_path=path,
+    )
+    compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+    with pytest.raises(ValueError, match=match):
+        compiler.compile(entity_payload(sites))
+
+
+def test_observed_bindings_allow_removal_only_in_the_current_environment(tmp_path):
+    sites = ("Building_1",)
+    interfaces = write_typed_interfaces(tmp_path / "interfaces", sites)
+    path = tmp_path / "bindings.yaml"
+    path.write_text(yaml.safe_dump({
+        "version": "ti_marl_simulator_bindings_v1",
+        "agents": {"Building_1": {"actuators": {
+            "battery_1": {"entity_type": "storage", "entity_id": "Building_1/electrical_storage"},
+        }}},
+    }))
+    compiler = TypedInterfaceCompiler(
+        contract_version="ti_marl_v1", typed_interfaces_dir=interfaces, simulator_bindings_path=path,
+    )
+    specs = entity_specs(sites)
+    compiler.attach_entity_specs(specs, seconds_per_time_step=900)
+    compiler.compile(entity_payload(sites))
+    absent = entity_payload(sites, time_step=1, topology_version=1)
+    absent["tables"]["storage"] = absent["tables"]["storage"][:0]
+    compiler.compile(absent)
+    compiler.reset_runtime_state(new_environment=True)
+    with pytest.raises(ValueError, match="absent"):
+        compiler.compile(absent)
 
 
 def test_runtime_unit_shape_and_duplicate_samples_fail_safely(tmp_path):

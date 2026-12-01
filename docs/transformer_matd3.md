@@ -284,7 +284,8 @@ checkpointing:
   checkpoint_interval: 2048
 ```
 
-Format 6 supports:
+Format 7 stores physical feature bindings alongside the semantic layout and
+the bootstrap discount for each new replay row. The checkpoint modes are:
 
 - `full`: actor and target stacks, critics, optimizers, replay, n-step queue,
   exploration, successful-update counters, reward normalization, random

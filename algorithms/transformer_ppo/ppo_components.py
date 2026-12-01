@@ -103,6 +103,12 @@ class ActorHead(nn.Module):
 
         return actions, log_probs, means
 
+    def sample_entropy(self, ca_embeddings, low, high):
+        """Pathwise estimate of the entropy of the current affine-tanh policy."""
+        _, log_prob, _ = self(ca_embeddings)
+        log_scale = torch.log((high - low) / 2.0).squeeze(-1)
+        return (log_scale - log_prob).sum(dim=-1).mean()
+
     def log_prob_from_pre_tanh(
         self,
         ca_embeddings: torch.Tensor,
@@ -344,6 +350,7 @@ def compute_ppo_loss(
     clip_eps: float,
     value_coeff: float,
     entropy_coeff: float,
+    entropy: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Compute PPO clipped surrogate loss.
 
@@ -394,9 +401,10 @@ def compute_ppo_loss(
     # Smooth L1 keeps gradients for large residuals without quadratic growth.
     value_loss = torch.nn.functional.smooth_l1_loss(values_loss, returns_loss)
 
-    # Entropy bonus (approximate using log_probs)
-    # For squashed Gaussian, entropy is complex; use simple approximation
-    entropy = -log_probs_new_loss.mean()
+    if entropy is None:
+        if entropy_coeff:
+            raise ValueError("A nonzero entropy coefficient requires entropy from the current policy")
+        entropy = values_loss.new_zeros(())
 
     # Combined loss
     total_loss = policy_loss + value_coeff * value_loss - entropy_coeff * entropy

@@ -530,6 +530,7 @@ def test_topology_commit_flushes_pending_n_step_entries_as_truncated() -> None:
     assert transition.signature == old_signature
     assert transition.rewards.tolist() == pytest.approx([2.0])
     assert transition.truncated.tolist() == [True]
+    assert transition.bootstrap_discount == 0.0
     assert transition.terminated.tolist() == [False]
     _attach_expanded(agent)
     assert len(agent.replay_buffer.get_state()["transitions"]) == 1
@@ -556,6 +557,7 @@ def test_wrapper_boundary_hook_records_and_truncates_old_layout_tail() -> None:
     assert len(transitions) == 2
     assert all(item.signature == old_signature for item in transitions)
     assert all(item.truncated.tolist() == [True] for item in transitions)
+    assert all(item.bootstrap_discount == 0.0 for item in transitions)
     assert transitions[0].rewards.tolist() == pytest.approx([2.9])
     assert transitions[1].rewards.tolist() == pytest.approx([2.0])
 

@@ -245,6 +245,7 @@ class RulePolicyBase(BaseAgent):
             "storage_price_discharge_soc_floor",
             "storage_peak_discharge_soc_floor",
             "normal_storage_discharge_import_threshold_kw",
+            "storage_discharge_import_threshold_kw",
             "electrical_service_headroom_safety_margin_kw",
             "use_current_base_service_headroom",
             "ev_normal_charge_rate",
@@ -261,6 +262,7 @@ class RulePolicyBase(BaseAgent):
             "ev_service_floor_rate",
             "ev_service_lookahead_hours",
             "ev_service_target_soc",
+            "ev_service_soc_tolerance",
             "ev_deadline_buffer_hours",
             "ev_v2g_min_departure_hours",
             "ev_v2g_service_margin_soc",
@@ -278,6 +280,19 @@ class RulePolicyBase(BaseAgent):
             "community_local_price_ratio",
             "community_grid_export_price",
             "community_import_threshold_kw",
+            "ev_community_charge_rate",
+            "community_v2g_discharge_rate",
+            "community_storage_charge_rate",
+            "community_storage_discharge_rate",
+            "community_surplus_charge_soc_ceiling",
+            "community_surplus_threshold_kw",
+            "signal_price_response_mode",
+            "signal_price_charge_rate",
+            "signal_price_charge_reference_multiplier",
+            "signal_price_charge_gain_max",
+            "signal_price_discharge_rate",
+            "signal_price_discharge_reference_multiplier",
+            "signal_price_discharge_gain_max",
         ):
             if hasattr(self, attr):
                 hyperparameters[attr] = getattr(self, attr)
@@ -470,8 +485,6 @@ class RulePolicyBase(BaseAgent):
         power_scale = max(storage_info.nominal_power, 1.0e-6)
         if value > 0.0:
             available_kw = max(0.0, available_kw + current_power_kw)
-            if available_kw <= self.energy_epsilon:
-                available_kw = self._local_pv_surplus_kw(obs, obs_map)
             limit = available_kw / power_scale if abs(high) <= 1.0 else available_kw
             limited = min(value, max(0.0, limit))
             target_power_kw = limited * power_scale if abs(high) <= 1.0 else limited
@@ -589,20 +602,6 @@ class RulePolicyBase(BaseAgent):
         if min_soc > max_soc:
             return max_soc, min_soc
         return min_soc, max_soc
-
-    def _local_pv_surplus_kw(self, obs: np.ndarray, obs_map: Dict[str, int]) -> float:
-        pv_power = self._first_available_observation_value(
-            obs,
-            obs_map,
-            ("pv_power_kw", "solar_generation"),
-            suffixes=("::generation_power_kw",),
-        )
-        load_power = self._first_available_observation_value(
-            obs,
-            obs_map,
-            ("load_power_kw", "non_shiftable_load"),
-        )
-        return max(0.0, pv_power - load_power)
 
     def _first_available_observation_value(
         self,

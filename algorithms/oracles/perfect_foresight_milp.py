@@ -584,13 +584,7 @@ def _milp_primal_only(
     options: Mapping[str, Any],
     x0: Optional[np.ndarray] = None,
 ) -> OptimizeResult:
-    """Serialize access to the native process-global HiGHS thread scheduler.
-
-    Explicit CPU budgets must also work after a default-thread oracle in the
-    same process. HiGHS requires resetting its pool when that budget changes.
-    Independent jobs/processes remain parallel; native calls in one process
-    share this lock so a pool cannot be reset while another call is using it.
-    """
+    """Change the native HiGHS thread budget only after active solves finish."""
     with highs_scheduler(_highs_core, int(options.get("threads", 0))):
         return _milp_primal_only_impl(
             c=c, integrality=integrality, bounds=bounds, constraints=constraints,

@@ -284,55 +284,30 @@ class ObservationTokenizer(nn.Module):
             - ca_mask: [B, N_ca] validity mask (True=valid)
             - sro_mask: [B, N_sro] validity mask (True=valid)
         """
+        rows = [torch.as_tensor(obs).unsqueeze(0) for obs in observations]
+        return self.tokenize_agent_batches(rows, device=device)
+
+    def tokenize_agent_batches(self, observations, *, device=None):
+        """Project one [batch, features] tensor per agent using current weights."""
         if device is None:
             device = next(self.parameters()).device
+        rows = [torch.as_tensor(row, device=device, dtype=torch.float32) for row in observations]
+        if len(rows) != self.num_agents or any(row.ndim != 2 for row in rows):
+            raise ValueError("Expected one [batch, features] tensor per agent")
+        batch_size = rows[0].shape[0]
 
-        B = 1  # Single timestep, batch dim for Transformer
-        N_ca = len(observations)  # Number of agents = number of CA tokens
-        N_sro = 1  # All SRO features aggregated into one token per observation
+        def features(row, indices):
+            return row[:, indices] if indices else row.new_zeros((batch_size, 1))
 
-        # Extract and embed CA features (one token per agent)
-        ca_list = []
-        for agent_idx, obs in enumerate(observations):
-            obs_tensor = torch.as_tensor(obs, dtype=torch.float32, device=device)
-
-            # Extract CA features for this agent
-            ca_idxs = self.ca_indices[agent_idx]
-            if ca_idxs:
-                ca_features = obs_tensor[ca_idxs]
-            else:
-                ca_features = torch.zeros(1, device=device)
-
-            # Embed
-            ca_embedded = self.ca_embeddings[agent_idx](ca_features)  # [d_model]
-            ca_list.append(ca_embedded)
-
-        ca_tokens = torch.stack(ca_list, dim=0).unsqueeze(0)  # [B, N_ca, d_model]
-
-        # Extract SRO features (use first agent's observation, shared)
-        first_obs = torch.as_tensor(observations[0], dtype=torch.float32, device=device)
-        if self.sro_indices:
-            sro_features = first_obs[self.sro_indices]
-        else:
-            sro_features = torch.zeros(1, device=device)
-
-        sro_embedded = self.sro_embedding(sro_features)  # [d_model]
-        sro_tokens = sro_embedded.unsqueeze(0).unsqueeze(0)  # [B, N_sro=1, d_model]
-
-        # Extract NFC features
-        if self.nfc_indices:
-            nfc_features = first_obs[self.nfc_indices]
-        else:
-            nfc_features = torch.zeros(1, device=device)
-
-        nfc_embedded = self.nfc_embedding(nfc_features)  # [d_model]
-        nfc_token = nfc_embedded.unsqueeze(0).unsqueeze(0)  # [B, 1, d_model]
-
-        # Masks (all valid in single-step case)
-        ca_mask = torch.ones(B, N_ca, dtype=torch.bool, device=device)
-        sro_mask = torch.ones(B, N_sro, dtype=torch.bool, device=device)
-
-        return ca_tokens, sro_tokens, nfc_token, ca_mask, sro_mask
+        ca = torch.stack([
+            proj(features(row, indices))
+            for proj, row, indices in zip(self.ca_embeddings, rows, self.ca_indices)
+        ], dim=1)
+        sro = self.sro_embedding(features(rows[0], self.sro_indices)).unsqueeze(1)
+        nfc = self.nfc_embedding(features(rows[0], self.nfc_indices)).unsqueeze(1)
+        ca_mask = torch.ones(ca.shape[:2], dtype=torch.bool, device=device)
+        sro_mask = torch.ones(sro.shape[:2], dtype=torch.bool, device=device)
+        return ca, sro, nfc, ca_mask, sro_mask
 
     def tokenize_batch(
         self,
@@ -348,52 +323,8 @@ class ObservationTokenizer(nn.Module):
         Returns:
             Same as tokenize() but with B = len(observations_batch).
         """
-        if device is None:
-            device = next(self.parameters()).device
-
-        B = len(observations_batch)
-        N_ca = len(observations_batch[0]) if observations_batch else 0
-        N_sro = 1
-
-        all_ca = []
-        all_sro = []
-        all_nfc = []
-
-        for batch_idx, observations in enumerate(observations_batch):
-            # CA tokens
-            ca_list = []
-            for agent_idx, obs in enumerate(observations):
-                obs_tensor = torch.as_tensor(obs, dtype=torch.float32, device=device)
-                ca_idxs = self.ca_indices[agent_idx]
-                if ca_idxs:
-                    ca_features = obs_tensor[ca_idxs]
-                else:
-                    ca_features = torch.zeros(1, device=device)
-                ca_embedded = self.ca_embeddings[agent_idx](ca_features)
-                ca_list.append(ca_embedded)
-
-            all_ca.append(torch.stack(ca_list, dim=0))  # [N_ca, d_model]
-
-            # SRO and NFC from first agent
-            first_obs = torch.as_tensor(observations[0], dtype=torch.float32, device=device)
-
-            if self.sro_indices:
-                sro_features = first_obs[self.sro_indices]
-            else:
-                sro_features = torch.zeros(1, device=device)
-            all_sro.append(self.sro_embedding(sro_features))  # [d_model]
-
-            if self.nfc_indices:
-                nfc_features = first_obs[self.nfc_indices]
-            else:
-                nfc_features = torch.zeros(1, device=device)
-            all_nfc.append(self.nfc_embedding(nfc_features))  # [d_model]
-
-        ca_tokens = torch.stack(all_ca, dim=0)  # [B, N_ca, d_model]
-        sro_tokens = torch.stack(all_sro, dim=0).unsqueeze(1)  # [B, 1, d_model]
-        nfc_token = torch.stack(all_nfc, dim=0).unsqueeze(1)  # [B, 1, d_model]
-
-        ca_mask = torch.ones(B, N_ca, dtype=torch.bool, device=device)
-        sro_mask = torch.ones(B, N_sro, dtype=torch.bool, device=device)
-
-        return ca_tokens, sro_tokens, nfc_token, ca_mask, sro_mask
+        if not observations_batch or any(len(row) != self.num_agents for row in observations_batch):
+            raise ValueError("Expected a non-empty batch of per-agent observations")
+        rows = [torch.stack([torch.as_tensor(values) for values in agent])
+                for agent in zip(*observations_batch)]
+        return self.tokenize_agent_batches(rows, device=device)

@@ -36,8 +36,11 @@ both to true, including old configurations with false. Bulk export now requires
 `profile: diagnostic`: default maximum three training episodes and 128 MiB. The
 byte budget is checked after each export and aborts before the next episode when
 exceeded (one export can cross the threshold). Final evaluation is separate.
-Diagnostic files use `diagnostic_kpis_ep<N>.csv`; only `exported_kpis.csv` enters
-the canonical scorecard.
+Diagnostic files use `diagnostic_kpis_ep<N>.csv`. An ordinary final evaluation
+reads the simulator's final `exported_kpis` file (CSV or Parquet). For
+`evaluation.comparison_week`, the scorecard reads `results/comparison-week.json`.
+Its `scoring_window` covers the seven billed days. The source also records the
+subsequent day of service follow-up and identifies unresolved departures.
 
 ## Results and failure
 

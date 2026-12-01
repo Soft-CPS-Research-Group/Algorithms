@@ -277,3 +277,44 @@ def test_status_json_written_after_checkpoint(tiny_data_dir, tmp_path):
     # Must contain at minimum: step, val_mse and one of (group_key, seed).
     assert "step" in data
     assert "val_mse" in data
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA generators")
+@pytest.mark.parametrize("method", ["IQL", "CQL"])
+def test_cuda_dropout_resume_preserves_next_update(tmp_path, tiny_data_dir, method):
+    from algorithms.configuration.offline import CQLTrainingConfig, IQLTrainingConfig
+    from algorithms.offline_rl.cql_entity_trainer import train_cql_single_seed
+    from algorithms.offline_rl.iql_entity_trainer import train_entity_single_seed
+
+    config_type, fit = (IQLTrainingConfig, train_entity_single_seed) if method == "IQL" else (
+        CQLTrainingConfig, train_cql_single_seed,
+    )
+    def run(folder, steps):
+        config = config_type(device="cuda", dropout=0.2, hidden_layers=[8], batch_size=4,
+                             gradient_steps=steps, checkpoint_every_n_steps=1, eval_every_n_steps=1)
+        fit(data_dir=tiny_data_dir, output_dir=folder, obs_dim=4, action_dim=1, seed=22,
+            val_seeds=[23], config=config)
+        return torch.load(folder / "checkpoint_latest.pt", map_location="cpu", weights_only=False)
+
+    continuous = run(tmp_path / "continuous", 2)
+    folder = tmp_path / "resume"
+    run(folder, 1)
+    (folder / "seed.done").unlink()
+    resumed = run(folder, 2)
+    assert torch.equal(continuous["rng_state_cuda"], resumed["rng_state_cuda"])
+    for key, tensor in continuous["policy_state"].items():
+        torch.testing.assert_close(tensor, resumed["policy_state"][key], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
+def test_flat_iql_samples_with_cuda_generator():
+    from algorithms.offline_rl.iql_dataset import IQLDataset
+
+    rows = np.arange(10, dtype=np.float32).reshape(5, 2)
+    data = IQLDataset(rows, rows, rows[:, 0], rows, rows[:, 0])
+    for name in ("_obs", "_act", "_rew", "_next_obs", "_done"):
+        setattr(data, name, getattr(data, name).cuda())
+    def sample():
+        return data.sample(3, generator=torch.Generator(device="cuda").manual_seed(7))
+    first, second = sample(), sample()
+    assert all(x.is_cuda and torch.equal(x, y) for x, y in zip(first, second))

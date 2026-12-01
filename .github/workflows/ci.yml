@@ -19,19 +19,28 @@ jobs:
           python-version: "3.10"
       - name: Install configuration-only distribution
         run: |
-          pip install .
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -m pip install dist/energaize_algorithms-*.whl
           pip check
       - name: Validate installed package outside the checkout
         working-directory: /tmp
         run: |
+          algorithms-job --list-agents >/dev/null
           algorithms-job --validate --config "$GITHUB_WORKSPACE/configs/config.yaml"
-          algorithms-job --validate --config "$GITHUB_WORKSPACE/configs/templates/rl/ti_marl_v2_evaluate.yaml"
+          algorithms-job --validate --config "$GITHUB_WORKSPACE/configs/templates/rl/ti_marl_v5_choice_critic_evaluate.yaml"
           algorithms-job --validate --config "$GITHUB_WORKSPACE/configs/templates/dynamic/transformer_ppo_entity_dynamic.yaml"
           for recipe in "$GITHUB_WORKSPACE"/configs/templates/comparators/*.yaml "$GITHUB_WORKSPACE"/configs/templates/research/*.yaml; do
             algorithms-job --validate --config "$recipe"
           done
           python -c 'import sys; from algorithms.configuration.project import validate_config; assert not ({"torch", "citylearn", "mlflow", "numpy"} & sys.modules.keys())'
+      - name: Save the tested wheel for the Inference image
+        uses: actions/upload-artifact@v4
+        with:
+          name: algorithms-runtime-${{ github.sha }}
+          path: dist/energaize_algorithms-*.whl
+          if-no-files-found: error
   test:
+    needs: configuration-install
     runs-on: ubuntu-latest
     env:
       SIMULATOR_REPO: ${{ github.workspace }}/.ci/Simulator
@@ -62,8 +71,18 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-test.txt
-          pip install -e . --no-deps
           pip install ruff==0.11.13 mypy==1.15.0 types-PyYAML==6.0.12.20240917
+      - uses: actions/download-artifact@v4
+        with:
+          name: algorithms-runtime-${{ github.sha }}
+          path: dist
+      - name: Check installed runtime entry points outside the checkout
+        working-directory: /tmp
+        run: |
+          python -m pip install --no-deps "$GITHUB_WORKSPACE"/dist/energaize_algorithms-*.whl
+          algorithms-inference --help >/dev/null
+          algorithms-bundle --help >/dev/null
+          algorithms-select-checkpoint --help >/dev/null
       - name: Lint / syntax check
         run: |
           python -m compileall run_experiment.py algorithms utils reward_function scripts
@@ -74,6 +93,37 @@ jobs:
         run: pytest
       - name: Run consolidated agent job contracts
         run: pytest -o addopts="" tests/e2e/test_e2e_consolidated_agents.py tests/e2e/test_baseline_semantics.py tests/e2e/test_common_job_profiles.py tests/e2e/test_runtime_reliability.py tests/e2e/test_export_contract.py
+
+  runtime-distribution:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [configuration-install, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: algorithms-runtime-${{ github.sha }}
+          path: dist
+      - run: docker/runtime/package.sh dist/energaize_algorithms-*.whl runtime-context
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Publish the verified producer wheel for both services
+        id: runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: runtime-context
+          file: docker/runtime/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: calof/opeva_simulator:algorithms-runtime-${{ github.sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+      - name: Record the immutable consumer pin
+        env:
+          RUNTIME_DIGEST: ${{ steps.runtime.outputs.digest }}
+        run: echo "ALGORITHMS_RUNTIME_DIGEST=$RUNTIME_DIGEST (Algorithms $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
 
   version:
     if: github.event_name == 'push'

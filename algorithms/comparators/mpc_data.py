@@ -117,10 +117,17 @@ def last_active_end(schema, start, end):
 class ForecastBoundary:
     """Preflight every affected site's measured coverage before the first MPC decision."""
 
-    def __init__(self, schema_path, schema, simulator, settings):
+    def __init__(self, schema_path, schema, simulator, settings, *, serving_lengths=None):
         self.short = settings.horizon_boundary == "shorten_at_dataset_end"
         self.lengths = {}
         self.continuation = {}
+        if serving_lengths is not None:
+            if settings.demand_and_solar != "issued" or any(
+                type(count) is not int or count < 0 for count in serving_lengths.values()
+            ):
+                raise ValueError("Invalid MPC serving forecast boundary")
+            self.lengths = dict(serving_lengths)
+            return
         if settings.demand_and_solar != "perfect" and not self.short:
             return
 

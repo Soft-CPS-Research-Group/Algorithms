@@ -23,7 +23,8 @@ Checkpoint resume across topology changes is out of scope —
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+import json
 import random
 from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple
@@ -68,9 +69,9 @@ from utils.entity_tokenizer_schema import (
 )
 
 
-CURRENT_CHECKPOINT_FORMAT_VERSION = 4
-SUPPORTED_CHECKPOINT_FORMAT_VERSIONS = frozenset({1, 2, 3, 4})
-CHECKPOINT_FORMATS_WITH_EXPLICIT_BC_PRETRAINING_COMPLETE = frozenset({3, 4})
+CURRENT_CHECKPOINT_FORMAT_VERSION = 5
+SUPPORTED_CHECKPOINT_FORMAT_VERSIONS = frozenset({1, 2, 3, 4, 5})
+CHECKPOINT_FORMATS_WITH_EXPLICIT_BC_PRETRAINING_COMPLETE = frozenset({3, 4, 5})
 
 
 @dataclass
@@ -338,6 +339,15 @@ class AgentTransformerPPO(BaseAgent):
                 )
             return
 
+        building_names = (metadata or {}).get("building_names")
+        if len(self._per_building) == len(observation_names) and building_names:
+            for index, (state, building_id) in enumerate(zip(self._per_building, building_names)):
+                if building_id and building_id != state.building_id:
+                    raise ValueError(
+                        f"TPPO building identity at position {index} changed from "
+                        f"{state.building_id!r} to {building_id!r}. "
+                        "Per-building actors and demonstrations require stable building order."
+                    )
         if len(self._per_building) != len(observation_names):
             # Total building-count change is treated as a complete rebuild —
             # cannot resume per-building states across cardinality changes.
@@ -958,6 +968,8 @@ class AgentTransformerPPO(BaseAgent):
                     "optimizer_state": s.optimizer.state_dict(),
                     **({"bc_optimizer_state": s.bc_optimizer.state_dict()} if s.bc_optimizer is not None else {}),
                     "layout_signature": tuple(sorted(s.obs_names_tuple)),
+                    "observation_names": s.obs_names_tuple,
+                    "token_layout": asdict(s.layout),
                     "action_names": list(s.action_names_tuple),
                     "action_bounds": [bound.detach().cpu() for bound in self._action_bounds[self._per_building.index(s)]],
                     "value_normalizer": s.value_normalizer.state_dict(),
@@ -1035,7 +1047,29 @@ class AgentTransformerPPO(BaseAgent):
             raise RuntimeError(
                 "Checkpoint completed BC pretraining but the target has BC disabled."
             )
+        if checkpoint_version < 5 and self.config.get("checkpointing", {}).get("resume_mode") == "episode":
+            raise ValueError("Legacy TPPO checkpoints require resume_mode=weights for ordered layout migration")
+        historical_layouts = {}
+        if checkpoint_version < 5 and any("observation_names" not in entry for entry in agents):
+            evidence = Path(str(checkpoint_path) + ".observations.json")
+            if evidence.is_file():
+                historical_layouts = json.loads(evidence.read_text(encoding="utf-8"))
+                if not isinstance(historical_layouts, dict):
+                    raise ValueError("Legacy checkpoint observations must map building IDs to ordered names")
         for building_idx, (state, saved) in enumerate(zip(self._per_building, agents)):
+            if saved.get("building_id") != state.building_id:
+                raise ValueError(f"Checkpoint building identity mismatch for {state.building_id!r}")
+            names = saved.get("observation_names", historical_layouts.get(state.building_id))
+            if names is None:
+                raise ValueError(
+                    "Legacy TPPO checkpoint has no ordered observations. Supply the original "
+                    "per-building feature order in <checkpoint>.observations.json"
+                )
+            if tuple(names) != state.obs_names_tuple:
+                raise ValueError(f"Checkpoint layout_signature mismatch in ordered observations for {state.building_id!r}")
+            if checkpoint_version >= 5 and saved.get("token_layout") != asdict(state.layout):
+                raise ValueError(f"Checkpoint layout_signature mismatch in token bindings for {state.building_id!r}")
+
             sig_now = tuple(sorted(state.obs_names_tuple))
             sig_saved = tuple(saved["layout_signature"])
             if sig_now != sig_saved:
@@ -1770,6 +1804,10 @@ class AgentTransformerPPO(BaseAgent):
                 log_probs_new_sum = log_probs_new.sum(dim=-1)
                 log_probs_old_sum = batch.log_probs.to(self.device).sum(dim=-1)
                 values = state.critic(pooled).squeeze(-1)
+                entropy = None
+                if self._entropy_coeff:
+                    low, high = self._action_bounds[building_idx]
+                    entropy = state.actor.sample_entropy(ca_emb, low, high)
                 loss, _metrics = compute_ppo_loss(
                     log_probs_new=log_probs_new_sum,
                     log_probs_old=log_probs_old_sum,
@@ -1779,6 +1817,7 @@ class AgentTransformerPPO(BaseAgent):
                     clip_eps=self._clip_eps,
                     value_coeff=self._value_coeff,
                     entropy_coeff=self._entropy_coeff,
+                    entropy=entropy,
                 )
                 loss.backward()
                 actor_parameters = list(state.tokenizer.parameters()) + list(state.backbone.parameters()) + list(state.actor.parameters())

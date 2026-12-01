@@ -555,3 +555,18 @@ def test_validation_moves_only_the_current_batch_and_preserves_eval_mode(monkeyp
     result = _eval_policy_mse_entity(model, dataset, device=torch.device("cpu"), batch_size=2)
     assert result == pytest.approx((obs[:, 0] - 1).square().mean().item())
     assert not model.training
+
+
+def test_swapped_action_in_later_row_group_is_rejected(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for seed in [1, 2]:
+        frame = _make_synthetic_df(n_steps=2, seed=seed, groups=[(4, 1)])
+        old = next(c for c in frame if c.startswith(ACTION_PREFIX))
+        new = ACTION_PREFIX + "different_equipment"
+        frame[new] = [np.nan, 0.75]
+        frame.loc[1, old] = np.nan
+        pq.write_table(pa.Table.from_pandas(frame), tmp_path / f"seed_{seed}.parquet", row_group_size=1)
+    with pytest.raises(ValueError, match="Conflicting named layouts"):
+        load_entity_dataset(tmp_path, obs_dim=4, action_dim=1)

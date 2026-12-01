@@ -279,6 +279,7 @@ class TestPPOLoss:
             clip_eps=0.2,
             value_coeff=0.5,
             entropy_coeff=0.01,
+            entropy=torch.tensor(0.7),
         )
 
         assert loss.ndim == 0  # Scalar
@@ -309,6 +310,7 @@ class TestPPOLoss:
             clip_eps=0.2,
             value_coeff=0.5,
             entropy_coeff=0.01,
+            entropy=torch.tensor(0.7),
         )
 
         # Loss should be finite (clipping prevents explosion)
@@ -331,6 +333,7 @@ class TestPPOLoss:
             clip_eps=0.2,
             value_coeff=0.5,
             entropy_coeff=0.01,
+            entropy=torch.tensor(0.7),
         )
 
         loss.backward()
@@ -440,6 +443,7 @@ class TestPPOLoss:
             clip_eps=0.2,
             value_coeff=0.5,
             entropy_coeff=0.01,
+            entropy=torch.tensor(0.7),
         )
         loss.backward()
 
@@ -466,6 +470,7 @@ class TestPPOLoss:
             clip_eps=0.2,
             value_coeff=0.5,
             entropy_coeff=0.01,
+            entropy=torch.tensor(0.7),
         )
         loss.backward()
 
@@ -511,3 +516,14 @@ class TestRunningValueNormalizer:
         assert all(not isinstance(value, torch.Tensor) for value in state.values())
         assert restored.state_dict() == state
         assert torch.allclose(restored.normalize(values), normalizer.normalize(values))
+
+
+def test_current_policy_entropy_encourages_spread_for_a_narrow_centered_actor():
+    torch.manual_seed(7)
+    actor = ActorHead(d_model=4, hidden_dim=8, log_std_init=-1.9)
+    with torch.no_grad():
+        for param in actor.mlp.parameters():
+            param.zero_()
+    entropy = actor.sample_entropy(torch.zeros(256, 1, 4), torch.tensor([[-2.0]]), torch.tensor([[2.0]]))
+    entropy.backward()
+    assert actor.log_std.grad.item() > 0.5

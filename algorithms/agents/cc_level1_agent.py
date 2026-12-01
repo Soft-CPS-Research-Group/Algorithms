@@ -258,6 +258,7 @@ class CCLevel1Agent(BaseAgent):
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__()
+        self._export_constructor = (config.get("algorithm") or {}).get("hyperparameters", {})
         self.use_raw_observations = False
 
         hyper = (config.get("algorithm", {}).get("hyperparameters") or {})
@@ -410,6 +411,10 @@ class CCLevel1Agent(BaseAgent):
         observation_space: List[Any],
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
+        self._export_attachment = {
+            "observation_names": observation_names, "action_names": action_names, "metadata": metadata or {},
+        }
+
         # Only the first building's vector is needed — district features are
         # identical across buildings in entity mode.
         self._obs_index = {n: i for i, n in enumerate(observation_names[0])}
@@ -585,6 +590,11 @@ class CCLevel1Agent(BaseAgent):
         # negative) rather than a uniformly negative constant signal.
         self._reward_rms.update(raw)
         scaled = float((raw - self._reward_rms.mean) / max(self._reward_rms.std, 1e-8))
+
+        # Bootstrap once from the cutoff observation. Keep done in the buffer
+        # so GAE cannot leak into the following episode.
+        if truncated and not terminated:
+            scaled = scaled + self._gamma * self._successor_value(next_observations)
 
         self.rollout_buffer.add(
             community=self._cached_community,
@@ -917,12 +927,15 @@ class CCLevel1Agent(BaseAgent):
 
     # ───────────────────────── Internal: learning ────────────────────────────
 
-    def _learn_from_rollout(self, next_observations, done: bool) -> None:
+    def _successor_value(self, next_observations):
         ctx = torch.tensor(self._build_context(next_observations), dtype=torch.float32).unsqueeze(0)
         with torch.no_grad():
-            _, _, _, last_value = self.policy.get_action_and_value(ctx)
+            _, _, _, last_value = self.policy.get_action_and_value(ctx, action=torch.zeros(ctx.shape[0]))
+        return float(last_value.item())
+
+    def _learn_from_rollout(self, next_observations, done: bool) -> None:
         self.rollout_buffer.compute_gae(
-            float(last_value.item()), done, self._gamma, self._gae_lambda
+            self._successor_value(next_observations), done, self._gamma, self._gae_lambda
         )
         self._run_ppo_update()
         self.rollout_buffer.reset()
@@ -934,7 +947,7 @@ class CCLevel1Agent(BaseAgent):
         old_values = torch.tensor(self.rollout_buffer.values, dtype=torch.float32)
 
         # Advantage normalisation
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
 
         num_steps = self.rollout_buffer.num_steps
         kl_stop = False

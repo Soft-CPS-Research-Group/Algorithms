@@ -1166,7 +1166,7 @@ def test_checkpoint_apply_failure_restores_complete_runtime_state(
     _assert_restore_state_unchanged(target, snapshot)
 
 
-@pytest.mark.parametrize("version", [0, 5, True, "3"])
+@pytest.mark.parametrize("version", [0, 6, True, "3"])
 def test_checkpoint_rejects_unsupported_format_version(
     tmp_path: Path,
     version,
@@ -1589,7 +1589,7 @@ def test_checkpoint_rejects_demo_segment_in_wrong_tokenizer_family_before_mutati
     assert target._bc is not None
 
     payload = torch.load(path, weights_only=False)
-    assert payload["checkpoint_format_version"] == 4
+    assert payload["checkpoint_format_version"] == 5
     demo = payload["behavior_cloning_state"]["demonstrations"][0][0]
     segment_idx = next(
         index for index, segment in enumerate(demo.layout.segments)

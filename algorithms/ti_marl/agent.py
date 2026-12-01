@@ -7,9 +7,9 @@ import random
 import time
 from collections import Counter
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional
 
 import numpy as np
 import torch
@@ -17,9 +17,10 @@ import yaml
 
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.agents.maddpg_agent import _select_torch_device
+from algorithms.configuration.agents import TIMARLHyperparameters, canonical_timarl_variant
 from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
 from algorithms.ti_marl.contracts.compatibility import CompatibilitySignature
-from algorithms.ti_marl.contracts.models import TypedTransition, canonical_value
+from algorithms.ti_marl.contracts.models import LocalActionBundle, TypedTransition, canonical_value
 from algorithms.ti_marl.learning.behavior_cloning import (
     TypedBehaviorCloningWarmStart,
 )
@@ -35,10 +36,18 @@ from algorithms.ti_marl.policy.networks import (
     TypedGroupCritic,
     parameter_count,
 )
-from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
+from algorithms.ti_marl.runtime.codec import (
+    CityLearnTypedActionCodec,
+    validate_reservation_action_slots,
+)
 from algorithms.ti_marl.runtime.commands import TypedCommandBuilder
 from algorithms.ti_marl.runtime.feasibility import AnalyticLocalProjector
+from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+from algorithms.ti_marl.runtime.site_dispatch import dispatch_sites
 from algorithms.ti_marl.runtime.traces import BufferedTraceWriter
+
+if TYPE_CHECKING:
+    from algorithms.comparators.rule_inputs import RuleInputs
 
 
 class TypedController(BaseAgent):
@@ -112,8 +121,12 @@ class TypedController(BaseAgent):
             algorithm_name="TIMARL",
         )
 
+        self.method_variant = canonical_timarl_variant(
+            str(hyper.get("method_variant", "legacy"))
+        )
+        self.requires_public_service_contracts = self.method_variant == "V1-Independent"
         compiler_class = TypedInterfaceCompiler
-        if hyper.get("method_variant") == "v0":
+        if self.requires_public_service_contracts:
             from algorithms.comparators.operating_compiler import ComparatorCompiler
 
             compiler_class = ComparatorCompiler
@@ -128,15 +141,41 @@ class TypedController(BaseAgent):
         self.allow_checkpoint_compiler_migration = bool(
             hyper.get("allow_checkpoint_compiler_migration", False)
         )
-        self.method_variant = str(hyper.get("method_variant", "legacy"))
-        self.requires_public_service_contracts = self.method_variant == "v0"
-        if self.method_variant not in {"legacy", "v0", "v1", "v1c", "v2"}:
+        credit_assignments = {
+            "V1-Independent": "site_return",
+            "V2-Site-Return": "site_return",
+            "V3-Site-Critic": "site_critic",
+            "V4-Choice-Return": "choice_return",
+            "V5-Choice-Critic": "prefix",
+        }
+        if self.method_variant != "legacy" and self.method_variant not in credit_assignments:
             raise ValueError(f"Unknown TI-MARL method variant {self.method_variant!r}")
         self.thesis_method = self.method_variant != "legacy"
+        self.evaluation_order_seed = int(hyper.get("evaluation_order_seed", 0))
+        self._comparison_settings: dict[str, Any] = {}
+        self._charger_only_rule: RuleInputs | None = None
+        if (
+            hyper.get("fixed_allocation_modes") is not None
+            or hyper.get("charger_only_local_rule") is not None
+        ):
+            comparison = TIMARLHyperparameters.model_validate(hyper)
+            self._comparison_settings = comparison.model_dump(
+                include={"fixed_allocation_modes", "charger_only_local_rule"}, exclude_none=True
+            )
+            from algorithms.ti_marl.runtime.charging_view import PANEL_OBSERVATION_SCHEMA
+
+            self._comparison_settings["comparison_observation_schema"] = PANEL_OBSERVATION_SCHEMA
         if self.thesis_method:
             from algorithms.ti_marl.learning.prefix_ppo import PrefixPPO
             from algorithms.ti_marl.policy.joint import JointActor, PrefixCritic
 
+            # The runner can only resume between episodes. A saved partial
+            # on-policy trajectory never belongs to the new environment.
+            self.restore_rollout = False
+            if checkpoint_cfg.get("resume_training") and checkpoint_cfg.get("resume_mode", "weights") == "weights":
+                if checkpoint_cfg.get("restore_replay_buffer") is True:
+                    raise ValueError("TI-MARL weights resume requires an empty trajectory buffer")
+                self.restore_optimizers = checkpoint_cfg.get("restore_optimizers") is True
             if (hyper.get("behavior_cloning") or {}).get("enabled", False):
                 raise ValueError("TI-MARL thesis variants require on-policy collection")
             if hyper.get("policy_anchor_reset_on_resume", False):
@@ -158,11 +197,10 @@ class TypedController(BaseAgent):
         if self.actor_readout in {"household", "household_start"}:
             from algorithms.ti_marl.policy.household import HouseholdActor
 
-            if self.method_variant != "v2":
-                raise ValueError("The household readout requires TI-MARL V2")
+            if self.method_variant != "V5-Choice-Critic":
+                raise ValueError("The household readout requires V5-Choice-Critic")
             actor_class = HouseholdActor
-        self.actor = actor_class(
-            self.compiler.type_registry,
+        self.actor_constructor = dict(
             d_model=d_model,
             attention_heads=int(actor_cfg.get("attention_heads", 4)),
             **({"variant": self.method_variant} if self.thesis_method else {}),
@@ -189,7 +227,8 @@ class TypedController(BaseAgent):
                     "deterministic_non_idle_logit_margin_by_group_type", {}
                 )
             ),
-        ).to(self.device)
+        )
+        self.actor = actor_class(self.compiler.type_registry, **self.actor_constructor).to(self.device)
         if self.actor_readout in {"household", "household_start"}:
             self.actor.use_partial_ev_outlook = hyper.get("use_partial_ev_outlook", False)
         if self.actor_readout == "household_start":
@@ -203,19 +242,25 @@ class TypedController(BaseAgent):
             )
             self.actor.tolerance_soc = float(feasibility_cfg.get("ev_service_tolerance_ratio", 0.05))
             self.actor.departure_margin_seconds = float(hyper.get("departure_margin_seconds", 0.0))
+            self.actor.reservation_failure = hyper.get("reservation_failure", "no_action")
+            self.actor.fixed_allocation_modes = self._comparison_settings.get(
+                "fixed_allocation_modes"
+            )
+            self.actor.charger_only = "charger_only_local_rule" in self._comparison_settings
             critic_class = PrefixCritic
-            self.policy_credit_assignment = {
-                "v0": "site_return", "v1": "site_return", "v1c": "site_critic", "v2": "prefix"
-            }[self.method_variant]
+            self.policy_credit_assignment = credit_assignments[self.method_variant]
         self.critic = critic_class(
             self.compiler.type_registry,
             d_model=d_model,
             relation_layers=relation_layers,
             **(
-                {"centralised": self.critic_kind == "set", "operating_bounds": self.method_variant == "v0"}
+                {"centralised": self.critic_kind == "set", "operating_bounds": self.method_variant == "V1-Independent"}
                 if self.thesis_method else {}
             ),
         ).to(self.device)
+        if self.thesis_method:
+            self.critic.fixed_allocation = "fixed_allocation_modes" in self._comparison_settings
+            self.critic.charger_only = self.actor.charger_only
         self.group_critic = (
             TypedGroupCritic(
                 self.compiler.type_registry,
@@ -480,7 +525,9 @@ class TypedController(BaseAgent):
                 ),
             )
             self._bc_teacher_spec = teacher
-        self.requires_raw_observation_context = self.behavior_cloning is not None
+        self.requires_raw_observation_context = (
+            self.behavior_cloning is not None or "charger_only_local_rule" in self._comparison_settings
+        )
         self.projector = AnalyticLocalProjector(
             enforce_ev_service=bool(feasibility_cfg.get("enforce_ev_service", True)),
             ev_service_margin_ratio=float(
@@ -555,6 +602,7 @@ class TypedController(BaseAgent):
         )
 
         self._current_snapshot = None
+        self._decision_deadline = None
         self._next_snapshot = None
         self._transition_info: Mapping[str, Any] = {}
         self._pending: Optional[Dict[str, Any]] = None
@@ -646,6 +694,8 @@ class TypedController(BaseAgent):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         metadata = dict(metadata or {})
+        if self.thesis_method:
+            validate_reservation_action_slots(action_names)
         if metadata.get("interface") != "entity":
             raise ValueError("TIMARL requires simulator.interface='entity'")
         topology_mode = str(metadata.get("topology_mode", "static"))
@@ -671,6 +721,38 @@ class TypedController(BaseAgent):
             action_names=action_names,
             action_space=action_space,
         )
+        if "fixed_allocation_modes" in self._comparison_settings and (
+            len(self._building_names) != 1
+            or float(metadata["seconds_per_time_step"]) != 900.0
+            or topology_mode != "static"
+        ):
+            raise ValueError("Fixed allocation requires one static site with 15-minute decisions")
+        if "charger_only_local_rule" in self._comparison_settings:
+            from algorithms.comparators.rule_inputs import ChargerRule, RuleInputs
+
+            if float(metadata["seconds_per_time_step"]) != 900.0:
+                raise ValueError("The charger-only comparison requires 15-minute decisions")
+            if self._charger_only_rule is None:
+                rule = ChargerRule(
+                    {
+                        **self.config,
+                        "algorithm": {
+                            "name": "RBCSmartLocalPolicy",
+                            "hyperparameters": self._comparison_settings["charger_only_local_rule"],
+                        },
+                    }
+                )
+                rule_inputs = RuleInputs(rule)
+            else:
+                rule_inputs = deepcopy(self._charger_only_rule)
+            rule_inputs.attach(
+                observation_names=observation_names,
+                action_names=action_names,
+                action_space=action_space,
+                observation_space=observation_space,
+                metadata={**metadata, "building_names": self._building_names},
+            )
+            self._charger_only_rule = rule_inputs
         if self.behavior_cloning is not None:
             from algorithms.agents.baseline_policies import RBCSmartPolicy
 
@@ -699,6 +781,7 @@ class TypedController(BaseAgent):
             "codec": deepcopy(self.codec.__dict__),
             "current_snapshot": self._current_snapshot,
             "next_snapshot": self._next_snapshot,
+            "charger_only_rule": self._charger_only_rule,
         }
 
     def restore_topology_state(self, snapshot: Mapping[str, Any]) -> None:
@@ -708,6 +791,7 @@ class TypedController(BaseAgent):
         self.codec.__dict__.update(deepcopy(snapshot["codec"]))
         self._current_snapshot = snapshot.get("current_snapshot")
         self._next_snapshot = snapshot.get("next_snapshot")
+        self._charger_only_rule = snapshot.get("charger_only_rule")
 
     def set_entity_observation_context(
         self,
@@ -715,8 +799,10 @@ class TypedController(BaseAgent):
         observation_payload: Mapping[str, Any],
         info: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        if self.method_variant == "v0":
+        if self.method_variant == "V1-Independent":
             self.compiler.episode_start_time_step = (info or {}).get("episode_start_time_step", 0)
+        if self.thesis_method:
+            self._decision_deadline = time.monotonic() + 10.0
         meta = observation_payload.get("meta", {})
         if not (
             self._current_snapshot is not None
@@ -737,7 +823,7 @@ class TypedController(BaseAgent):
         raw_observations: Optional[List[np.ndarray]] = None,
         encoded_observations: Optional[List[np.ndarray]] = None,
     ) -> None:
-        """Keep physical observations exclusively for the optional teacher."""
+        """Retain physical readings for the optional rule-based controllers."""
 
         del encoded_observations
         self._latest_raw_observations = (
@@ -762,6 +848,69 @@ class TypedController(BaseAgent):
             time.perf_counter() - started
         ) * 1000.0
         self._transition_info = dict(info or {})
+
+    def _charging_rule_output(self, targets):
+        if self._latest_raw_observations is None:
+            raise RuntimeError("The charger-only comparison requires raw observation context")
+        rule = self._charger_only_rule
+        rule.rule.charging = targets
+        return rule.typed_dispatch(
+            self._current_snapshot, self._latest_raw_observations, self.codec, self.actor.group_modes
+        )
+
+    def _combine_charging_dispatch(self, evaluation, rule_without_charging, ev_groups, deadline):
+        """Use the same EV-first Local RBC dispatch as the graph comparator."""
+        snapshot = self._current_snapshot
+        commands = self.codec.encode(snapshot, evaluation.executed)
+        targets = {
+            (site, slot): value / max(1.0, high)
+            for site, names, row, (_, highs) in zip(
+                self.codec.building_names, self.codec.action_names, commands, self.codec.action_bounds,
+                strict=True,
+            )
+            for slot, value, high in zip(names, row, highs, strict=True)
+            if slot.startswith("electric_vehicle_storage_")
+        }
+        if not any(targets.values()):
+            return
+        actual = {bundle.agent_id: bundle for bundle in self._charging_rule_output(targets)}
+        proposals = {bundle.agent_id: bundle for bundle in evaluation.executed}
+
+        def verify(site):
+            proposal = proposals[site]
+            if evaluation.traces[site].unresolved:
+                return proposal
+            chosen = actual[site]
+            prior = evaluation.diagnostics[site]
+            expected = {d.group_id: (d.mode, d.fraction) for d in proposal.decisions}
+            changed = any(
+                d.mode != expected[d.group_id][0] or abs(d.fraction - expected[d.group_id][1]) > 1e-8
+                for d in chosen.decisions
+            )
+            if not changed and time.monotonic() <= deadline:
+                return proposal
+            started = time.monotonic()
+            spent = prior["construction_seconds"]
+            budget = min(5.0 - spent, deadline - started)
+            try:
+                if budget <= 0.0:
+                    raise ReservationUnavailable("No decision time left to verify Local RBC response")
+                rule_decisions = {d.group_id: d for d in chosen.decisions if d.group_id not in ev_groups}
+                verified = self.actor.verify_charging_dispatch(
+                    snapshot, chosen, rule_decisions, prior, budget
+                )
+                if time.monotonic() > min(started + budget, deadline):
+                    raise ReservationUnavailable("Local RBC verification exceeded its deadline")
+                prior.update(verified)
+            except ReservationUnavailable as error:
+                evaluation.traces[site] = replace(evaluation.traces[site], choices=(), unresolved=True)
+                prior.update(no_action=True, verified=False, status="unresolved", reason=str(error))
+                chosen = LocalActionBundle(site, tuple(rule_without_charging[site].values()))
+            prior["construction_seconds"] = spent + time.monotonic() - started
+            prior["site_budget_reached"] = prior["construction_seconds"] >= 5.0
+            return chosen
+
+        evaluation.executed = tuple(dispatch_sites(proposals, verify))
 
     def predict(
         self,
@@ -788,11 +937,34 @@ class TypedController(BaseAgent):
         self.critic.eval()
         if self.group_critic is not None:
             self.group_critic.eval()
+        actor_options = {}
+        if self.thesis_method:
+            actor_options["decision_deadline"] = self._decision_deadline
+        if self._charger_only_rule is not None:
+            ev_groups = {
+                group.group_id for group in self._current_snapshot.action_groups
+                if group.group_type == "ev_session"
+            }
+            rule_without_charging = {
+                bundle.agent_id: {
+                    d.group_id: d for d in bundle.decisions if d.group_id not in ev_groups
+                }
+                for bundle in self._charging_rule_output({})
+            }
+            actor_options.update(
+                decision_deadline=self._decision_deadline or time.monotonic() + 10.0,
+                rule_decisions=rule_without_charging,
+            )
         with torch.no_grad():
             evaluation = self.actor(
                 self._current_snapshot,
                 deterministic=bool(deterministic),
+                **actor_options,
             )
+            if self._charger_only_rule is not None:
+                self._combine_charging_dispatch(
+                    evaluation, rule_without_charging, ev_groups, actor_options["decision_deadline"]
+                )
             values = {} if self.thesis_method else self.critic(self._current_snapshot)
             group_values = (
                 {}
@@ -893,7 +1065,34 @@ class TypedController(BaseAgent):
             self._latest_diagnostics["TI_MARL/supervised_site_decisions"] = sum(
                 trace.supervised for trace in evaluation.traces.values()
             )
+            self._latest_diagnostics["TI_MARL/no_action_site_decisions"] = sum(
+                trace.unresolved for trace in evaluation.traces.values()
+            )
+            self._latest_diagnostics["TI_MARL/site_budgets_reached"] = sum(
+                bool(row.get("site_budget_reached")) for row in evaluation.diagnostics.values()
+            )
+            if self._decision_deadline is not None:
+                elapsed = 10.0 + time.monotonic() - self._decision_deadline
+                self._latest_diagnostics["TI_MARL/complete_decision_seconds"] = elapsed
+                self._latest_diagnostics["TI_MARL/complete_decision_budget_reached"] = float(elapsed >= 10.0)
+                self._pending["decision_seconds"] = elapsed
         return commands
+
+    def audit_action_proposal(self):
+        """Return the pre-reconciliation action in the simulator's slot order."""
+        if self._pending is None:
+            return None
+        if not self.thesis_method:
+            return self._pending["commands"]
+        snapshot = self._pending["snapshot"]
+        bundles = self._pending["raw_bundles"]
+        vectors = self.codec.encode(snapshot, bundles)
+        proposed = {bundle.agent_id for bundle in bundles}
+        traces = self._pending["prefix_traces"]
+        return [
+            vector if site in proposed and traces[site].has_policy_decision else None
+            for site, vector in zip(self.codec.building_names, vectors, strict=True)
+        ]
 
     def _action_mode_diagnostics(
         self,
@@ -1186,14 +1385,18 @@ class TypedController(BaseAgent):
             from algorithms.ti_marl.learning.prefix_ppo import PrefixStep
 
             community, adjustments = self._thesis_rewards(current, rewards)
+            community_value = None
             with torch.no_grad():
-                next_values = {
-                    key: float(value) for key, value in self.critic(following).items()
-                }
+                if adjustments:
+                    values, value = self.critic.prefix_values(following, include_community=True)
+                    community_value = float(value)
+                    next_values = {key: float(prefix[0]) for key, prefix in values.items()}
+                else:
+                    next_values = {key: float(value) for key, value in self.critic(following).items()}
             step = PrefixStep(
                 current, self._pending["prefix_traces"], community, adjustments,
                 next_values, bool(terminated), bool(truncated),
-                self.actor.step_seconds,
+                self._interval_duration_seconds(), community_value,
             )
         else:
             with torch.no_grad():
@@ -1247,6 +1450,17 @@ class TypedController(BaseAgent):
             reward_by_agent=reward_by_agent,
             removed=removed,
         )
+
+    def learn_transition(self, transition, schedule):
+        if self.thesis_method and transition.duration_seconds is not None:
+            self._transition_info["duration_seconds"] = transition.duration_seconds
+        return super().learn_transition(transition, schedule)
+
+    def _interval_duration_seconds(self):
+        seconds = float(self._transition_info.get("duration_seconds", self.actor.step_seconds))
+        if not np.isfinite(seconds) or seconds <= 0.0:
+            raise ValueError("TI-MARL requires a finite positive transition duration")
+        return seconds
 
     def _thesis_rewards(self, current, rewards):
         """Environment convention: mean of the per-member community reward signal."""
@@ -1334,6 +1548,7 @@ class TypedController(BaseAgent):
             self.trace_writer.record(current, following, typed_transition, construction={
                 "prefixes": self._pending["prefix_traces"],
                 "reservations": self._pending["reservations"],
+                "complete_decision_seconds": self._pending.get("decision_seconds"),
             })
         else:
             self.trace_writer.record(current, following, typed_transition)
@@ -1399,9 +1614,11 @@ class TypedController(BaseAgent):
     def on_episode_start(self, *, episode: int, training: bool) -> None:
         self._current_episode = int(episode)
         self._current_episode_is_training = bool(training)
+        if self._charger_only_rule is not None:
+            self._charger_only_rule.rule.on_episode_start(episode=episode, training=training)
         if self.thesis_method:
             # Same recorded permutation in collection and bootstrap; zero in evaluation.
-            self.actor.order_seed = self.seed + int(episode) + 1 if training else 0
+            self.actor.order_seed = self.seed + int(episode) + 1 if training else self.evaluation_order_seed
             self.critic.order_seed = self.actor.order_seed
         self.compiler.reset_runtime_state()
         self._current_snapshot = None
@@ -1435,8 +1652,9 @@ class TypedController(BaseAgent):
                 "actor_group_context": self.actor_group_context_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
+                **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
+                **self._comparison_settings,
             },
             "actor": self.actor.state_dict(),
             "critic": self.critic.state_dict(),
@@ -1505,11 +1723,14 @@ class TypedController(BaseAgent):
             "actor_group_context": self.actor_group_context_kind,
             "policy_credit_assignment": self.policy_credit_assignment,
             **({"method_variant": self.method_variant} if self.thesis_method else {}),
-            **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
+            **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
             **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
+            **self._comparison_settings,
         }
         architecture.setdefault("actor_group_context", "local")
         architecture.setdefault("policy_credit_assignment", "joint_agent")
+        if "method_variant" in architecture:
+            architecture["method_variant"] = canonical_timarl_variant(architecture["method_variant"])
         if architecture != expected_architecture:
             raise ValueError(
                 "TIMARL checkpoint learning architecture does not match: "
@@ -1531,6 +1752,9 @@ class TypedController(BaseAgent):
         if not compatible and not compiler_migration:
             raise ValueError("TIMARL checkpoint compatibility signature is not accepted")
         self._restore_extra_policy_state(payload.get("extra_policy_state", {}))
+        compatible_training_state = not self.thesis_method or (
+            "site_inventory.weight" in payload["actor"] and "site_inventory.weight" in payload["critic"]
+        )
         self.actor.load_state_dict(payload["actor"])
         self.critic.load_state_dict(payload["critic"])
         if self.group_critic is not None:
@@ -1542,8 +1766,8 @@ class TypedController(BaseAgent):
             self.group_critic.load_state_dict(group_critic_state)
         self.learner.load_state_dict(
             payload["learner"],
-            restore_optimizers=self.restore_optimizers,
-            restore_rollout=self.restore_rollout,
+            restore_optimizers=self.restore_optimizers and compatible_training_state,
+            restore_rollout=self.restore_rollout and compatible_training_state,
         )
         if self.policy_anchor_reset_on_resume:
             self.learner.reset_policy_anchor()
@@ -1551,7 +1775,10 @@ class TypedController(BaseAgent):
         if self.behavior_cloning is not None:
             self.behavior_cloning.load_state_dict(payload["behavior_cloning"])
         rng = payload.get("rng", {})
-        if rng:
+        if rng and (
+            not self.thesis_method
+            or (compatible_training_state and (self.restore_optimizers or self.restore_rollout))
+        ):
             random.setstate(rng["python"])
             np.random.set_state(rng["numpy"])
             torch.set_rng_state(rng["torch"].cpu())
@@ -1570,6 +1797,50 @@ class TypedController(BaseAgent):
         model_path = root / "ti_marl_model.pth"
         deployment_path = root / "ti_marl_deployment_bundle.pth"
         interface_path = root / "typed_interfaces.resolved.yaml"
+        # Keep each source description loadable by the installed compiler. The
+        # combined resolved registry is useful for inspection and provenance.
+        interface_files = []
+        registry = self.compiler.interface_registry
+        for definition in registry.interfaces.values():
+            rel = f"interfaces/{Path(definition.source_path).name}"
+            path = root / rel
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(Path(definition.source_path).read_bytes())
+            if type(definition).load(path, profiles=registry.profiles).interface_hash != definition.interface_hash:
+                raise ValueError("Typed interface changed since the evaluated policy was attached")
+            interface_files.append(rel)
+        bindings_path = root / "simulator_bindings.resolved.yaml"
+        bindings_path.write_text(yaml.safe_dump(self.compiler.simulator_bindings.payload, sort_keys=True), encoding="utf-8")
+        # These are source-side bindings. Each live installation binds its channels
+        # to the same typed identifiers and units through its own configuration.
+        serving_contract = {
+            "version": "ti_marl.serving.v1",
+            "input": "typed_runtime_v1",
+            "method_variant": self.method_variant,
+            "output": "TypedActionCommand",
+            "actor": deployment_path.name,
+            "interfaces": interface_path.name,
+            "site_interfaces": interface_files,
+            "training_bindings": bindings_path.name,
+            "contract_version": self.compiler.contract_version,
+            "compatibility_signature": asdict(self.compiler.compatibility_signature),
+            "training_step_seconds": getattr(getattr(self, "forecasts", None), "step_seconds", None),
+            "needs_reservation_solver": self.thesis_method,
+            "requires_community_coordinator": getattr(self, "manager", None) is not None,
+            "actor_constructor": self.actor_constructor,
+            "comparison_settings": dict(self._comparison_settings),
+            "adaptive_reservation_error": getattr(self, "adaptive_reservation_error", None),
+            "evaluation_order_seed": self.evaluation_order_seed,
+            "decision_settings": {key: getattr(self.actor, key) for key in (
+                "step_seconds", "tolerance_soc", "departure_margin_seconds",
+                "reserve_programmes_in_certified_window", "use_partial_ev_outlook",
+                "observe_programme_start_solar", "reservation_failure",
+            ) if hasattr(self.actor, key)},
+            "reservation_error_kw": getattr(self, "reservation_error", None),
+            "metered_export_reserve": getattr(self, "metered_export_reserve", False),
+            "requires_applied_action_feedback": True,
+            "requires_installation_bindings": True,
+        }
         with interface_path.open("w", encoding="utf-8") as handle:
             yaml.safe_dump(
                 self.compiler.resolved_typed_interface(),
@@ -1587,8 +1858,9 @@ class TypedController(BaseAgent):
                     "critic": self.critic_kind,
                     "policy_credit_assignment": self.policy_credit_assignment,
                     **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                    **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
+                    **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
                     **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
+                    **self._comparison_settings,
                 },
                 "actor": self.actor.state_dict(),
                 "critic": self.critic.state_dict(),
@@ -1607,6 +1879,7 @@ class TypedController(BaseAgent):
         torch.save(
             {
                 "format": "ti_marl_deployment_bundle_v1",
+                "serving_contract": serving_contract,
                 **({"extra_policy_state": self._extra_deployment_state(),
                     "hyperparameters": deepcopy(self.config["algorithm"]["hyperparameters"])} if self.thesis_method else {}),
                 "actor": self.actor.state_dict(),
@@ -1614,7 +1887,7 @@ class TypedController(BaseAgent):
                 "actor_group_context": self.actor_group_context_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
+                **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
                 "behavior_cloning_warm_start": self.behavior_cloning is not None,
                 "typed_interfaces": self.compiler.resolved_typed_interface(),
@@ -1657,7 +1930,7 @@ class TypedController(BaseAgent):
                 "critic": self.critic_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
+                **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
             },
             "compatibility_signature": asdict(self.compiler.compatibility_signature),
@@ -1668,7 +1941,8 @@ class TypedController(BaseAgent):
                     "path": model_path.name,
                     "format": "ti_marl_torch",
                     "deployable": False,
-                    "config": {"deployable": False},
+                    "config": {"deployable": False, "serving_contract": serving_contract,
+                               "auxiliary_paths": [deployment_path.name, interface_path.name, bindings_path.name, *interface_files]},
                 }
             ],
         }

@@ -10,6 +10,8 @@ Covers:
 
 from __future__ import annotations
 
+import random
+
 import pytest
 import torch
 
@@ -359,6 +361,34 @@ class TestStateSerialization:
 
 class TestCapacity:
     """Tests for buffer capacity handling."""
+
+    def test_wrapped_sample_and_legacy_restore_follow_fifo_order(self, monkeypatch, tmp_path):
+        cfg = TransformerReplayBufferConfig(capacity=5, batch_size=3)
+        buffer = TransformerReplayBuffer(cfg)
+        tensors = make_experience_tensors(d_model=cfg.d_model, action_dim=cfg.action_dim)
+        for value in range(13):
+            buffer.push(**{**tensors, "rewards": torch.tensor([[float(value)]])})
+
+        payload = buffer.get_state()
+        assert [row.rewards.item() for row in payload["experiences"]] == list(range(8, 13))
+        checkpoint = tmp_path / "historical-replay.pt"
+        torch.save({**payload, "experiences": [tuple(row) for row in payload["experiences"]]}, checkpoint)
+        restored = TransformerReplayBuffer(cfg)
+        restored.set_state(torch.load(checkpoint, weights_only=False))
+        assert restored.buffer[-1].rewards.item() == 12
+
+        # A fixed seed must still choose the same logical rows after wrapping.
+        expected = random.Random(42).sample(list(range(8, 13)), 3)
+
+        def sample_positions(population, size):
+            assert isinstance(population, range)
+            return random.Random(42).sample(population, size)
+
+        monkeypatch.setattr(random, "sample", sample_positions)
+        for source in (buffer, restored):
+            assert source.sample()["rewards"].flatten().tolist() == expected
+            source.push(**{**tensors, "rewards": torch.tensor([[13.]])})
+            assert [row.rewards.item() for row in source.get_state()["experiences"]] == list(range(9, 14))
 
     def test_capacity_overflow_circular(self) -> None:
         """Buffer should act as circular buffer when capacity exceeded."""

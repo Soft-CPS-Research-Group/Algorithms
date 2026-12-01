@@ -30,6 +30,9 @@ def controller(recipe, family):
     agent.family = family
     agent.seed = agent.checkpoint_training_seed = 22
     agent.padded = family == "PaddedMAPPO"
+    if agent.padded:
+        # This small lifecycle fixture uses arbitrary three-column observations.
+        agent.settings = agent.settings.model_copy(update={"critic_pooling": "legacy_site"})
     agent.off_policy = family in {"ThesisMADDPG", "ThesisMATD3"}
     agent.warmup = agent.off_policy and agent.settings.warmup_steps > 0
     sites = ("one", "two")

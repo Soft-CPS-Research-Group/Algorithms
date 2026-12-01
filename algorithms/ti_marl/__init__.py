@@ -1,9 +1,12 @@
-"""Typed-Interface Multi-Agent Reinforcement Learning.
+"""TI-MARL. Serving the actor does not require the training environment."""
 
-The public runtime entrypoint is :class:`TIMARL`. Internal packages keep the
-typed contract/compiler independent from its PPO or MAPPO learning backbone.
-"""
 
-from algorithms.ti_marl.agent import TIMARL
+def __getattr__(name):
+    if name == "TIMARL":
+        from algorithms.ti_marl.agent import TIMARL
+
+        return TIMARL
+    raise AttributeError(name)
+
 
 __all__ = ["TIMARL"]

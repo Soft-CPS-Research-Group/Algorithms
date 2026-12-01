@@ -54,6 +54,20 @@ from algorithms.utils.hierarchical_ppo import (
 )
 
 
+class _CommunityActorExport(nn.Module):
+    """Apply the same state normalisation and deterministic head as the coordinator."""
+
+    def __init__(self, head, mean, std):
+        super().__init__()
+        self.head = head
+        self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float64))
+        self.register_buffer("std", torch.as_tensor(std, dtype=torch.float64))
+
+    def forward(self, state):
+        normalised = ((state.to(torch.float64) - self.mean) / self.std).to(torch.float32)
+        return torch.tanh(self.head(normalised)).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+
+
 class RunningMeanStd:
     """
     Online estimator of mean and variance (Welford's algorithm).
@@ -96,6 +110,7 @@ class CommunityCoordinatorAgent(BaseAgent):
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__()
+        self._export_constructor = (config.get("algorithm") or {}).get("hyperparameters", {})
 
         self.use_raw_observations = True
 
@@ -181,6 +196,10 @@ class CommunityCoordinatorAgent(BaseAgent):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Cache name→index lookups for observations and actions."""
+        self._export_attachment = {
+            "observation_names": observation_names, "action_names": action_names, "metadata": metadata or {},
+        }
+
         self._obs_index    = [{n: i for i, n in enumerate(ns)} for ns in observation_names]
         self._action_index = [{n: i for i, n in enumerate(ns)} for ns in action_names]
         self._action_dims  = [len(ns) for ns in action_names]
@@ -285,6 +304,11 @@ class CommunityCoordinatorAgent(BaseAgent):
         self._ret_rms.update(self._return_running)
         scaled_reward = float(raw_reward / max(float(self._ret_rms.std), 1e-8))
 
+        # Bootstrap once from the cutoff observation. Keep done in the buffer
+        # so GAE cannot leak into the following episode.
+        if truncated and not terminated:
+            scaled_reward = scaled_reward + self._gamma * self._successor_value(next_observations)
+
         self.rollout_buffer.add(
             community = self._cached_community,
             buildings = self._cached_buildings,
@@ -317,7 +341,11 @@ class CommunityCoordinatorAgent(BaseAgent):
         dummy_input = torch.randn(1, in_dim)
 
         torch.onnx.export(
-            self.actor_critic.actor_head,
+            _CommunityActorExport(
+                self.actor_critic.actor_head,
+                np.concatenate([self._community_rms.mean, self._building_rms.mean]),
+                np.concatenate([self._community_rms.std, self._building_rms.std]),
+            ),
             dummy_input,
             str(export_path),
             export_params=True,
@@ -546,7 +574,7 @@ class CommunityCoordinatorAgent(BaseAgent):
 
     # ──────────────────────── Internal: learning ────────────────────────
 
-    def _learn_from_rollout(self, next_observations: List[np.ndarray], done: bool) -> None:
+    def _successor_value(self, next_observations):
         raw_next_community = self._build_community_context(next_observations)
         raw_next_buildings = self._build_building_features(next_observations)
         norm_next_community, norm_next_buildings = self._normalize_state(
@@ -557,14 +585,13 @@ class CommunityCoordinatorAgent(BaseAgent):
 
         with torch.no_grad():
             _, _, _, last_value_t = self.actor_critic.get_action_and_value(
-                community_t, buildings_t
+                community_t, buildings_t, deterministic=True
             )
+        return float(last_value_t.item())
 
+    def _learn_from_rollout(self, next_observations, done: bool) -> None:
         self.rollout_buffer.compute_gae(
-            last_value = float(last_value_t.item()),
-            last_done  = done,
-            gamma      = self._gamma,
-            gae_lambda = self._gae_lambda,
+            self._successor_value(next_observations), done, self._gamma, self._gae_lambda
         )
         self._run_ppo_update()
         self.rollout_buffer.reset()

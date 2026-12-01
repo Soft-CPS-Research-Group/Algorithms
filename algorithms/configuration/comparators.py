@@ -113,6 +113,7 @@ class AttentionSettings(MAPPOSettings):
 
 class PaddedSettings(MAPPOSettings):
     reference_sites: int | None = Field(default=None, gt=0)
+    critic_pooling: Literal["equipment", "legacy_site"] = "equipment"
     pad_storage: int = Field(default=1, ge=0)
     pad_ev: int = Field(default=18, ge=0)
     pad_deferrable: int = Field(default=3, ge=0)

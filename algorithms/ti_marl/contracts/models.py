@@ -175,6 +175,9 @@ class ObservationPart:
     criticality: str = "operational"
     age_seconds: float = 0.0
     normalisation: str = "signed_log1p"
+    quality: QualityState = QualityState.NOMINAL
+    fault_modes: Tuple[str, ...] = ()
+    source_feature: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +213,11 @@ class ActionGroupInstance:
     reservation_profile: Tuple[Tuple[str, float], ...] = ()
     phase_weights: Tuple[Tuple[str, float], ...] = ()
     output_unconfirmed: bool = False
+    related_entity_ids: Optional[Tuple[str, ...]] = None
+    retired_pending_service: bool = False
+    pending_service_kwh: Optional[float] = None
+    # Contractual terms recovered from the ledger (field, value now, observation age in seconds).
+    retained_service: Tuple[Tuple[str, float, Optional[float]], ...] = ()
 
 
 @dataclass(frozen=True)

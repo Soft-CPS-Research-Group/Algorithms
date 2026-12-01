@@ -18,6 +18,39 @@ if TYPE_CHECKING:
     from algorithms.runtime.controller import SimulationController
 
 
+class RewardStatistics:
+    """Online, position-wise statistics for variable-width reward vectors."""
+
+    def __init__(self):
+        self.sums = np.zeros(0)
+        self.counts = np.zeros(0, dtype=np.int64)
+        self.minima = np.zeros(0)
+        self.maxima = np.zeros(0)
+
+    def observe(self, rewards):
+        values = np.asarray(rewards, dtype=np.float64).reshape(-1)
+        n = len(values)
+        extra = n - len(self.counts)
+        if extra > 0:
+            self.sums = np.pad(self.sums, (0, extra))
+            self.counts = np.pad(self.counts, (0, extra))
+            self.minima = np.pad(self.minima, (0, extra), constant_values=np.inf)
+            self.maxima = np.pad(self.maxima, (0, extra), constant_values=-np.inf)
+        valid = ~np.isnan(values)
+        self.counts[:n] += valid
+        np.add(self.sums[:n], values, where=valid, out=self.sums[:n])
+        np.fmin(self.minima[:n], values, out=self.minima[:n])
+        np.fmax(self.maxima[:n], values, out=self.maxima[:n])
+
+    def summary(self):
+        return {
+            "sum": self.sums,
+            "mean": self.sums / np.maximum(self.counts, 1),
+            "min": np.where(self.counts, self.minima, 0.0),
+            "max": np.where(self.counts, self.maxima, 0.0),
+        }
+
+
 def run_episodes(
     self: "SimulationController",
     episodes=None,
@@ -40,7 +73,7 @@ def run_episodes(
         self._episode_execution_history = []
     self.learning_step = getattr(self, "learning_step", 0)
 
-    total_rewards_across_episodes = []  # To track overall reward trends
+    overall_rewards = RewardStatistics()
     tracking = self.config.get("tracking", {})
     progress_log_interval = tracking.get("log_progress_interval_seconds", 60.0)
     audit_settings = tracking.get("action_audit")
@@ -50,7 +83,7 @@ def run_episodes(
         from algorithms.configuration.common import ActionAuditConfig
         from algorithms.runtime.action_audit import RequestedActionAudit
 
-        audit_view = ComparatorView(ActionAuditConfig.model_validate(audit_settings))
+        audit_config = ActionAuditConfig.model_validate(audit_settings)
 
     for episode in range(getattr(self, "_resume_episode", 0), episodes):
         self._at_episode_boundary = False
@@ -60,6 +93,10 @@ def run_episodes(
         )
         if getattr(self, "community_episode_source", None) is not None:
             self.select_community_episode(episode, training=not episode_deterministic)
+        if audit_settings and (audit_view is None or getattr(self, "community_episode", None)):
+            # A calendar can replace every site. Its first attachment selects the
+            # episode's forecast archive and commissioned service contracts.
+            audit_view = ComparatorView(audit_config)
         phase_name = "evaluation" if episode_deterministic else "training"
         logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
         next_log_at = 0.0
@@ -217,7 +254,17 @@ def run_episodes(
         terminated = False
         truncated = False
         time_step = comparison.start if comparison else 0
-        rewards_list = []  # Stores rewards per step
+        episode_rewards = RewardStatistics()
+        last_rewards = None
+        recording = None
+        if episode_deterministic and getattr(self.model, "_export_references", None) is not None:
+            from algorithms.export.recorded import DecisionRecording, needs_recording
+
+            if needs_recording(self.config.get("pipeline", [])):
+                if getattr(self, "_offline_recording", None) is not None:
+                    self._offline_recording.close()
+                origin = getattr(self.episode_tracker, "episode_start_time_step", 0) or 0
+                recording = self._offline_recording = DecisionRecording(episode, int(origin))
 
         while not (terminated or truncated):
             step_start_time = time.perf_counter()
@@ -327,6 +374,8 @@ def run_episodes(
                 step_total=episode_step_total,
                 global_step_total=global_step_total,
             )
+            requested_exceedance = None
+            contract_issues = {}
             if audit:
                 period = "episode"
                 if comparison:
@@ -334,6 +383,20 @@ def run_episodes(
                         "scored_week" if time_step < comparison.start + WEEK else "service_followup"
                     )
                 audit_record = audit.before(self, actions, time_step, period=period)
+                contract_issues = {
+                    site: row["contract_rating_issue"]
+                    for site, row in audit_record["sites"].items()
+                    if row.get("contract_rating_issue")
+                }
+                excesses = [
+                    site["requested_exceedance_kwh"] for site in audit_record["sites"].values()
+                ]
+                if all(value is not None for value in excesses):
+                    requested_exceedance = math.fsum(excesses)
+            if requested_exceedance is None and not contract_issues:
+                measure_request = getattr(self.model, "operating_request_exceedance", None)
+                if callable(measure_request):
+                    requested_exceedance = measure_request(self.env, actions)
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             if parallel_training:
                 collector.dispatch()
@@ -342,6 +405,10 @@ def run_episodes(
                         time.perf_counter() - phase_start_time
                     )
                     phase_start_time = time.perf_counter()
+            if recording is not None:
+                # The successor can already contain a different set of sites and actuators.
+                decision_buildings = tuple(self._resolve_building_names())
+                decision_labels = tuple(tuple(row) for row in self.action_names)
             simulator_step = self.simulator.step(env_actions)
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
@@ -353,6 +420,8 @@ def run_episodes(
                 )
                 if softcps_terminated and not terminated:
                     step_info = {**step_info, "algorithms_calendar_truncation": True}
+            if recording is not None:
+                recording.append(time_step, decision_buildings, decision_labels, actions)
             self._last_step_duration_seconds = simulator_step.duration_seconds
             if should_profile_step:
                 runtime_profile_metrics["Runtime/env_step_seconds"] = (
@@ -369,6 +438,8 @@ def run_episodes(
             if self._entity_interface_mode:
                 self._entity_next_payload = next_observations_raw
                 self._entity_step_info = dict(step_info or {})
+                if simulator_step.duration_seconds is not None:
+                    self._entity_step_info["duration_seconds"] = simulator_step.duration_seconds
             self._write_phase_progress(
                 phase="env_step_end",
                 episode=episode,
@@ -447,28 +518,18 @@ def run_episodes(
                 feedback = getattr(self.model, "interval_reward_feedback", None)
                 if not callable(feedback) and score is not None:
                     feedback = score.feedback
+                if contract_issues:
+                    self._entity_step_info["contract_rating_issues"] = contract_issues
                 if callable(feedback):
-                    if audit:
+                    if requested_exceedance is not None:
                         from algorithms.ti_marl.runtime.reward_feedback import merge_reward_evidence
 
                         # Training charges the same pre-correction request measured
                         # for evaluation, including any site under BAU fallback.
-                        excess = [
-                            site["requested_exceedance_kwh"]
-                            for site in audit_record["sites"].values()
-                        ]
-                        contract_issues = {
-                            site: row["contract_rating_issue"]
-                            for site, row in audit_record["sites"].items()
-                            if row.get("contract_rating_issue")
-                        }
-                        if contract_issues:
-                            self._entity_step_info["contract_rating_issues"] = contract_issues
-                        if all(value is not None for value in excess):
-                            self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
-                                self._entity_step_info.get("thesis_reward_terms", {}),
-                                {"proposal_exceedance_kwh": math.fsum(excess)},
-                            )
+                        self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
+                            self._entity_step_info.get("thesis_reward_terms", {}),
+                            {"proposal_exceedance_kwh": requested_exceedance},
+                        )
                     self._entity_step_info.update(
                         feedback(self.env, time_step, self._entity_step_info)
                     )
@@ -487,7 +548,8 @@ def run_episodes(
                 global_step_total=global_step_total,
                 rewards=rewards,
             )
-            rewards_list.append(rewards)
+            episode_rewards.observe(rewards)
+            last_rewards = rewards
 
             topology_transition_recorded = False
             if self._topology_changed_during_step:
@@ -892,7 +954,6 @@ def run_episodes(
         on_episode_end = getattr(self.model, "on_episode_end", None)
         if callable(on_episode_end):
             episode_boundary_step = max(time_step - 1, 0)
-            last_rewards = rewards_list[-1] if rewards_list else None
             self._write_phase_progress(
                 phase="model_episode_end_start",
                 episode=episode,
@@ -949,6 +1010,9 @@ def run_episodes(
                 rewards=last_rewards,
                 force=True,
             )
+        objective = getattr(self.model, "episode_objective", None)
+        if callable(objective):
+            self._episode_execution_history[-1].update(objective())
         boundary_training_metrics = self._consume_model_training_metrics()
         if boundary_training_metrics:
             if metrics_active(mlflow):
@@ -959,7 +1023,6 @@ def run_episodes(
                     self.global_step,
                 )
 
-        last_rewards = rewards_list[-1] if rewards_list else None
         self._write_phase_progress(
             phase="episode_export_start",
             episode=episode,
@@ -1001,7 +1064,7 @@ def run_episodes(
                 episode=episode,
                 step=time_step - 1,
                 global_step=self.global_step,
-                rewards=rewards_list[-1],
+                rewards=last_rewards,
                 episode_total=episodes,
                 step_total=episode_step_total,
                 global_step_total=global_step_total,
@@ -1012,55 +1075,8 @@ def run_episodes(
                 },
             )
 
-        # Compute rewards statistics for this episode
-        reward_vectors = [
-            np.asarray(step_rewards, dtype=np.float64).reshape(-1) for step_rewards in rewards_list
-        ]
-        if len(reward_vectors) == 0:
-            rewards_array = np.zeros((0, 0), dtype=np.float64)
-        else:
-            max_agents = max(vector.shape[0] for vector in reward_vectors)
-            rewards_array = np.full((len(reward_vectors), max_agents), np.nan, dtype=np.float64)
-            for row, vector in enumerate(reward_vectors):
-                rewards_array[row, : vector.shape[0]] = vector
-
-        if rewards_array.size == 0:
-            rewards_summary = {
-                "sum": np.array([], dtype=np.float64),
-                "mean": np.array([], dtype=np.float64),
-                "min": np.array([], dtype=np.float64),
-                "max": np.array([], dtype=np.float64),
-            }
-        else:
-            valid_mask = ~np.isnan(rewards_array)
-            valid_counts = valid_mask.sum(axis=0)
-            sums = np.nansum(rewards_array, axis=0)
-            means = np.divide(
-                sums, np.maximum(valid_counts, 1), where=np.maximum(valid_counts, 1) > 0
-            )
-            mins = np.array(
-                [
-                    np.nanmin(rewards_array[:, i]) if valid_counts[i] > 0 else 0.0
-                    for i in range(rewards_array.shape[1])
-                ],
-                dtype=np.float64,
-            )
-            maxs = np.array(
-                [
-                    np.nanmax(rewards_array[:, i]) if valid_counts[i] > 0 else 0.0
-                    for i in range(rewards_array.shape[1])
-                ],
-                dtype=np.float64,
-            )
-            rewards_summary = {
-                "sum": sums,
-                "mean": means,
-                "min": mins,
-                "max": maxs,
-            }
-
-        # Store rewards for global tracking
-        total_rewards_across_episodes.append(rewards_summary["sum"])
+        rewards_summary = episode_rewards.summary()
+        overall_rewards.observe(rewards_summary["sum"])
 
         # Log episode statistics
         episode_metrics = score.finish(self, episode) if score is not None else {}
@@ -1086,53 +1102,7 @@ def run_episodes(
             episode_duration,
         )
 
-    # Aggregate rewards across episodes
-    if len(total_rewards_across_episodes) == 0:
-        total_rewards_matrix = np.zeros((0, 0), dtype=np.float64)
-    else:
-        max_agents = max(
-            np.asarray(values).reshape(-1).shape[0] for values in total_rewards_across_episodes
-        )
-        total_rewards_matrix = np.full(
-            (len(total_rewards_across_episodes), max_agents), np.nan, dtype=np.float64
-        )
-        for row, values in enumerate(total_rewards_across_episodes):
-            vector = np.asarray(values, dtype=np.float64).reshape(-1)
-            total_rewards_matrix[row, : vector.shape[0]] = vector
-
-    # Compute overall statistics across episodes
-    if total_rewards_matrix.size == 0:
-        overall_rewards_summary = {
-            "sum": np.array([], dtype=np.float64),
-            "mean": np.array([], dtype=np.float64),
-            "min": np.array([], dtype=np.float64),
-            "max": np.array([], dtype=np.float64),
-        }
-    else:
-        valid_mask = ~np.isnan(total_rewards_matrix)
-        valid_counts = valid_mask.sum(axis=0)
-        sums = np.nansum(total_rewards_matrix, axis=0)
-        means = np.divide(sums, np.maximum(valid_counts, 1), where=np.maximum(valid_counts, 1) > 0)
-        mins = np.array(
-            [
-                np.nanmin(total_rewards_matrix[:, i]) if valid_counts[i] > 0 else 0.0
-                for i in range(total_rewards_matrix.shape[1])
-            ],
-            dtype=np.float64,
-        )
-        maxs = np.array(
-            [
-                np.nanmax(total_rewards_matrix[:, i]) if valid_counts[i] > 0 else 0.0
-                for i in range(total_rewards_matrix.shape[1])
-            ],
-            dtype=np.float64,
-        )
-        overall_rewards_summary = {
-            "sum": sums,
-            "mean": means,
-            "min": mins,
-            "max": maxs,
-        }
+    overall_rewards_summary = overall_rewards.summary()
 
     # Log overall statistics
     overall_metrics = {}

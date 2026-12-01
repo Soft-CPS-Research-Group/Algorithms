@@ -41,6 +41,7 @@ class IndividualDomain:
 
     def __init__(self, snapshot, site, seconds, tolerance, seed):
         obs = _parts_by_sensor(snapshot, site)
+        self.fixed_modes = {}
         self.group_order = group_order_for(snapshot, site, seed)
         self.dt = seconds
         self.units = {}
@@ -100,6 +101,14 @@ class ComparatorView:
 
     _prepare_outlook = OperatingControl._prepare_outlook
 
+    def _compile_outlook(self, payload, info):
+        # A transition can prepare the successor before the decision hook runs.
+        if getattr(self, "_export_references", None) == []:
+            from algorithms.export.entity_history import capture
+
+            self._export_context_history = capture(self)
+        return self._prepare_outlook(self.compiler.compile(payload), payload, info)
+
     def attach_environment(self, *, metadata, action_names, action_space, **kwargs):
         self._attachment = {
             **kwargs,
@@ -147,6 +156,13 @@ class ComparatorView:
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
         self.compiler.episode_start_time_step = (info or {}).get("episode_start_time_step", 0)
+        samples = getattr(self, "_export_references", None)
+        if samples is not None and len(samples) < self._export_reference_limit:
+            from algorithms.export.entity_policy import capture_frame
+            from algorithms.export.support import ENTITY_POLICIES
+
+            if getattr(self, "agent_name", None) in ENTITY_POLICIES:
+                self._export_entity_frame = capture_frame(self, observation_payload, info)
         meta = observation_payload.get("meta", {})
         candidate = getattr(self, "next_snapshot", None) or getattr(self, "following", None)
         if (
@@ -156,8 +172,7 @@ class ComparatorView:
         ):
             self.snapshot = candidate
         else:
-            snapshot = self.compiler.compile(observation_payload)
-            self.snapshot = self._prepare_outlook(snapshot, observation_payload, info)
+            self.snapshot = self._compile_outlook(observation_payload, info)
         if self.initial_population is None:
             population = len(self.snapshot.agent_ids)
             expected = getattr(self.settings, "reference_sites", None)
@@ -221,7 +236,7 @@ class ComparatorView:
         )
         return LocalActionBundle(site, decisions, ({"reason": str(reason), "verified": False},))
 
-    def reservation(self, agent_id):
+    def reservation(self, agent_id, *, allow_partial_forecast_horizon=True):
         return SiteReservation.from_snapshot(
             self.snapshot,
             agent_id,
@@ -229,6 +244,7 @@ class ComparatorView:
             tolerance_soc=self.settings.ev_service_tolerance_ratio,
             reserve_programmes_in_certified_window=self.settings.reserve_programmes_in_certified_window,
             budget_seconds=self.settings.reservation_budget_seconds,
+            allow_partial_forecast_horizon=allow_partial_forecast_horizon,
         )
 
 

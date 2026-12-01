@@ -18,9 +18,9 @@ Select extras for the work being performed:
 | Extra | Purpose |
 | --- | --- |
 | `training` | Simulator 2.2.0, PyTorch, numerical runtime and telemetry |
-| `export` | ONNX serialization |
+| `export` | ONNX serialization and replay verification |
 | `tracking` | MLflow 2.19 |
-| `offline` | Parquet transition datasets |
+| `offline` | Parquet transition datasets and streaming JSON archives |
 | `solver` | SciPy MILP/LP research oracles |
 | `dev` | Tests, ONNX runtime verification, Ruff, mypy and wheel build |
 
@@ -34,7 +34,7 @@ pip check
 
 The exact dependency snapshot verified by the clean Linux x86_64 / Python 3.10
 CPU job is [lock-cpu-py310-linux-x86_64.txt](../../requirements/lock-cpu-py310-linux-x86_64.txt).
-To reproduce that dependency selection, install this file, then `pip install . --no-deps`.
+Install this file, then `pip install '.[export,offline]' -c constraints/runtime-py310.txt` to include ONNX Runtime for replay and ijson for streaming archives.
 The lock pins transitive versions but has no wheel hashes; it is platform-specific.
 
 MLflow is absent from this installation. Install `.[tracking]` to enable it.

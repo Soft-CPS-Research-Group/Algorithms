@@ -22,35 +22,38 @@ from algorithms.comparators.constructor import MODES
 from algorithms.comparators.hybrid_networks import mlp
 from algorithms.comparators.interface import (
     ComparatorInterface,
-    IndividualDomain,
     preparation_artifact,
-)
-from algorithms.comparators.observation_features import READING_WIDTH
-from algorithms.comparators.reduced_views import (
-    EQUIPMENT_FIELDS,
-    FAULT_MODES,
-    HORIZON,
-    fault_flags,
-    meter_vector,
-    released_parts,
-    site_context,
-    site_fields,
-    site_width,
 )
 from algorithms.configuration.comparators import PASPOSettings
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.runtime.atomic import atomic_json
 from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
 from algorithms.ti_marl.learning.operating_reward import operating_reward
-from algorithms.ti_marl.runtime.reservation import SiteReservation
-from algorithms.ti_marl.runtime.reservation_inputs import (
-    read_site_inputs,
+from algorithms.ti_marl.runtime.charging_view import (
+    PANEL_FORECAST_SIZE,
+    PANEL_METER_SIZE,
+    PANEL_OBSERVATION_SCHEMA,
+    forecast_vector,
+    meter_records,
+    meter_vector,
 )
+from algorithms.ti_marl.runtime.fixed_allocation import (
+    FIXED_MODES,
+    SLOT_LIMITS,
+    SLOT_METERS,
+    fixed_allocation_domain,
+    slot_limit_reading,
+)
+from algorithms.ti_marl.runtime.forecasts import HORIZON
+from algorithms.ti_marl.runtime.issued_forecasts import JoinedForecast
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
-from algorithms.ti_marl.runtime.reservation_solver import ReservationInfeasible
+from algorithms.ti_marl.runtime.reservation_solver import (
+    ReservationInfeasible,
+    ReservationUnavailable,
+)
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
-PREPARATION_SCHEMA = "paspo-debias-v3"
+PREPARATION_SCHEMA = "paspo-debias-v4"
 MAX_DOMAINS = 256
 SAMPLES_PER_DOMAIN = 256
 MAX_DOMAIN_PROPOSALS = 100_000
@@ -134,79 +137,15 @@ def debias_samples(model, ordered, rng, budget):
     raise ValueError("PASPO de-biasing unavailable within the declared proposal budget")
 
 
-FIXED_MODES = ("IDLE", "START", "CHARGE_EV")
-
-
-class AllocationView:
-    """Fixed-layout observation shared with other policies in the allocation comparison."""
-
-    def __init__(self, slots, site, registry):
-        self.slots = slots
-        self.fields = site_fields(registry)
-        declared = registry.for_agent(site).constraints
-        names = [
-            "charging_headroom_kw",
-            "export_headroom_kw",
-            *(
-                f"{direction}_phase_{phase}_headroom_kw"
-                for direction in ("charging", "export")
-                for phase in ("L1", "L2", "L3")
-            ),
-            *(
-                name
-                for name, cfg in declared.items()
-                if isinstance(cfg, dict) and cfg.get("members")
-            ),
-        ]
-        self.limits = tuple(sorted({f"{site}:{name}" for name in names}))
-        self.width = (
-            site_width(self.fields, incentive=True)
-            + len(slots)
-            * (len(EQUIPMENT_FIELDS) * READING_WIDTH + len(FAULT_MODES) + len(FIXED_MODES) + 2)
-            + len(self.limits) * (2 * HORIZON + 3 + len(slots))
-        )
-
-    def encode(self, snapshot, site, fixed_modes):
-        shared, equipment = released_parts(snapshot, site)
-        groups = {g.group_id: g for g in snapshot.groups_for(site)}
-        curve = next(c for c in snapshot.outlooks if c.site == site)
-        values = list(site_context(snapshot, site, curve, self.fields, shared, incentive=True))
-        for key in self.slots:
-            group = groups[key]
-            parts = equipment.get(group.module_id, {})
-            values.extend(meter_vector(parts, EQUIPMENT_FIELDS))
-            values.extend(fault_flags(snapshot, site, parts))
-            values.extend(float(fixed_modes[key] == mode) for mode in FIXED_MODES)
-            values.extend((float(group.enabled), np.arcsinh(group.max_charge_power_kw)))
-        limits = {
-            c.constraint_id: c
-            for c in snapshot.constraints
-            if c.owner_agent_id == site and c.active
-        }
-        if set(limits) - set(self.limits):
-            raise ValueError("Unexpected constraint in the reduced fixed layout")
-        for key in self.limits:
-            limit = limits.get(key)
-            exists = limit is not None
-            values.extend(
-                (
-                    float(exists),
-                    np.arcsinh(limit.upper_bound or 0.0) if exists else 0.0,
-                    np.arcsinh(limit.nameplate_kw or 0.0) if exists else 0.0,
-                )
-            )
-            weights = {} if not exists else dict(limit.member_group_coefficients)
-            members = set(limit.member_group_ids or self.slots) if exists else set()
-            values.extend(weights.get(slot, float(slot in members)) for slot in self.slots)
-            envelope = snapshot.reservation_envelopes.get(key, ())
-            for j in range(HORIZON):
-                values.extend((np.arcsinh(envelope[j]), 1.0) if j < len(envelope) else (0.0, 0.0))
-        return torch.tensor(values, dtype=torch.float32)
-
-
 class AllocationPolicy(nn.Module):
-    def __init__(self, slots, inputs):
+    def __init__(self, slots):
         super().__init__()
+        inputs = (
+            HORIZON
+            + PANEL_FORECAST_SIZE
+            + slots
+            * (PANEL_METER_SIZE * (len(SLOT_METERS) + len(SLOT_LIMITS)) + len(FIXED_MODES) + 2)
+        )
         self.encoder = mlp(inputs, 128, 128)
         self.heads = nn.ModuleList(mlp(128 + 2 * slots + 2, 128, 2) for _ in range(slots))
         self.critic = mlp(inputs, 128, 1)
@@ -232,7 +171,7 @@ def fit_preparation(payload, modes, seed, manifest, site, reservation_contract):
         or payload.get("reservation_contract") != reservation_contract
     ):
         raise ValueError(
-            "PASPO requires the matching v3 preparation, reservation settings, fixed modes and seed"
+            "PASPO requires the matching preparation, reservation settings, fixed modes and seed"
         )
     check_source(payload["provenance"], manifest, teacher="bau", site=site)
     start, stop = payload["replay_start"], payload["replay_end_exclusive"]
@@ -304,55 +243,6 @@ def joint_ratio_and_kl(log_ratios):
     return joint.exp(), float(detached.expm1() - detached)
 
 
-def fixed_allocation_domain(status, site, modes, options, *, preparation=False):
-    """Build the same current modes, lexicographic slots and reservations for every reduced policy."""
-    group_types = {g.group_id: g.group_type for g in status.groups_for(site)}
-    if group_types.keys() != modes.keys():
-        raise ValueError("PASPO fixed mode map differs from the declared equipment inventory")
-    for key, mode in modes.items():
-        if mode not in MODES[group_types[key]]:
-            raise ValueError(
-                f"PASPO fixed mode {mode} is incompatible with {key} ({group_types[key]})"
-            )
-    inputs = read_site_inputs(status, site, 900, options.ev_service_tolerance_ratio)
-    # Optimise protected service inside the fixed-mode problem. An unrestricted
-    # service optimum can require starting the washer in a slot declared IDLE.
-    individual = IndividualDomain(status, site, 900, options.ev_service_tolerance_ratio, 0)
-    fixed = {}
-    equipment = []
-    for unit in inputs.equipment:
-        options_now = individual.equipment_modes(unit.key)
-        requested = modes[unit.key]
-        mode = requested if requested in options_now else "IDLE"
-        if mode not in options_now:
-            raise ReservationInfeasible(f"{unit.key} cannot take its fixed mode {mode}")
-        fixed[unit.key] = mode
-        equipment.append(
-            replace(
-                unit,
-                modes=tuple(
-                    replace(port, available_now=port.available_now and port.name == mode)
-                    for port in unit.modes
-                ),
-            )
-        )
-    inputs = replace(inputs, equipment=tuple(equipment))
-    domain = SiteReservation.plan(
-        inputs,
-        step_seconds=900,
-        group_order=tuple(sorted(u.key for u in inputs.equipment)),
-        reserve_programmes_in_certified_window=options.reserve_programmes_in_certified_window,
-        budget_seconds=options.sample_domain_budget_seconds
-        if preparation
-        else options.reservation_budget_seconds,
-    )
-    if set(domain.units) != set(modes):
-        raise ValueError("PASPO fixed mode map differs from the declared equipment inventory")
-    for key in domain.group_order:
-        domain.select_mode(key, fixed[key])
-    return domain
-
-
 def deterministic_beta(distribution, statistic):
     if statistic == "mean":
         return distribution.mean
@@ -386,8 +276,7 @@ class PASPO(ComparatorInterface):
         if len(sites) != 1:
             raise ValueError("Select exactly one reduced site")
         self.site = sites[0]
-        self.view = AllocationView(self.slots, self.site, self.compiler.interface_registry)
-        self.network = AllocationPolicy(len(self.slots), self.view.width)
+        self.network = AllocationPolicy(len(self.slots))
         self.manifest = (
             read_sources(settings.archive_sources_path) if settings.phase != "evaluate" else None
         )
@@ -504,9 +393,43 @@ class PASPO(ComparatorInterface):
         if self.teacher is not None:
             self.teacher.attach_environment(**kwargs)
 
-    def _domain(self, status, site):
+    def _domain(self, site):
+        options = self.settings
         return fixed_allocation_domain(
-            status, site, self.modes, self.settings, preparation=self.gather
+            self.snapshot,
+            site,
+            self.modes,
+            tolerance_soc=options.ev_service_tolerance_ratio,
+            reserve_programmes=options.reserve_programmes_in_certified_window,
+            budget=options.sample_domain_budget_seconds
+            if self.gather
+            else options.reservation_budget_seconds,
+        )
+
+    def _view(self, snapshot, site):
+        obs = meter_records(snapshot, site)
+        groups = {g.group_id: g for g in snapshot.groups_for(site)}
+        values = []
+        for key in self.slots:
+            group = groups[key]
+            row = obs.get(group.module_id, {})
+            for field in SLOT_METERS:
+                values.extend(meter_vector(row.get(field)))
+            for kind in SLOT_LIMITS:
+                reading = slot_limit_reading(snapshot, site, key, kind, obs.get("self", {}))
+                values.extend(meter_vector(reading))
+            values.extend(float(self.modes[key] == mode) for mode in FIXED_MODES)
+            values.extend((float(group.enabled), np.arcsinh(group.max_charge_power_kw)))
+        curve = next((c for c in snapshot.outlooks if c.site == site), None)
+        signal = getattr(snapshot, "incentives_by_site", {}).get(
+            site, getattr(snapshot, "incentive", ())
+        )
+        if not len(signal):
+            signal = (0.0,) * HORIZON
+        if len(signal) != HORIZON:
+            raise ValueError("The reduced coordinator curve must cover 96 quarter-hours")
+        return torch.tensor(
+            (*values, *signal, *forecast_vector(snapshot, site, curve)), dtype=torch.float32
         )
 
     @torch.no_grad()
@@ -534,13 +457,20 @@ class PASPO(ComparatorInterface):
         ):
             raise ValueError("PASPO exceeds the short budget after counting BAU preparation")
         try:
-            domain = self._domain(self.snapshot, site)
-        except ReservationInfeasible:
-            if not self.gather:
-                raise
-            # Empty fixed-mode polytopes are ineligible for de-biasing. Preserve the
-            # BAU transition in the short-budget accounting and continue chronologically.
-            return self.teacher.predict(observations, deterministic=True)
+            return self._predict(site, observations, deterministic)
+        except ReservationUnavailable as exc:
+            if self.gather:
+                return self.teacher.predict(observations, deterministic=True)
+            bundle = LocalActionBundle(
+                site,
+                tuple(ActionDecision(key, "IDLE", 0.0, 0) for key in self.slots),
+                ({"reason": str(exc), "verified": False},),
+            )
+            self.sample = Allocation(self._view(self.snapshot, site), (), bundle)
+            return self.codec.encode(self.snapshot, (bundle,))
+
+    def _predict(self, site, observations, deterministic):
+        domain = self._domain(site)
         if self.gather:
             ordered = [
                 (key, domain.controls[key, 0, "CHARGE_EV"])
@@ -562,7 +492,7 @@ class PASPO(ComparatorInterface):
                 )
             return self.teacher.predict(observations, deterministic=True)
 
-        view = self.view.encode(self.snapshot, site, domain.fixed_modes)
+        view = self._view(self.snapshot, site)
         state = self.network.encoder(view)
         prefix = torch.zeros(len(self.slots) * 2)
         decisions, trace = {}, []
@@ -599,7 +529,7 @@ class PASPO(ComparatorInterface):
             decisions[key] = ActionDecision(
                 key, mode, fraction, MODES[groups[key].group_type].index(mode)
             )
-        bundle = LocalActionBundle(site, tuple(decisions[key] for key in domain.group_order))
+        bundle = LocalActionBundle(site, tuple(decisions[key] for key in self.slots))
         self.sample = Allocation(view, tuple(trace), bundle)
         return self.codec.encode(self.snapshot, (bundle,))
 
@@ -608,6 +538,9 @@ class PASPO(ComparatorInterface):
         if self.settings.coordinator_condition == "neutral":
             return snapshot
         record = self.archive.at(snapshot.clock_seconds).get(self.site, {}) if self.archive else {}
+        # Auxiliary curves retain their original issue and delivery grid.
+        if isinstance(record, JoinedForecast):
+            record = record.primary
         values = record.get("coordinator_curve")
         if values is None:
             raise ValueError("Missing issued coordinator curve for the reduced allocation")
@@ -627,9 +560,7 @@ class PASPO(ComparatorInterface):
         if self.gather:
             return
         self.info = info or {}
-        self.following = self._prepare_outlook(
-            self.compiler.compile(next_observation_payload), next_observation_payload, self.info
-        )
+        self.following = self._compile_outlook(next_observation_payload, self.info)
 
     def on_episode_end(self, *, episode, training):
         if self.gather:
@@ -686,10 +617,7 @@ class PASPO(ComparatorInterface):
                 update_step and len(self.rollout) + 1 >= self.settings.rollout_steps
             )
             if not terminated and ending_rollout:
-                next_domain = self._domain(self.following, bundle.agent_id)
-                next_view = self.view.encode(
-                    self.following, bundle.agent_id, next_domain.fixed_modes
-                )
+                next_view = self._view(self.following, bundle.agent_id)
                 bootstrap = float(self.network.critic(next_view))
         done = terminated or truncated
         self.rollout.append((self.sample, reward, bootstrap, done))
@@ -748,8 +676,7 @@ class PASPO(ComparatorInterface):
             "schema": PREPARATION_SCHEMA,
             "fixed_modes": self.modes,
             "slots": self.slots,
-            "site_fields": self.view.fields,
-            "limit_keys": self.view.limits,
+            "observation_schema": PANEL_OBSERVATION_SCHEMA,
             "reservation": self.reservation_contract,
             "fitted_slots": sorted(self.fitted_slots),
             "deterministic_statistic": self.settings.deterministic_statistic,
@@ -770,10 +697,10 @@ class PASPO(ComparatorInterface):
                 "reservation_contract": self.reservation_contract,
                 "fitted_slots": sorted(self.fitted_slots),
                 "coordinator_condition": self.settings.coordinator_condition,
-                "site_fields": self.view.fields,
-                "limit_keys": self.view.limits,
+                "site": self.site,
                 "slots": self.slots,
                 "fixed_modes": self.modes,
+                "observation_schema": PANEL_OBSERVATION_SCHEMA,
                 "policy": self.network.state_dict(),
                 "opt": self.optimizer.state_dict(),
             },
@@ -783,11 +710,12 @@ class PASPO(ComparatorInterface):
 
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if state.get("observation_schema") != PANEL_OBSERVATION_SCHEMA:
+            raise ValueError("PASPO checkpoint observation schema differs")
         if (
             state.get("view_schema") != PREPARATION_SCHEMA
             or state.get("reservation_contract") != self.reservation_contract
-            or state.get("site_fields") != self.view.fields
-            or state.get("limit_keys") != self.view.limits
+            or state.get("site") != self.site
             or self.slots != state["slots"]
             or state.get("fixed_modes") != self.modes
         ):

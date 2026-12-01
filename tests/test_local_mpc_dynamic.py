@@ -303,7 +303,8 @@ def test_dynamic_attachment_fault_and_recovery(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("demand_and_solar", ["issued", "perfect"])
-def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_solar):
+@pytest.mark.parametrize("candidate", ["previous_day", "four_matching_days_with_ev"])
+def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_solar, candidate):
     # An intentionally absent charger file ensures an EV cannot be selected by peeking at its calendar.
     battery = {
         "capacity": 20,
@@ -356,7 +357,12 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
                 "received_at_seconds": 0,
                 "valid_from_seconds": 0,
                 "interval_seconds": 900,
-                "mpc_candidate": "previous_day",
+                "mpc_candidate": candidate,
+                **(
+                    {"expected_arrivals_kw": [0] + [3] * 95}
+                    if candidate == "four_matching_days_with_ev"
+                    else {}
+                ),
                 "non_shiftable_kw": [2] * 96,
                 "solar_kw": [8] * 96,
                 "price_eur_per_kwh": [0.1] * 96,
@@ -371,6 +377,7 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
                 "hyperparameters": {
                     "issued_forecasts_path": str(issued),
                     "demand_and_solar": demand_and_solar,
+                    "forecast_candidate": candidate,
                     "forecast_error_kw": 0.5,
                     "time_limit_seconds": 1,
                     "mip_relative_gap": 0.01,
@@ -456,7 +463,22 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     assert ev.required_final_energy_kwh == pytest.approx(16)
     assert unit._measured(problem, [[]])[1][("A", ev.action_name)] == pytest.approx((12, 20))
     next_load = 0.5 if demand_and_solar == "issued" else 0.75
+    if candidate == "four_matching_days_with_ev":
+        next_load += 3 * 0.25
     np.testing.assert_allclose(problem.base_net_load_kwh[0, :2], [0.25, next_load])
+    if candidate == "four_matching_days_with_ev":
+        record = unit.site_forecast("A", 0)
+        arrivals = record.pop("expected_arrivals_kw")
+        # Older deliveries included the anticipated EVs in the total load.
+        original = record["non_shiftable_kw"]
+        record["non_shiftable_kw"] = list(np.add(original, arrivals))
+        if demand_and_solar == "issued":
+            legacy = unit._build_problem(0, 96, [[]])
+            np.testing.assert_allclose(legacy.base_net_load_kwh, problem.base_net_load_kwh)
+        else:
+            with pytest.raises(ValueError, match="separate expected_arrivals_kw"):
+                unit._build_problem(0, 96, [[]])
+        record.update(non_shiftable_kw=original, expected_arrivals_kw=arrivals)
     # A site without a PV unit need not expose a solar meter.
     del unit.live.indices["building"][1]["solar_generation"]
     no_panel = unit._build_problem(0, 96, [[]])
@@ -474,6 +496,65 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     assert (missing_pv.import_reserve_kw[0], missing_pv.export_reserve_kw[0]) == (0, 4)
     assert unit.current_pv_bounds_kw == (0, 4)
     del unit.live.indices["pv"]
+    if demand_and_solar == "issued":
+        # Export an issued-forecast decision, then remove access to the dataset
+        # before replay. Both the current measurements and the forecast are needed.
+        from algorithms.export.references import begin_capture, set_capture_step
+        from algorithms.export.bundle import export_tree
+        from algorithms.export.consumer import BundleRuntime
+        from algorithms.export.portable import decode
+        from algorithms.runtime.interaction import decide
+        from algorithms.registry import agent_spec
+
+        policy.agent_name = "LocalMPC"
+        policy.capabilities = agent_spec(policy.agent_name).capabilities
+        begin_capture(policy, {})
+        set_capture_step(policy, 0)
+        payload = {
+            "meta": {"time_step": 0},
+            "tables": {k: v[2] for k, v in features.items()},
+            "edges": {"charger_to_ev_connected": [[0, 0]], "charger_to_ev_connected_mask": [1]},
+        }
+        policy.set_entity_observation_context(observation_payload=payload)
+        expected = decide(policy, [[]], True)
+        source = tmp_path / "bundle"
+        exported = export_tree(policy, source, {"config": {"training": {"seed": 22}}})
+        assert exported["deployment"]["eligible"]
+        runtime = BundleRuntime(
+            source, {"execution": exported["composition"], "agent": exported}, validate=False
+        )
+        (tmp_path / "load.parquet").unlink()
+        issued.unlink()
+        np.testing.assert_allclose(
+            runtime.predict([[]], entity_frame=decode(policy._export_references[0]["entity_frame"])),
+            expected,
+        )
+        # Exercise the actual site package with a visiting vehicle and no source datasets.
+        from algorithms.export.entity_delivery import EntityDelivery, prepare_entity
+        from algorithms.export.local_entity import project_frame
+
+        limits = {"low": [-1, 0], "high": [1, 1]}
+        labels = ["electrical_storage", "electric_vehicle_storage_c"]
+        source_manifest = {
+            "agent": exported, "algorithm": {"name": "LocalMPC"},
+            "execution": exported["composition"], "deployment": exported["deployment"],
+            "environment": {"building_names": ["A"], "action_names": labels, "action_bounds": [limits]},
+            "provenance": {},
+        }
+        (source / "artifact_manifest.json").write_text(json.dumps(source_manifest))
+        package = tmp_path / "local-mpc"
+        prepare_entity(source, package, source_manifest, "A", "house", "cpu",
+                       dict(zip(labels, ("battery", "charger"), strict=True)), {})
+        local = project_frame(decode(policy._export_references[0]["entity_frame"]),
+                              policy._attachment["metadata"]["entity_specs"], "A")
+        assert local["payload"]["meta"]["local_ev_ids"] == ["v"]
+        commands = EntityDelivery(package).predict({
+            "site_id": "house", "sequence": 0, "observations": {"A": {}}, "entity_frame": local,
+        })
+        np.testing.assert_allclose([c["value"] for c in commands], expected[0])
+        assert all(c["unit"] == "model_unit" for c in commands)
+        (tmp_path / "load.parquet").touch()
+
     unit.live.status = {
         "asset_availability": [
             {

@@ -31,8 +31,11 @@ class CausalPriceSignalAgent(BaseAgent):
     _EXPORT = "district__community_export_power_kw"
     _NET = "district__community_net_power_kw"
 
+    deterministic_numpy_policy = True
+
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__()
+        self._config = config
         self.use_raw_observations = True
         hyper = config.get("algorithm", {}).get("hyperparameters") or {}
         self.neutral_multiplier = float(hyper.get("neutral_multiplier", 1.0))

@@ -379,6 +379,7 @@ class CCLevel2CapacityAgent(BaseAgent):
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__()
+        self._export_constructor = (config.get("algorithm") or {}).get("hyperparameters", {})
         self.use_raw_observations = False
 
         hyper = (config.get("algorithm", {}).get("hyperparameters") or {})
@@ -533,6 +534,10 @@ class CCLevel2CapacityAgent(BaseAgent):
         observation_space: List[Any],
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
+        self._export_attachment = {
+            "observation_names": observation_names, "action_names": action_names, "metadata": metadata or {},
+        }
+
         # Keep a flat name→index map from building 0 for any legacy BC lookups.
         self._obs_index = {n: i for i, n in enumerate(observation_names[0])}
 
@@ -625,6 +630,13 @@ class CCLevel2CapacityAgent(BaseAgent):
 
     # ───────────────────────── Per-step interaction ──────────────────────────
 
+    def on_episode_start(self, *, episode: int, training: bool) -> None:
+        self._step_in_interval = 0
+        self._prev_multipliers = None
+        self._bc_prev_import_kwh = 0.0
+        self._accumulated_reward = 0.0
+        self._accumulated_rewards = np.zeros(self._num_buildings, dtype=np.float32)
+
     def predict(
         self,
         observations: List[np.ndarray],
@@ -634,7 +646,8 @@ class CCLevel2CapacityAgent(BaseAgent):
     ) -> List[float]:
         """Return list of N price multipliers (one per building)."""
         if self._step_in_interval == 0:
-            if not self._bc_pretrain_done:
+            self._cached_policy_sample = self._bc_pretrain_done and not deterministic
+            if not self._bc_pretrain_done and not deterministic:
                 ctx = self._build_context(observations)
                 self._bc_contexts.append(ctx.copy())
                 # Accumulate community import/export/price for BC calibration.
@@ -676,6 +689,7 @@ class CCLevel2CapacityAgent(BaseAgent):
             else:
                 self._sample_new_decision(observations, deterministic)
             self._maybe_trace_multipliers(observations)
+        self._step_in_interval = (self._step_in_interval + 1) % self._cc_action_interval
         return self._cached_multipliers.tolist()
 
     def _maybe_trace_multipliers(self, observations: List[np.ndarray]) -> None:
@@ -728,14 +742,12 @@ class CCLevel2CapacityAgent(BaseAgent):
                 self._accumulated_rewards += float(np.sum(step_rewards)) / self._num_buildings
         else:
             self._accumulated_reward += float(sum(rewards))
-        self._step_in_interval   += 1
-
-        if not ((self._step_in_interval >= self._cc_action_interval) or done):
+        if self._step_in_interval and not done:
             return
 
         assert self._cached_community is not None, "predict() must run before update()"
 
-        if not self._bc_pretrain_done:
+        if not self._cached_policy_sample:
             self._step_in_interval    = 0
             self._accumulated_reward  = 0.0
             self._accumulated_rewards = np.zeros(self._num_buildings, dtype=np.float32)
@@ -768,6 +780,11 @@ class CCLevel2CapacityAgent(BaseAgent):
             scaled = float((raw - self._reward_rms.mean) / max(self._reward_rms.std, 1e-8))
 
         self._prev_multipliers = self._cached_multipliers.copy()
+
+        # Bootstrap once from the cutoff observation. Keep done in the buffer
+        # so GAE cannot leak into the following episode.
+        if truncated and not terminated:
+            scaled = scaled + self._gamma * self._successor_value(next_observations)
 
         self.rollout_buffer.add(
             community=self._cached_community,
@@ -1128,18 +1145,21 @@ class CCLevel2CapacityAgent(BaseAgent):
 
     # ───────────────────────── Internal: learning ────────────────────────────
 
-    def _learn_from_rollout(self, next_observations, done: bool) -> None:
+    def _successor_value(self, next_observations):
         ctx = torch.tensor(
             self._build_context(next_observations), dtype=torch.float32
         ).unsqueeze(0)
         with torch.no_grad():
-            _, _, _, last_value = self.policy.get_action_and_value(ctx)
+            _, _, _, last_value = self.policy.get_action_and_value(ctx, action=torch.zeros(1, self._num_buildings))
         bootstrap = (
             last_value.squeeze(0).numpy() if self._per_building_credit
             else float(last_value.item())
         )
+        return bootstrap
+
+    def _learn_from_rollout(self, next_observations, done: bool) -> None:
         self.rollout_buffer.compute_gae(
-            bootstrap, done, self._gamma, self._gae_lambda
+            self._successor_value(next_observations), done, self._gamma, self._gae_lambda
         )
         self._run_ppo_update()
         self.rollout_buffer.reset()
@@ -1158,7 +1178,7 @@ class CCLevel2CapacityAgent(BaseAgent):
         old_values   = torch.tensor(self.rollout_buffer.values, dtype=torch.float32)
 
         # Normalise advantages over all elements (time and, if present, buildings).
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
 
         num_steps = self.rollout_buffer.num_steps
         kl_stop   = False
@@ -1168,8 +1188,9 @@ class CCLevel2CapacityAgent(BaseAgent):
         for _ in range(self._num_epochs):
             if kl_stop:
                 break
+            order = np.random.permutation(num_steps)
             for start in range(0, num_steps, self._mini_batch_size):
-                mb = np.random.permutation(num_steps)[start : start + self._mini_batch_size]
+                mb = order[start : start + self._mini_batch_size]
 
                 _, new_logprobs, entropy, new_values = self.policy.get_action_and_value(
                     community[mb], actions[mb]

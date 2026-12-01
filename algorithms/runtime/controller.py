@@ -160,6 +160,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         config=None,
         job_id=None,
         progress_path=None,
+        community_episode=None,
         **kwargs,
     ):
         """Wrapper for CityLearn RLC that delegates predict/update to a model.
@@ -170,9 +171,9 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         the same surface regardless of the underlying architecture.
         """
         config = config or {}
-        self.simulator = SimulatorAdapter(env)
+        self.simulator = community_episode.adapter if community_episode else SimulatorAdapter(env)
         self.community_episode_source = None
-        self.community_episode = None
+        self.community_episode = community_episode
         self.config = config
         simulator_cfg = config.get("simulator", {})
         interface_mode = (
@@ -484,7 +485,12 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             self.encoders = self.set_encoders()
 
     def _initialize_entity_agent_state(self, env: CityLearnEnv) -> None:
-        self._bind_entity_environment(env, topology_mode=self._entity_topology_mode)
+        mode = (
+            self.community_episode.metadata["topology_mode"]
+            if self.community_episode is not None
+            else self._entity_topology_mode
+        )
+        self._bind_entity_environment(env, topology_mode=mode)
         initial_observations, _ = self.simulator.reset()
         self._apply_entity_layout(initial_observations, force_attach=False)
         # The bootstrap reset discovers metadata without consuming an episode.
@@ -724,6 +730,10 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         model = self.model if model is None else model
         if model is None:
             return
+        if getattr(model, "thesis_method", False):
+            from algorithms.agents.environment_validation import validate_timarl_physical_layout
+
+            validate_timarl_physical_layout(self.env, self.action_names)
 
         building_names = self._resolve_building_names()
         raw_observation_names = [

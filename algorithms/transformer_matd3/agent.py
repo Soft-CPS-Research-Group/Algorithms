@@ -96,7 +96,7 @@ class AgentTransformerMATD3(BaseAgent):
 
     supports_dynamic_topology: ClassVar[bool] = True
     requires_final_pipeline_stage: ClassVar[bool] = True
-    checkpoint_version: ClassVar[int] = 6
+    checkpoint_version: ClassVar[int] = 7
     onnx_opset_version: ClassVar[int] = 17
 
     def __init__(self, config: Dict[str, Any]) -> None:
@@ -417,6 +417,7 @@ class AgentTransformerMATD3(BaseAgent):
         self.critic_update_count = 0
         self.actor_update_count = 0
         self.target_update_count = 0
+        self._target_update_pending = False
         self.bc_main_update_count = 0
         self.bc_extra_update_count = 0
         self.bc_offline_update_count = 0
@@ -462,7 +463,9 @@ class AgentTransformerMATD3(BaseAgent):
             (tuple(observation), tuple(actions))
             for observation, actions in zip(observation_names, action_names)
         )
-        snapshot = self.snapshot_topology_state()
+        # Layouts are immutable. Only the builder cache can change while inspecting a candidate.
+        previous_layouts = self._layout_builder._cache.copy()
+        snapshot = None
         try:
             building_names = (metadata or {}).get("building_names") or ()
             layouts = [
@@ -503,6 +506,7 @@ class AgentTransformerMATD3(BaseAgent):
                 and count == len(self._per_building)
                 and candidate_signature == self._layout_signature
                 and names_key == self._attached_names
+                and all(layout.building_id == state.building_id for layout, state in zip(layouts, self._per_building))
                 and all(
                     torch.equal(state.action_low, low)
                     and torch.equal(state.action_high, high)
@@ -510,6 +514,7 @@ class AgentTransformerMATD3(BaseAgent):
                 )
             ):
                 return
+            snapshot = self.snapshot_topology_state()
             if self._attached_names is None:
                 self._install_fresh_environment(
                     layouts=layouts,
@@ -576,7 +581,9 @@ class AgentTransformerMATD3(BaseAgent):
                     summary["direction"],
                 )
         except Exception:
-            self.restore_topology_state(snapshot)
+            if snapshot is not None:
+                self.restore_topology_state(snapshot)
+            self._layout_builder._cache = previous_layouts
             raise
 
     def _install_fresh_environment(
@@ -897,6 +904,7 @@ class AgentTransformerMATD3(BaseAgent):
         self.critic_update_count = 0
         self.actor_update_count = 0
         self.target_update_count = 0
+        self._target_update_pending = False
         self.bc_main_update_count = 0
         self.bc_extra_update_count = 0
         self.bc_offline_update_count = 0
@@ -1356,6 +1364,8 @@ class AgentTransformerMATD3(BaseAgent):
         }
         self._validate_transition_vectors(transition)
         self._store_transition(transition)
+        # A runtime target tick can fall between critic or delayed actor updates.
+        self._target_update_pending |= bool(update_target_step)
         if should_profile:
             profile_metrics[f"{_METRIC_PREFIX}runtime_replay_push_seconds"] = (
                 time.perf_counter() - profile_start
@@ -1395,7 +1405,6 @@ class AgentTransformerMATD3(BaseAgent):
             )
         self._learn(
             batch,
-            update_target_step=update_target_step,
             global_learning_step=global_learning_step,
             runtime_profile_metrics=profile_metrics if should_profile else None,
         )
@@ -1486,6 +1495,7 @@ class AgentTransformerMATD3(BaseAgent):
             "rewards": np.asarray(rewards, dtype=np.float32).reshape(-1).copy(),
             # A topology boundary has no shape-compatible successor. The old
             # observation is a storage placeholder and cannot bootstrap.
+            "bootstrap_discount": 0.0,
             "next_observations": self._copied_vectors(observations),
             "terminated": self._done_vector(terminated),
             "truncated": np.ones(len(self._per_building), dtype=np.bool_),
@@ -1712,7 +1722,7 @@ class AgentTransformerMATD3(BaseAgent):
             assert self.replay_buffer is not None
             payload.update(
                 {
-                    "replay_buffer": self.replay_buffer.get_state(),
+                    "replay_buffer": self.replay_buffer.get_state(copy_arrays=False),
                     "n_step_queue": deepcopy(list(self._n_step_queue)),
                     "current_layout_signature": self._layout_signature,
                     "exploration_state": {
@@ -1723,6 +1733,7 @@ class AgentTransformerMATD3(BaseAgent):
                         "critic_update_count": int(self.critic_update_count),
                         "actor_update_count": int(self.actor_update_count),
                         "target_update_count": int(self.target_update_count),
+                        "target_update_pending": self._target_update_pending,
                         "bc_main_update_count": int(self.bc_main_update_count),
                         "bc_extra_update_count": int(self.bc_extra_update_count),
                         "bc_offline_update_count": int(self.bc_offline_update_count),
@@ -1799,12 +1810,65 @@ class AgentTransformerMATD3(BaseAgent):
             rebound[f"action_bounds_{i}"] = (new_low, new_high)
         return rebound
 
+    def _upgrade_checkpoint_layout(self, payload, *, recorded_layout=False):
+        """Recover older weights by semantic feature order; old replay has no physical bindings."""
+        if not isinstance(payload, Mapping) or payload.get("checkpoint_version") != 6:
+            return payload
+        if self.config.get("checkpointing", {}).get("resume_mode") == "episode":
+            raise ValueError("Format 6 lacks replay column bindings for exact episode resume; use resume_mode=weights")
+        mode = payload.get("checkpoint_mode")
+        legacy = tuple(building[:6] for building in self._layout_signature)
+        saved = tuple(payload.get(f"layout_signature_{i}") for i in range(len(legacy)))
+        contracts = payload.get("signature_action_contracts")
+        upgraded = dict(payload)
+        if saved != legacy:
+            if not (recorded_layout and self.frozen and mode == "inference"):
+                raise ValueError("Legacy checkpoint layout signature differs from the attached layout")
+            if not isinstance(contracts, Mapping) or legacy not in contracts:
+                raise ValueError("Legacy checkpoint is missing action contracts for the attached layout")
+            # The tokenizer gathers live columns in semantic order. We can
+            # therefore bind frozen weights to an explicitly recorded layout.
+            upgraded["signature_action_contracts"] = {
+                **contracts, self._layout_signature: contracts[legacy]
+            }
+            upgraded = self._bind_recorded_inference_layout(upgraded)
+        if mode == "full":
+            rows = payload["replay_buffer"]
+            occupied = bool(rows["transitions"] or payload["n_step_queue"])
+            settings = self.config.get("checkpointing", {})
+            reset = settings.get("reset_replay_buffer") or settings.get("restore_replay_buffer") is False
+            if self.frozen:
+                upgraded["checkpoint_mode"] = "inference"
+                upgraded["inference_policy_state"] = {
+                    "exploration_step": payload["exploration_state"]["exploration_step"]
+                }
+            elif occupied and not reset:
+                raise ValueError(
+                    "Legacy Transformer MATD3 replay has no physical column bindings. "
+                    "Set checkpointing.reset_replay_buffer=true to initialise from these weights."
+                )
+            else:
+                upgraded["replay_buffer"] = {
+                    **rows, "transitions": [], "buckets": {}, "global_fifo": (), "total_size": 0
+                }
+                upgraded["n_step_queue"] = []
+                upgraded["current_layout_signature"] = self._layout_signature
+        upgraded["checkpoint_version"] = self.checkpoint_version
+        for index, building in enumerate(self._layout_signature):
+            upgraded[f"layout_signature_{index}"] = building
+        if contracts is not None:
+            if legacy not in contracts:
+                raise ValueError("Legacy checkpoint has no action contract for its layout")
+            upgraded["signature_action_contracts"] = {self._layout_signature: contracts[legacy]}
+        return upgraded
+
     def load_checkpoint(self, checkpoint_path: str, *, recorded_layout: bool = False) -> None:
         self._require_attached()
         path = Path(checkpoint_path)
         if not path.exists():
             raise FileNotFoundError(f"checkpoint file not found: {path}")
         payload = torch.load(path, map_location=self.device, weights_only=False)
+        payload = self._upgrade_checkpoint_layout(payload, recorded_layout=recorded_layout)
         if recorded_layout:
             payload = self._bind_recorded_inference_layout(payload)
         prepared_replay, prepared_action_contracts = (
@@ -1881,6 +1945,7 @@ class AgentTransformerMATD3(BaseAgent):
             self.exploration_sigma = float(exploration["sigma"])
             self.exploration_step = int(exploration["exploration_step"])
             counters = payload["training_counters"]
+            self._target_update_pending = counters.get("target_update_pending", False)
             for name in (
                 "critic_update_count",
                 "actor_update_count",
@@ -2119,7 +2184,6 @@ class AgentTransformerMATD3(BaseAgent):
         self,
         batch: ReplayBatch,
         *,
-        update_target_step: bool,
         global_learning_step: int,
         runtime_profile_metrics: Optional[Dict[str, float]] = None,
     ) -> None:
@@ -2188,7 +2252,13 @@ class AgentTransformerMATD3(BaseAgent):
         individual_rewards = self._normalize_reward_tensor(raw_rewards)
         train_rewards = self._team_rewards(individual_rewards)
         self._last_train_rewards = train_rewards.detach().cpu()
-        done = self._tensor(batch.done.astype(np.float32))
+        if batch.bootstrap_discount is None:
+            # Historical or manually constructed replay rows have only the old boundary flags.
+            done = self._tensor(batch.done.astype(np.float32))
+            bootstrap = (self.n_step_gamma ** self.n_step_returns) * (1.0 - done)
+        else:
+            terminated = self._tensor(batch.terminated.astype(np.float32))
+            bootstrap = self._tensor(batch.bootstrap_discount) * (1.0 - terminated)
 
         with torch.no_grad():
             next_actions = []
@@ -2216,9 +2286,7 @@ class AgentTransformerMATD3(BaseAgent):
                     next_observations, self._layouts, next_actions
                 )
                 q_min = torch.minimum(q1_next, q2_next)
-                target = train_rewards[:, index : index + 1] + (
-                    self.n_step_gamma ** self.n_step_returns
-                ) * q_min * (1.0 - done[:, index : index + 1])
+                target = train_rewards[:, index : index + 1] + bootstrap[:, index : index + 1] * q_min
                 if self.critic_target_clip_abs > 0.0:
                     target = target.clamp(
                         -self.critic_target_clip_abs,
@@ -2452,7 +2520,7 @@ class AgentTransformerMATD3(BaseAgent):
                 time.perf_counter() - phase_start
             )
             phase_start = time.perf_counter()
-        if actor_update_due and actor_losses and update_target_step:
+        if actor_losses and self._target_update_pending:
             for state in self._per_building:
                 self._soft_update(state.tokenizer, state.tokenizer_target)
                 self._soft_update(state.backbone, state.backbone_target)
@@ -2460,6 +2528,7 @@ class AgentTransformerMATD3(BaseAgent):
                 self._soft_update(state.critic_1, state.critic_1_target)
                 self._soft_update(state.critic_2, state.critic_2_target)
             self.target_update_count += 1
+            self._target_update_pending = False
         if should_profile:
             runtime_profile_metrics[f"{_METRIC_PREFIX}runtime_target_update_seconds"] = (
                 time.perf_counter() - phase_start
@@ -3676,9 +3745,9 @@ class AgentTransformerMATD3(BaseAgent):
         discount = 1.0
         for item in transitions:
             rewards += discount * item["rewards"]
+            discount *= self.n_step_gamma
             if np.logical_or(item["terminated"], item["truncated"]).any():
                 break
-            discount *= self.n_step_gamma
         last_terminated = np.asarray(last["terminated"], dtype=np.bool_).copy()
         last_truncated = np.asarray(last["truncated"], dtype=np.bool_).copy()
         if topology_boundary:
@@ -3695,6 +3764,7 @@ class AgentTransformerMATD3(BaseAgent):
                 ),
                 "base_actions": first.get("base_actions"),
                 "rewards": rewards,
+                "bootstrap_discount": 0.0 if topology_boundary or last.get("bootstrap_discount") == 0.0 else discount,
                 "next_observations": last["next_observations"],
                 "terminated": last_terminated,
                 "truncated": last_truncated,
@@ -3721,6 +3791,7 @@ class AgentTransformerMATD3(BaseAgent):
             terminated=transition["terminated"],
             truncated=transition["truncated"],
             layout_signature=signature,
+            bootstrap_discount=transition.get("bootstrap_discount", self.n_step_gamma),
             behavior_actions=transition.get("behavior_actions"),
             next_behavior_actions=transition.get("next_behavior_actions"),
             cloning_actions=transition.get("cloning_actions"),
@@ -4185,6 +4256,7 @@ class AgentTransformerMATD3(BaseAgent):
                     tuple(segments),
                     tuple(layout.excluded_feature_names),
                     tuple(sorted(widths.items())),
+                    tuple(tuple(segment.feature_indices) for segment in layout.segments),
                 )
             )
         return tuple(buildings)
@@ -4397,7 +4469,7 @@ class AgentTransformerMATD3(BaseAgent):
             or not isinstance(checkpoint_version, int)
             or checkpoint_version != self.checkpoint_version
         ):
-            raise ValueError("Transformer MATD3 checkpoint_version must be exactly 6")
+            raise ValueError(f"Transformer MATD3 checkpoint_version must be {self.checkpoint_version}")
         if payload.get("algorithm") != "AgentTransformerMATD3":
             raise ValueError("checkpoint algorithm must be AgentTransformerMATD3")
         mode = payload.get("checkpoint_mode")
@@ -4564,6 +4636,8 @@ class AgentTransformerMATD3(BaseAgent):
         counters = payload["training_counters"]
         if not isinstance(counters, Mapping):
             raise ValueError("checkpoint training_counters is invalid")
+        if not isinstance(counters.get("target_update_pending", False), bool):
+            raise ValueError("checkpoint target_update_pending must be a boolean")
         for name in (
             "critic_update_count",
             "actor_update_count",
@@ -4674,9 +4748,8 @@ class AgentTransformerMATD3(BaseAgent):
         if not isinstance(queue, list) or len(queue) >= self.n_step_returns:
             raise ValueError("checkpoint n_step_queue length is invalid")
         expected_optional_presence: Optional[Tuple[bool, ...]] = None
-        current_bucket = replay.get_state()["buckets"].get(self._layout_signature)
-        if current_bucket:
-            first = current_bucket[0]
+        first = replay.first(self._layout_signature)
+        if first is not None:
             expected_optional_presence = (
                 first.behavior_actions is not None,
                 first.next_behavior_actions is not None,

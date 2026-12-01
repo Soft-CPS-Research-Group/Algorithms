@@ -24,13 +24,20 @@ class SiteHistory:
     first_slot: int = 0
 
     def forecast(self, issue, candidate, *, irradiance=None, arrivals=None):
+        load, solar, expected = self.forecast_components(
+            issue, candidate, irradiance=irradiance, arrivals=arrivals
+        )
+        return (load if expected is None else load + expected), solar
+
+    def forecast_components(self, issue, candidate, *, irradiance=None, arrivals=None):
+        """Return passive demand, PV and any separately issued future EV demand, in kW."""
         if not 0 <= issue < len(self.load_kw):
             raise ValueError("MPC issue is outside the measured archive")
         if candidate == "previous_day":
             first = issue - SLOTS
             if first < 0:
                 raise ValueError("Prior-day forecast needs 96 earlier readings")
-            return self.load_kw[first:issue].copy(), self.solar_kw[first:issue].copy()
+            return self.load_kw[first:issue].copy(), self.solar_kw[first:issue].copy(), None
         if candidate not in {"four_matching_days", "four_matching_days_with_ev"}:
             raise ValueError(f"Unknown LocalMPC forecast candidate: {candidate}")
 
@@ -72,8 +79,8 @@ class SiteHistory:
                 raise ValueError(
                     "The EV-augmented candidate requires a training-only arrivals model"
                 )
-            loads += arrivals.forecast(issue + self.first_slot, self.first_day)
-        return loads, solar
+            return loads, solar, arrivals.forecast(issue + self.first_slot, self.first_day)
+        return loads, solar, None
 
 
 class ExpectedArrivals:

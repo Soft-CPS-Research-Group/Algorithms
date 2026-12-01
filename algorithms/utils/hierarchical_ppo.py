@@ -150,11 +150,24 @@ class HierarchicalActorCritic(nn.Module):
         std = torch.exp(self.actor_logstd).expand_as(means)         # (B, N)
         dist = Normal(means, std)
 
+        low, high = -1.0 + 1e-6, 1.0 - 1e-6
         if action is None:
-            action = (means if deterministic else dist.sample()).clamp(-1.0 + 1e-6, 1.0 - 1e-6)   # (B, N)
+            action = (means if deterministic else dist.sample()).clamp(low, high)
 
-        log_prob = dist.log_prob(action).sum(dim=-1)                # (B,)
-        entropy = dist.entropy().sum(dim=-1)                        # (B,)
+        # Clipping puts probability mass at each endpoint. Interior samples
+        # retain the Gaussian density. Integrate both parts for the entropy.
+        z_low, z_high = (low - means) / std, (high - means) / std
+        log_low = torch.special.log_ndtr(z_low)
+        log_high = torch.special.log_ndtr(-z_high)
+        terms = torch.where(action <= low, log_low, torch.where(action >= high, log_high, dist.log_prob(action)))
+        log_prob = terms.sum(dim=-1)
+        p_low, p_high = log_low.exp(), log_high.exp()
+        normal = Normal(torch.zeros_like(means), torch.ones_like(means))
+        partial_moment = z_low * normal.log_prob(z_low).exp() - z_high * normal.log_prob(z_high).exp()
+        entropy = (
+            -p_low * log_low - p_high * log_high
+            + (1 - p_low - p_high) * dist.entropy() + 0.5 * partial_moment
+        ).sum(dim=-1)
 
         # Centralized value: encode each building, mean-pool (permutation- and
         # count-invariant), concat with community context.

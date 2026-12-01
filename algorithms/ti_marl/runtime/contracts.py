@@ -75,6 +75,9 @@ class TypedRuntimeEntity:
     owner_agent_id: Optional[str]
     active: bool
     values: Mapping[str, float] = field(default_factory=dict)
+    related_entity_ids: Optional[Tuple[str, ...]] = None
+    connected_ev_id: Optional[str] = None
+    connected_ev_session_id: Optional[str] = None
 
 
 @dataclass(frozen=True)

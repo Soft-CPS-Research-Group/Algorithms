@@ -14,10 +14,12 @@ if TYPE_CHECKING:
     from algorithms.runtime.simulator import SimulatorAdapter
 
 
-def schema_topology(schema):
+def schema_topology(schema, requested_mode=None):
     """The assembled SoftCPS schema determines whether membership/equipment events exist."""
     events = schema.get("topology_events")
-    mode = schema.get("topology_mode", "dynamic" if events else "static")
+    # An empty event list supports either mode in older schemas with no declaration.
+    implicit_mode = "dynamic" if events else (requested_mode or "static")
+    mode = schema.get("topology_mode", implicit_mode)
     if (
         mode not in {"dynamic", "static"}
         or (events is not None and not isinstance(events, list))
@@ -69,7 +71,9 @@ class CommunityEpisodeSource:
         preparation = None
         if case is not None:
             schema_path = Path(case["dataset_path"])
-            mode = schema_topology(json.loads(schema_path.read_text(encoding="utf-8")))
+            mode = schema_topology(
+                json.loads(schema_path.read_text(encoding="utf-8")), case["topology_mode"]
+            )
             if case["topology_mode"] is not None and case["topology_mode"] != mode:
                 raise ValueError(
                     f"Community topology differs from its assembled schema: {schema_path}"

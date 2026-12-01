@@ -2,8 +2,8 @@
 
 Each record covers 96 physical quarter-hours. Load and absolute PV use the
 previous day's observations or a ridge model fitted to earlier meter readings.
-Price uses the dataset's already issued retail
-tariff estimates at 1, 6 and 24 hours, without reading a future realised price.
+Prices use declared, publication-aware tariff columns or persistence from
+observed prices. Every delivery records whether its price was already published.
 """
 
 from __future__ import annotations
@@ -178,6 +178,72 @@ def new_archive(output: Path):
         os.link(staging.name, output)
 
 
+def _price_publication_steps(schema, total):
+    """Native issue step when each delivery's day-ahead price becomes public."""
+    settings = schema.get("derived_forecasts") or {}
+    clock = settings.get("price_publication_time_local")
+    zone = schema.get("timezone")
+    if (
+        settings.get("price_source") != "publication_aware_day_ahead_market_input"
+        or not clock
+        or not zone
+        or not schema.get("start_date")
+    ):
+        return None
+    start = pd.Timestamp(schema["start_date"])
+    start = start.tz_localize(zone) if start.tz is None else start.tz_convert(zone)
+    delivery = pd.date_range(start, periods=total, freq="15min")
+    # The Portuguese datasets use OMIE's Madrid delivery day and specify
+    # the publication time on the site's civil clock (13:00 in Lisbon).
+    contract = str(schema.get("dataset_contract_version", ""))
+    omie = contract.startswith(("pt-site-library-", "portugal-native-", "2023-q15-"))
+    market_zone = "Europe/Madrid" if omie else zone
+    market_days = delivery.tz_convert(market_zone).tz_localize(None).normalize()
+    hours, minutes = map(int, clock.split(":"))
+    if not (0 <= hours < 24 and 0 <= minutes < 60):
+        raise ValueError("Invalid local day-ahead publication time")
+    release_days = market_days - pd.Timedelta(days=1)
+    releases = (release_days + pd.Timedelta(hours=hours, minutes=minutes)).tz_localize(zone)
+    return ((releases - start) / pd.Timedelta(minutes=15)).to_numpy()
+
+
+def _tariff_outlook(frame, settings, publication_steps, issue, targets, total, *, prefix=0):
+    actual = frame["electricity_pricing"]
+    period_seconds = float(settings.get("persistence_period_seconds", 86400))
+    if not np.isfinite(period_seconds) or period_seconds <= 0:
+        raise ValueError("Invalid tariff persistence period")
+    previous = targets - max(1, round(period_seconds / 900))
+    known_steps = np.where((previous >= -prefix) & (previous <= issue), previous, issue)
+    values = actual.to_numpy()[known_steps + prefix].astype(float, copy=False)
+    published = np.zeros(len(targets), dtype=bool)
+    if settings.get("price_source") == "publication_aware_day_ahead_market_input":
+        horizons = settings.get("price_horizon_steps", [4, 24, 96])
+        if (
+            len(horizons) != 3
+            or not all(type(h) is int and h > 0 for h in horizons)
+            or sorted(set(horizons)) != list(horizons)
+        ):
+            raise ValueError("Expected three strictly increasing positive price_horizon_steps")
+        # Prefer the most recent usable issue for this exact delivery.
+        for column, horizon in reversed(tuple(enumerate(horizons, start=1))):
+            name = f"electricity_pricing_predicted_{column}"
+            if name not in frame:
+                continue
+            origins = targets - horizon
+            slots = np.flatnonzero((origins >= -prefix) & (origins <= issue))
+            estimates = frame[name].to_numpy()[prefix + origins[slots]]
+            finite = np.isfinite(estimates)
+            slots = slots[finite]
+            values[slots] = estimates[finite]
+            if publication_steps is not None:
+                known_slots = slots[targets[slots] < len(publication_steps)]
+                published[known_slots] = origins[known_slots] >= publication_steps[targets[known_slots]]
+    values[0] = actual.iat[prefix + issue]
+    published[0] = True
+    known = np.isfinite(values) & ((targets < total) | (prefix > 0))
+    return [float(v) if ok else None for v, ok in zip(values, known)], (published & known).tolist()
+
+
 def prepare(
     schema_path: Path,
     output: Path,
@@ -274,7 +340,7 @@ def prepare(
     district_events = tariff_events(schema, root) if disturbed(schema) else []
     native_tariffs = {}
     horizons = (schema.get("derived_forecasts") or {}).get("price_horizon_steps", [4, 24, 96])
-    if horizons != [4, 24, 96]:
+    if disturbed(schema) and horizons != [4, 24, 96]:
         raise ValueError("The reference tariff feed needs issued prices at 1, 6 and 24 hours")
     site_models = admitted_sites(schema)
     if disturbed(schema) and len({b["pricing"] for b in site_models.values()}) != 1:
@@ -397,6 +463,8 @@ def prepare(
                 )
             cutoff = (stamp - origin).total_seconds()
         sites[site] = physical, tariff_name, error, cutoff, model, next_values
+    tariff_settings = schema.get("derived_forecasts") or {}
+    publication_steps = _price_publication_steps(schema, total)
     with new_archive(output) as destination:
         for issue in range(first, last + 1):
             targets = issue + np.arange(96)
@@ -405,27 +473,26 @@ def prepare(
             prices = {}
             prefix = 96 if history_schema else 0
             for name, frame in tariffs.items():
+                values, published = _tariff_outlook(
+                    frame, tariff_settings, publication_steps, issue, targets, total, prefix=prefix
+                )
                 if name in native_tariffs:
                     native, before = native_tariffs[name]
-                    prices[name] = native.development_curve(issue, before)
-                    continue
-                series = []
-                for target in targets:
-                    price = None
-                    if target == issue:
-                        price = float(frame["electricity_pricing"].iat[prefix + issue])
+                    observed = native.development_curve(issue, before)
+                    if tariff_settings.get("price_source") == "publication_aware_day_ahead_market_input":
+                        values = observed
                     else:
-                        for column, horizon in enumerate((4, 24, 96), start=1):
-                            published_step = int(target - horizon)
-                            if -prefix <= published_step <= issue:
-                                price = float(
-                                    frame[f"electricity_pricing_predicted_{column}"].iat[
-                                        prefix + published_step
-                                    ]
-                                )
-                                break
-                    series.append(price if price is not None and np.isfinite(price) else None)
-                prices[name] = series
+                        # Unpublished native forecast columns may contain future prices.
+                        # Persistence uses only the actual district meter after disturbance.
+                        period = max(1, round(tariff_settings.get("persistence_period_seconds", 86400) / 900))
+                        for i, t in enumerate(targets):
+                            past = int(t - period)
+                            if i == 0 or past < -prefix or past > issue:
+                                past = issue
+                            value = native.now[0][past] if past >= 0 else before.now[0][past]
+                            values[i] = float(value) if np.isfinite(value) else None
+                    published = [flag and value is not None for flag, value in zip(published, values)]
+                prices[name] = values, published
             for site, (physical, tariff_name, error, cutoff, model, next_values) in sites.items():
                 forecast = (
                     physical[history]
@@ -447,7 +514,8 @@ def prepare(
                     "received_at_seconds": issue * 900,
                     "valid_from_seconds": issue * 900,
                     "interval_seconds": 900,
-                    "price_eur_per_kwh": prices[tariff_name],
+                    "price_eur_per_kwh": prices[tariff_name][0],
+                    "published_price": prices[tariff_name][1],
                     "non_shiftable_kw": public_vector(forecast[:, 0]),
                     "solar_kw": public_vector(forecast[:, 1]),
                 }

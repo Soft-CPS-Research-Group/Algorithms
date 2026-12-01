@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 import hashlib
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+import re
+from typing import Any, Collection, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -28,6 +29,12 @@ from algorithms.ti_marl.runtime.contracts import (
     TypedRuntimeFrame,
 )
 from algorithms.ti_marl.runtime.bindings import SimulatorBindingMap
+from algorithms.ti_marl.runtime.forecasts import causal_native_forecast
+
+
+_NATIVE_DERIVED_FORECAST = re.compile(
+    r"forecast_(price|(?:community_)?(?:load|pv|net))_next_\d+[mh](?:_kw)?"
+)
 
 
 class SimulatorAdapter:
@@ -44,7 +51,9 @@ class SimulatorAdapter:
         self.registry = registry
         self.bindings = bindings or SimulatorBindingMap()
         self.entity_specs: Dict[str, Any] = {}
+        self._native_forecast_fields: dict[str, str] = {}
         self.seconds_per_time_step = 1.0
+        self.observed_bindings: set[tuple[str, str, str]] = set()
 
     def attach_entity_specs(
         self,
@@ -60,6 +69,12 @@ class SimulatorAdapter:
         if str(dict(specs.get("action_execution_contract", {})).get("version")) != "entity_action_execution_v1":
             raise ValueError("SimulatorAdapter requires entity_action_execution_v1")
         self.entity_specs = specs
+        self._native_forecast_fields = {
+            str(name): match[1]
+            for table in specs.get("tables", {}).values()
+            for name in table.get("features", ())
+            if (match := _NATIVE_DERIVED_FORECAST.fullmatch(str(name))) is not None
+        }
         self.seconds_per_time_step = max(float(seconds_per_time_step), 1e-9)
         self._validate_bindings()
 
@@ -110,7 +125,8 @@ class SimulatorAdapter:
         sequence = int(meta.get("time_step", 0))
         timestamp_seconds = sequence * self.seconds_per_time_step
         owners = self._owners(payload.get("edges", {}))
-        entities, row_lookup = self._entities(payload, owners)
+        withheld_forecasts = self._noncausal_forecasts(meta.get("forecast_config"))
+        entities, row_lookup = self._entities(payload, owners, withheld_forecasts)
         # Preserve the technological adapter's canonical action/reward order;
         # registry file ordering is deliberately not a runtime ordering API.
         technological_agents = tuple(
@@ -125,7 +141,12 @@ class SimulatorAdapter:
                 f"{unregistered}"
             )
         active_agents = technological_agents
-        evidence = self._health_evidence(status, timestamp_seconds)
+        self._validate_runtime_bindings(active_agents, entities)
+        disturbances = meta.get("algorithms_forecast_disturbances", {})
+        hidden_forecast_events = {
+            event["event_id"] for event in disturbances.get("events", ()) if event["mode"] != "missing"
+        }
+        evidence = self._health_evidence(status, timestamp_seconds, hidden_forecast_events)
         evidence_by_target: Dict[str, list[TypedHealthEvidence]] = {}
         communication_evidence = []
         for item in evidence:
@@ -140,6 +161,7 @@ class SimulatorAdapter:
             timestamp_seconds,
             evidence_by_target,
             tuple(communication_evidence),
+            withheld_forecasts,
         )
         execution = self._execution_feedback(
             meta,
@@ -173,13 +195,74 @@ class SimulatorAdapter:
             provenance=self.provenance,
         )
 
+    def _noncausal_forecasts(self, config):
+        config = config if isinstance(config, Mapping) else {}
+        return {
+            field for field, signal in self._native_forecast_fields.items()
+            if not causal_native_forecast(signal, config)
+        }
+
+    def _validate_runtime_bindings(self, sites, entities):
+        catalog = {(entity.entity_type, entity.entity_id): entity.owner_agent_id for entity in entities}
+        verified = set()
+        actuated = set()
+        for site in sites:
+            interface = self.registry.for_agent(site)
+            for sensor in interface.sensors:
+                kind = SENSOR_ENTITY_TYPES[sensor.sensor_type]
+                if sensor.scope == "community" or kind == "ev":
+                    continue
+                binding = self.bindings.sensor(site, sensor.sensor_id)
+                target = sensor.source_entity_id or binding.get("entity_id")
+                if target is not None:
+                    self._check_runtime_target(site, sensor.sensor_id, kind, str(target), binding, catalog, verified)
+            for actuator in interface.actuators:
+                kind = actuator.source_entity_type
+                binding = self.bindings.actuator(site, actuator.actuator_id)
+                target = binding.get("entity_id") or actuator.target_entity_id
+                if target is None:
+                    continue
+                target = str(target)
+                self._check_runtime_target(site, actuator.actuator_id, kind, target, binding, catalog, verified)
+                key = site, kind, target
+                if key in actuated:
+                    raise ValueError(f"{site}: duplicate actuator binding for {kind}/{target}")
+                actuated.add(key)
+        self.observed_bindings.update(verified)
+
+    def _check_runtime_target(self, site, name, kind, target, binding, catalog, verified):
+        key = kind, target
+        if binding.get("entity_type", kind) != kind:
+            raise ValueError(f"{site}/{name}: expected a {kind} binding")
+        known = site, kind, target
+        if key in catalog:
+            if catalog[key] != site:
+                raise ValueError(f"{site}/{name}: {kind}/{target} belongs to {catalog[key]!r}")
+            verified.add(known)
+        elif not (binding.get("allow_absent") is True or known in self.observed_bindings):
+            raise ValueError(f"{site}/{name}: bound {kind}/{target} is absent from the active catalog")
+
     def _entities(
         self,
         payload: Mapping[str, Any],
         owners: Mapping[Tuple[str, int], str],
+        withheld_forecasts,
     ) -> Tuple[Tuple[TypedRuntimeEntity, ...], Mapping[Tuple[str, str], int]]:
         table_specs = self.entity_specs.get("tables", {})
         tables = payload.get("tables", {})
+        edges = payload.get("edges", {})
+        sessions = payload.get("meta", {}).get("algorithms_connected_ev_sessions", {})
+        ev_ids = table_specs.get("ev", {}).get("ids", ())
+        ev_links = ("charger_to_ev_connected", "charger_to_ev_incoming")
+        related_by_charger: Dict[int, set[str]] = {}
+        connected_by_charger: Dict[int, str] = {}
+        for relation in ev_links:
+            for charger, ev in self._active_edges(edges, relation):
+                if 0 <= ev < len(ev_ids):
+                    related_by_charger.setdefault(charger, set()).add(str(ev_ids[ev]))
+                    if relation == "charger_to_ev_connected":
+                        connected_by_charger[charger] = str(ev_ids[ev])
+        has_ev_links = any(relation in edges for relation in ev_links)
         result = []
         lookup: Dict[Tuple[str, str], int] = {}
         for entity_type, spec in table_specs.items():
@@ -198,7 +281,7 @@ class SimulatorAdapter:
                 values = {
                     feature: self._finite(matrix[row, index])
                     for index, feature in enumerate(features)
-                    if index < matrix.shape[1]
+                    if index < matrix.shape[1] and feature not in withheld_forecasts
                 }
                 result.append(
                     TypedRuntimeEntity(
@@ -207,6 +290,15 @@ class SimulatorAdapter:
                         owner_agent_id=owner,
                         active=True,
                         values=values,
+                        related_entity_ids=(
+                            tuple(sorted(related_by_charger.get(row, ())))
+                            if entity_type == "charger" and has_ev_links else None
+                        ),
+                        connected_ev_id=connected_by_charger.get(row) if entity_type == "charger" else None,
+                        connected_ev_session_id=(
+                            sessions.get(entity_id)
+                            if entity_type == "charger" and row in connected_by_charger else None
+                        ),
                     )
                 )
         return tuple(sorted(result, key=lambda item: (item.entity_type, item.entity_id))), lookup
@@ -220,6 +312,7 @@ class SimulatorAdapter:
         timestamp_seconds: float,
         evidence_by_target: Mapping[str, Sequence[TypedHealthEvidence]],
         communication_evidence: Sequence[TypedHealthEvidence],
+        withheld_forecasts,
     ) -> Tuple[TypedObservationSample, ...]:
         tables = payload.get("tables", {})
         table_specs = self.entity_specs.get("tables", {})
@@ -237,6 +330,9 @@ class SimulatorAdapter:
         result = []
         for agent_id in active_agents:
             interface = self.registry.for_agent(agent_id)
+            site_communication = tuple(
+                item for item in communication_evidence if item.agent_id in (None, agent_id)
+            )
             for sensor in interface.sensors:
                 entity_type = SENSOR_ENTITY_TYPES[sensor.sensor_type]
                 if sensor.scope == "community":
@@ -253,6 +349,8 @@ class SimulatorAdapter:
                 row = row_lookup.get((entity_type, source_id))
                 if row is None:
                     continue
+                if sensor.scope != "community" and owners.get((entity_type, row)) != agent_id:
+                    continue
                 feature_index = feature_indices.get(entity_type, {})
                 matrix = matrices.get(entity_type, np.asarray([], dtype=np.float64))
                 if matrix.ndim == 1 and matrix.size:
@@ -264,7 +362,8 @@ class SimulatorAdapter:
                         observation.observation_id,
                     )
                     index = feature_index.get(bound_feature)
-                    if observation.use == "excluded" or index is None or matrix.ndim != 2:
+                    if (observation.use == "excluded" or index is None or matrix.ndim != 2
+                            or bound_feature in withheld_forecasts):
                         continue
                     # Preserve non-finite telemetry for TIC validity checks;
                     # never silently turn a bad sample into a nominal zero.
@@ -275,7 +374,7 @@ class SimulatorAdapter:
                         observation.channel_id,
                         sensor.scope,
                         evidence_by_target,
-                        communication_evidence,
+                        site_communication,
                     )
                     result.append(
                         TypedObservationSample(
@@ -412,6 +511,7 @@ class SimulatorAdapter:
         self,
         status: Mapping[str, Any],
         timestamp_seconds: float,
+        hidden_events: Collection[str] = (),
     ) -> Tuple[TypedHealthEvidence, ...]:
         domains = {
             "asset_connections": EventDomain.ASSET_CONNECTION,
@@ -425,6 +525,7 @@ class SimulatorAdapter:
             str(row.get("event_id")): dict(row)
             for row in status.get("active_events", []) or []
             if isinstance(row, Mapping) and row.get("event_id") is not None
+            and str(row["event_id"]) not in hidden_events
         }
         result = []
         consumed_event_ids = set()
@@ -436,6 +537,9 @@ class SimulatorAdapter:
                 target_feature = str(row.get("target_feature") or row.get("relation") or "*")
                 event_ids = tuple(sorted(str(item) for item in row.get("event_ids", []) or []))
                 raw_id = str(row.get("event_id") or (event_ids[0] if event_ids else f"{collection}:{index}"))
+                if raw_id in hidden_events:
+                    continue
+                event_ids = tuple(item for item in event_ids if item not in hidden_events)
                 active = events.get(raw_id, {})
                 consumed_event_ids.update(event_ids)
                 if raw_id in events:
@@ -637,15 +741,18 @@ class SimulatorAdapter:
             if kind == "charger"
         }
         for relation in ("charger_to_ev_connected", "charger_to_ev_incoming"):
-            pairs = tuple(self._edge_pairs(edges.get(relation)))
-            mask = np.asarray(edges.get(f"{relation}_mask", []), dtype=np.float64).reshape(-1)
-            for index, (charger_row, ev_row) in enumerate(pairs):
-                if index < len(mask) and mask[index] <= 0.5:
-                    continue
+            for charger_row, ev_row in self._active_edges(edges, relation):
                 owner = charger_owner.get(charger_row)
                 if owner is not None and ev_row >= 0:
                     owners[("ev", ev_row)] = owner
         return owners
+
+    @classmethod
+    def _active_edges(cls, edges, relation):
+        mask = np.asarray(edges.get(f"{relation}_mask", []), dtype=np.float64).reshape(-1)
+        for index, pair in enumerate(cls._edge_pairs(edges.get(relation))):
+            if index >= len(mask) or mask[index] > 0.5:
+                yield pair
 
     def _owner_for_target(self, target_type: str, target_id: str) -> Optional[str]:
         if target_type == "building" and target_id in self.registry.interfaces:
@@ -755,6 +862,12 @@ class MappingTelemetryAdapter:
                 owner_agent_id=row.get("owner_agent_id"),
                 active=bool(row.get("active", True)),
                 values={str(key): float(value) for key, value in row.get("values", {}).items()},
+                related_entity_ids=(
+                    tuple(str(item) for item in row["related_entity_ids"])
+                    if row.get("related_entity_ids") is not None else None
+                ),
+                connected_ev_id=row.get("connected_ev_id"),
+                connected_ev_session_id=row.get("connected_ev_session_id"),
             )
             for row in payload.get("entities", [])
         )

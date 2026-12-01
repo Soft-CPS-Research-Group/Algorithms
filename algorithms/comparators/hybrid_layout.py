@@ -17,6 +17,7 @@ from algorithms.ti_marl.runtime.forecasts import (
     ELECTRICAL_BOUNDARIES,
     PUBLISHED_FAULTS,
     physical_envelope_features,
+    policy_forecast_series,
     site_fault_indicators,
 )
 
@@ -243,8 +244,9 @@ def outlook_vector(curve, clock_seconds):
     if curve is None:
         return result
     readings = result[:-8].reshape(3, 96, FORECAST_WIDTH)
-    values = np.asarray(curve.values, dtype=float)[:, :96]
-    quality = np.asarray(curve.quality)[:, :96]
+    admitted_values, admitted_quality = policy_forecast_series(curve)
+    values = np.asarray(admitted_values, dtype=float)[:, :96]
+    quality = np.asarray(admitted_quality)[:, :96]
     valid = (quality > 0) & np.isfinite(values)
     readings[:, : values.shape[1], 0] = np.where(valid, np.arcsinh(values), 0.0)
     readings[:, : values.shape[1], 1] = np.where(valid, quality, 0)

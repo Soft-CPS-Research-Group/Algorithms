@@ -11,11 +11,14 @@ import torch
 import yaml
 
 from algorithms.agents.milp_policy import MILPPolicy
-from algorithms.comparators.hybrid_layout import PaddedInventory
+from algorithms.comparators.hybrid import PaddedMAPPO
+from algorithms.comparators.hybrid_layout import GROUP_WIDTH, PaddedInventory
 from algorithms.comparators.hybrid_networks import OnPolicyNetwork
+from algorithms.comparators.on_policy import OnPolicyLearner
 from algorithms.configuration.project import validate_config
 from algorithms.runtime import comparison_week as week
 from algorithms.ti_marl.contracts.enums import HEALTH_SEVERITY, HealthState
+from algorithms.ti_marl.contracts.models import ActionGroupInstance, LocalConstraint
 
 RECIPES = Path(__file__).resolve().parents[1] / "configs/templates/comparators"
 
@@ -78,16 +81,81 @@ def test_padded_slots_and_observable_presence():
 
 def test_padded_central_value_pools_active_sites_and_actor_is_shared():
     hp = validate_config(recipe("padded-mappo")).pipeline[0].hyperparameters
-    net = OnPolicyNetwork("PaddedMAPPO", 3, 22, 26, hp)
+    layout = PaddedInventory(hp, NS(interfaces={}))
+    net = OnPolicyNetwork("PaddedMAPPO", layout.input_size, 22, 26, hp, layout=layout)
     assert hp.hidden_size == 256
     assert hp.gae_lambda == validate_config(recipe("mappo")).pipeline[0].hyperparameters.gae_lambda
     assert sum(isinstance(layer, torch.nn.GELU) for layer in net.actor.modules()) == 2
     assert sum(isinstance(layer, torch.nn.LayerNorm) for layer in net.actor.modules()) == 2
-    rows = torch.tensor([[0.0, 1, 2], [3.0, 4, 5]])
+    evs = [
+        ActionGroupInstance(key, "ev_session", "home", key, (), max_charge_power_kw=power)
+        for key, power in (("slow", 3.0), ("fast", 11.0))
+    ]
+    snapshot = NS(
+        outlooks=[],
+        modules=[],
+        parts_for=lambda _: [],
+        groups_for=lambda site: evs if site == "home" else [],
+        constraints=[
+            LocalConstraint(
+                "home:" + ev.group_id,
+                "home",
+                "group_import_limit_kw",
+                upper_bound=2 * ev.max_charge_power_kw,
+                member_group_ids=(ev.group_id,),
+            )
+            for ev in evs
+        ],
+    )
+
+    def observe(order):
+        return torch.from_numpy(layout.project(snapshot, ["home", "empty"], order)[1])
+
+    rows = observe(lambda _, __, key: key == "fast")
+    swapped = observe(lambda _, __, key: key == "slow")
+    assert not torch.equal(rows, swapped)
     with torch.no_grad():
         expected = net.value(net.state(rows).mean(0)).expand(2)
+        torch.testing.assert_close(net.values(swapped), expected)
         torch.testing.assert_close(net.values(rows.flip([0])), expected)
         torch.testing.assert_close(net.actor(rows.flip([0])), net.actor(rows).flip([0]))
+    # A missing EV slot has no contribution, including gradients from its padding.
+    rows.requires_grad_()
+    net.values(rows).sum().backward()
+    absent_ev = 1 + 3 * GROUP_WIDTH  # PV, storage and two present EVs precede this slot.
+    assert rows.grad[0, absent_ev + 1 : absent_ev + GROUP_WIDTH].abs().sum() == 0
+
+
+@pytest.mark.parametrize("pooling", ["equipment", "legacy_site"])
+def test_padded_critic_and_optimizers_roundtrip_with_their_declared_architecture(tmp_path, pooling):
+    hp = (
+        validate_config(recipe("padded-mappo"))
+        .pipeline[0]
+        .hyperparameters.model_copy(update={"critic_pooling": pooling, "hidden_size": 8})
+    )
+    layout = PaddedInventory(hp, NS(interfaces={}))
+
+    def agent():
+        unit = PaddedMAPPO.__new__(PaddedMAPPO)
+        torch.nn.Module.__init__(unit)
+        unit.family, unit.padded, unit.off_policy = "PaddedMAPPO", True, False
+        unit.settings, unit.layout, unit.checkpoint_training_seed = hp, layout, 17
+        unit.network = OnPolicyNetwork(
+            unit.family, layout.input_size, layout.action_slots, 1, hp, layout=layout
+        )
+        unit.learner = OnPolicyLearner(unit.network, hp)
+        return unit
+
+    original, restored = agent(), agent()
+    path = original.save_checkpoint(tmp_path, 0)
+    state = torch.load(path, weights_only=True)
+    assert state["critic_pooling"] == pooling
+    if pooling == "legacy_site":
+        del state["critic_pooling"]  # Historical checkpoints contain the original site critic.
+        torch.save(state, path)
+    restored.load_checkpoint(path)
+    for key, tensor in original.network.state_dict().items():
+        torch.testing.assert_close(restored.network.state_dict()[key], tensor)
 
 
 @pytest.mark.parametrize("case", ["reference", "end", "seed", "market", "dynamic", "origin"])

@@ -226,7 +226,9 @@ def train_entity_single_seed(
         pi_opt.load_state_dict(ckpt["policy_opt_state"])
         q_opt.load_state_dict(ckpt["qf_opt_state"])
         v_opt.load_state_dict(ckpt["vf_opt_state"])
-        torch.set_rng_state(ckpt["rng_state_torch"])
+        torch.set_rng_state(ckpt["rng_state_torch"].cpu())
+        if device.type == "cuda" and ckpt.get("rng_state_cuda") is not None:
+            torch.cuda.set_rng_state(ckpt["rng_state_cuda"].cpu(), device=device)
         np.random.set_state(ckpt["rng_state_numpy"])
         rng_gen.set_state(ckpt["rng_state_gen"].cpu())
         best_val_mse = float(ckpt["best_val_mse"])
@@ -264,6 +266,7 @@ def train_entity_single_seed(
             "qf_opt_state": q_opt.state_dict(),
             "vf_opt_state": v_opt.state_dict(),
             "rng_state_torch": torch.get_rng_state(),
+            "rng_state_cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
             "rng_state_numpy": np.random.get_state(),
             "rng_state_gen": rng_gen.get_state(),
             "best_val_mse": float(best_val_mse),

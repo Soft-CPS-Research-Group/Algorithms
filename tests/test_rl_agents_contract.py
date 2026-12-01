@@ -450,3 +450,181 @@ def test_masac_behavior_cloning_and_action_regularization_metrics():
     assert metrics["MASAC/actor_behavior_cloning_effective_weight"] == pytest.approx(0.25)
     assert "MASAC/actor_behavior_cloning_loss_mean" in metrics
     assert "MASAC/actor_regularization_mean" in metrics
+
+
+def test_td3_delay_counts_only_successful_critic_updates_and_resumes(tmp_path):
+    cfg = _agent_view(_base_rl_config("MATD3"))
+    agent = MATD3(cfg)
+    _attach_bounds(agent)
+    initial = [p.detach().clone() for p in agent.actors[0].parameters()]
+
+    def collect(model, step):
+        obs, successor, rewards = _transition(step)
+        actions = model.predict(obs)
+        model.update(obs, actions, rewards, successor, False, False,
+                     update_target_step=step % 2 == 0, global_learning_step=step,
+                     update_step=True, initial_exploration_done=True)
+
+    collect(agent, 1)  # Buffer below batch size
+    collect(agent, 2)  # Request targets now, before the next delayed actor update.
+    assert agent.critic_update_count == 1
+    assert all(torch.equal(a, b) for a, b in zip(initial, agent.actors[0].parameters()))
+    checkpoint = agent.save_checkpoint(str(tmp_path), 2)
+    restored = MATD3(cfg)
+    _attach_bounds(restored)
+    restored.load_checkpoint(checkpoint)
+    assert restored.critic_update_count == 1
+    initial_targets = [p.detach().clone() for p in restored.critic_targets[0].parameters()]
+    collect(restored, 3)
+    assert restored.critic_update_count == 2
+    assert any(not torch.equal(a, b) for a, b in zip(initial, restored.actors[0].parameters()))
+    assert any(not torch.equal(a, b) for a, b in zip(initial_targets, restored.critic_targets[0].parameters()))
+    assert not restored._target_update_pending
+
+    old = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    old.pop("critic_update_count")
+    old.pop("target_update_pending")
+    torch.save(old, tmp_path / "legacy.pt")
+    restored.load_checkpoint(str(tmp_path / "legacy.pt"))
+    assert restored.critic_update_count == 1
+    assert not restored._target_update_pending
+    restored.restore_optimizers = False
+    restored.load_checkpoint(checkpoint)
+    assert restored.critic_update_count == 0 and not restored._target_update_pending
+
+
+def test_masac_frame_history_matches_replay_and_resets_while_frozen():
+    cfg = _agent_view(_base_rl_config("MASAC"))
+    cfg["algorithm"]["exploration"]["params"]["actor_frame_stack_steps"] = 2
+    agent = MASAC(cfg)
+    _attach_bounds(agent)
+    obs, successor, rewards = _transition(1)
+    first = agent.predict(obs, deterministic=True)
+    agent.update(obs, first, rewards, successor, False, False,
+                 update_target_step=False, global_learning_step=0,
+                 update_step=False, initial_exploration_done=True)
+    assert [arr.shape[1] for arr in agent.replay_buffer._states] == [6, 4]
+    agent.predict(successor, deterministic=True)
+    agent.frozen = True
+    agent.on_episode_start(episode=1, training=False)
+    restarted = agent.predict(obs, deterministic=True)
+    for previous, current in zip(first, restarted):
+        np.testing.assert_array_equal(previous, current)
+
+
+def test_cutoff_flushes_short_n_step_tails_with_correct_discounts():
+    cfg = _agent_view(_base_rl_config("MATD3"))
+    cfg["algorithm"]["exploration"]["params"].update(n_step_returns=3, n_step_gamma=0.5)
+    agent = MATD3(cfg)
+    _attach_bounds(agent)
+    for step in (0, 1):
+        obs, after, rewards = _transition(step)
+        actions = agent.predict(obs)
+        agent.update(obs, actions, rewards, after, False, step == 1,
+                     update_target_step=False, global_learning_step=step,
+                     update_step=False, initial_exploration_done=True)
+    replay = agent.replay_buffer
+    assert len(replay) == 2 and not replay._dones[:2].any()
+    assert not agent._n_step_queue
+    snapshot = replay.get_state()
+    replay.set_state(snapshot)
+    replay._build_sample(np.array([1, 0]), include_behavior_actions=True)
+    torch.testing.assert_close(agent._sampled_bootstrap_discount().cpu(), torch.tensor([[0.5], [0.25]]))
+
+
+@pytest.mark.parametrize("agent_cls, should_change", [(HAPPO, True), (MAPPO, False)])
+def test_sequential_policy_ratio_accounts_for_previously_updated_actor(agent_cls, should_change):
+    def second_actor_gradient(shift):
+        torch.manual_seed(172)
+        cfg = _agent_view(_base_rl_config(agent_cls.__name__))
+        cfg["algorithm"]["exploration"]["params"].update(
+            agent_update_order="fixed", max_grad_norm=0.0, entropy_coef=0.0,
+        )
+        model = agent_cls(cfg)
+        _attach_bounds(model)
+        original = model.actor_optimizers[0].step
+        def shifted_first_step(*args, **kwargs):
+            result = original(*args, **kwargs)
+            with torch.no_grad():
+                model.actors[0].mean_out.bias.add_(shift)
+            return result
+        model.actor_optimizers[0].step = shifted_first_step
+        for t in (0, 1):
+            obs, after, rewards = _transition(t)
+            action = model.predict(obs)
+            model.update(obs, action, rewards, after, t == 1, False,
+                         update_target_step=False, global_learning_step=t + 1,
+                         update_step=True, initial_exploration_done=True)
+        return model.actors[1].mean_out.bias.grad.clone()
+    assert (not torch.allclose(second_actor_gradient(0.), second_actor_gradient(0.7))) == should_change
+
+
+def test_capacity_evaluation_keeps_interval_and_skips_pending_teacher(monkeypatch):
+    from algorithms.registry import build_execution_unit
+    from algorithms.agents.cc_level2_capacity_agent import _CC_LEVEL2_DISTRICT_FEATURES
+
+    agent = build_execution_unit({"pipeline": [{"algorithm": "CCLevel2Capacity", "hyperparameters": {
+        "num_buildings": 2, "hidden_dims": [8, 8], "num_steps": 4,
+        "cc_action_interval": 3, "bc_pretrain_enabled": True, "bc_collect_steps": 1,
+    }}]})
+    names = [list(_CC_LEVEL2_DISTRICT_FEATURES)] * 2
+    agent.attach_environment(observation_names=names, action_names=[[], []], observation_space=[None]*2,
+                             action_space=[None]*2, metadata={"building_battery_capacity_kwh": [10, 40]})
+    values = [np.zeros(len(row), dtype=np.float32) for row in names]
+    decisions = []
+    original = agent._sample_new_decision
+    def track(*args):
+        decisions.append(1)
+        return original(*args)
+    monkeypatch.setattr(agent, "_sample_new_decision", track)
+    agent.on_episode_start(episode=0, training=False)
+    for _ in range(5):
+        agent.decide(values, deterministic=True)
+    assert len(decisions) == 2 and not agent._bc_contexts
+    assert not agent._bc_pretrain_done
+    agent.on_episode_start(episode=1, training=True)
+    monkeypatch.setattr(agent, "_run_bc_pretraining", lambda: None)
+    agent._bc_collect_steps = 1
+    for _ in range(3):
+        agent.predict(values, deterministic=False)
+        agent.update(values, [], [0., 0.], values, False, False, update_target_step=False,
+                     global_learning_step=1, update_step=True, initial_exploration_done=True)
+    assert agent._bc_pretrain_done and agent.rollout_buffer._ptr == 0
+
+
+def test_building_ppo_scores_the_proposed_action_after_runtime_clipping():
+    from algorithms.agents.building_agent import BuildingAgent
+
+    model = BuildingAgent({"algorithm": {"hyperparameters": {
+        "num_steps": 8, "hidden_dims": [8], "action_dim": 1, "obs_dim": 2,
+    }}})
+    model.attach_environment(observation_names=[["a", "b"]], action_names=[["ev"]],
+                             action_space=[_Box([0.], [1.])], observation_space=[])
+    obs = [np.zeros(2, dtype=np.float32)]
+    # Force the actor distribution to propose a negative action for this device.
+    with torch.no_grad():
+        last = list(model.actor_critic.actor_mean.modules())[-1]
+        last.weight.zero_()
+        last.bias.fill_(-0.75)
+    proposal = model.predict(obs, deterministic=True)[0]
+    assert proposal[0] < 0
+    model.update(obs, [[0.]], [0.], obs, False, False, update_step=True,
+                 update_target_step=False, global_learning_step=1, initial_exploration_done=True)
+    np.testing.assert_array_equal(model.rollout_buffer.actions[0], proposal)
+
+
+def test_coordinator_scores_clipped_tail_and_exports_raw_deterministic_signal():
+    from algorithms.agents.community_coordinator_agent import _CommunityActorExport
+    from algorithms.utils.hierarchical_ppo import HierarchicalActorCritic
+
+    policy = HierarchicalActorCritic(1, 1, hidden_dims=[4], enc_dim=4)
+    state, buildings = torch.tensor([[0.5]]), torch.tensor([[[-0.3]]])
+    mean, _, _, _ = policy.get_action_and_value(state, buildings, deterministic=True)
+    high = torch.full_like(mean, 1.0 - 1e-6)
+    _, actual, _, _ = policy.get_action_and_value(state, buildings, high)
+    expected = torch.special.log_ndtr((mean - high) / policy.actor_logstd.exp())
+    torch.testing.assert_close(actual, expected.squeeze(-1))
+    # Export receives raw community and building features.
+    exported = _CommunityActorExport(policy.actor_head, [2., 3.], [4., 5.])
+    raw = torch.tensor([[4.0, 1.5]])
+    torch.testing.assert_close(exported(raw), mean)

@@ -24,7 +24,7 @@ The controller:
 - owns one actor stack and one twin-critic pair per building;
 - supports optional residual control, two behavior-cloning paths, local action
   safety, and local price conditioning;
-- saves strict format-6 checkpoints;
+- saves format-7 checkpoints;
 - exports deterministic per-building ONNX actors.
 
 Current non-goals are cross-building actor weight sharing, mixed-signature
@@ -191,6 +191,8 @@ For each actor building `i`:
    policy term before optional actor-only BC losses are added.
 7. Actor and target critic stacks receive soft updates with `tau` only after a
    delayed actor update. The delay is based on successful critic update count.
+   A target update requested between actor steps is applied at the next actor
+   update. Full checkpoints retain this pending request.
 
 Critic gradients must not enter actor stacks. One critic's optimizer must not
 change the other critic. BC gradients must not enter critics or target stacks.
@@ -256,9 +258,12 @@ transferred across this boundary.
 
 ## 9. Checkpoint contract
 
-`checkpoint_version` is 6. Only version 6 and algorithm
-`AgentTransformerMATD3` are accepted. Checkpoint mode is configured in the
-top-level `checkpointing.checkpoint_mode` field.
+`AgentTransformerMATD3` writes format 7. Checkpoint mode is configured in
+`checkpointing.checkpoint_mode`. Format 7 binds replay to physical feature
+positions and records the bootstrap discount on each new transition. Format 6
+weights can be loaded on the matching semantic layout. With populated format 6
+replay, training requires `checkpointing.reset_replay_buffer: true`. Frozen
+inference can also revisit a layout recorded in the historical action contracts.
 
 Version 6 records the separated replay action domains, successful-update
 counters, shared actor/BC optimizer ownership, and corrected BC-main counter

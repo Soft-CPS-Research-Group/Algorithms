@@ -44,7 +44,10 @@ def finalize_outputs(
         if export_cfg.get("export_kpis_on_episode_end", False)
         else "not_collected"
     )
-    if kpi_source == "simulator_export":
+    if scorecard.get("scoring_window"):
+        kpi_source = "comparison_week"
+        logger.info("Weekly KPIs use the scored settlement intervals in comparison-week.json.")
+    elif kpi_source == "simulator_export":
         logger.info("KPI extraction delegated to simulator export files.")
     else:
         logger.info(
@@ -161,11 +164,22 @@ def finalize_outputs(
         manifest = build_manifest(config, environment_metadata, agent_metadata)
         complete_manifest(manifest, context, wrapper)
         seal_manifest(manifest, artifacts_root, resolved_config_path, job_id)
-        validate_bundle_contract(manifest, artifacts_root)
+        if (config.get("bundle") or {}).get("require_deployable"):
+            from algorithms.export.consumer import verify_bundle
+
+            result_payload["bundle_verification"] = verify_bundle(artifacts_root, manifest=manifest)
+        else:
+            validate_bundle_contract(manifest, artifacts_root)
         manifest_path = write_manifest(manifest, str(artifacts_root))
         logger.info("Artifact manifest written to {}", manifest_path)
         result_payload["provenance"] = manifest["provenance"]
         result_payload["manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        delivery = (config.get("bundle") or {}).get("inference_site")
+        if delivery:
+            from algorithms.export.site_delivery import prepare
+
+            path = prepare(artifacts_root, path_info["job_dir"] / "inference", **delivery)
+            result_payload["inference_manifest"] = str(path.relative_to(path_info["job_dir"]))
         result_payload["export_status"] = "completed"
         result_payload["deployment"] = manifest["deployment"]
     else:

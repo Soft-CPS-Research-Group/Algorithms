@@ -3,6 +3,7 @@
 import json
 import os
 from copy import deepcopy
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -66,7 +67,7 @@ def config_for(name, tmp_path):
                 directory,
                 interfaces,
                 coverage,
-                source="Simulator 1.9.2",
+                source=f"softcpsrecsimulator {version('softcpsrecsimulator')}",
                 simulator_bindings=bindings,
             )
         finally:
