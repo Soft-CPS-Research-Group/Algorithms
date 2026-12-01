@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 from algorithms.contracts import AgentCapabilities, AgentSpec, LearningKind
+from algorithms.export.support import COORDINATORS, ENTITY_POLICIES
 
 AGENT_SPECS = {
     "TransformerMADDPG": AgentSpec(
@@ -1008,5 +1009,22 @@ for _prepare_name, _parent, _prepare_schema in (
             checkpoint_save=False,
             checkpoint_load=False,
             export_formats=("policy_description",),
+        ),
+    )
+
+
+# The job finalizer adds executable state around the agent's native artifacts.
+
+for _method in ENTITY_POLICIES | COORDINATORS | {"BCAgent", "IQLAgent", "LocalMPC"}:
+    _spec = AGENT_SPECS[_method]
+    _format = (
+        "algorithms_entity_policy"
+        if _method in ENTITY_POLICIES or _method == "LocalMPC"
+        else "algorithms_policy"
+    )
+    AGENT_SPECS[_method] = replace(
+        _spec,
+        capabilities=replace(
+            _spec.capabilities, export_formats=(*_spec.capabilities.export_formats, _format)
         ),
     )

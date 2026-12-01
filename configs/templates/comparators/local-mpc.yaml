@@ -52,4 +52,4 @@ pipeline:
 outputs:
   model_artifacts: bundle
 bundle:
-  require_deployable: false
+  require_deployable: true

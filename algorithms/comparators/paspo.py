@@ -560,9 +560,7 @@ class PASPO(ComparatorInterface):
         if self.gather:
             return
         self.info = info or {}
-        self.following = self._prepare_outlook(
-            self.compiler.compile(next_observation_payload), next_observation_payload, self.info
-        )
+        self.following = self._compile_outlook(next_observation_payload, self.info)
 
     def on_episode_end(self, *, episode, training):
         if self.gather:

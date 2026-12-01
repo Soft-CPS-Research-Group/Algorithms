@@ -366,7 +366,9 @@ def test_export_fallback_uses_rated_solar_at_missing_lead(tmp_path):
         constraints={"grid_export": {"max": 3.0}, "pv_generation": {"max": 8.0}},
     ))
     bounds = reservation_envelopes(frame, registry, None)["export"]
-    assert bounds == (-5.0, -5.0)
+    # The meter pair in this fixture implies a tighter 1 kW export connection.
+    assert bounds == (-7.0, -7.0)
+    assert reservation_envelopes(replace(frame, observation_parts=()), registry, None)["export"] == (-5.0, -5.0)
     car = replace(example().equipment[0], deadline_seconds=1800)
     limits = (
         PowerLimit("import", {"A": 1.0}, "import", 7.0, (7.0, 0.0)),
@@ -399,7 +401,8 @@ def test_missing_passive_import_is_uncertified_without_a_declared_bound(tmp_path
     with pytest.raises(ReservationUnavailable, match="passive import"):
         limit.at(900)
     declarations["non_controllable_demand"] = {"max": 8.0}
-    assert reservation_envelopes(frame, registry, None)["import"] == (-1.0, -1.0)
+    assert reservation_envelopes(frame, registry, None)["import"] == (-2.0, -2.0)
+    assert reservation_envelopes(replace(frame, observation_parts=()), registry, None)["import"] == (-1.0, -1.0)
 
 
 def test_net_quarter_hour_counts_export_before_setting_peak():
@@ -1138,7 +1141,8 @@ def test_five_minute_deliveries_preserve_energy_and_bound_intraperiod_power(tmp_
     assert row.policy_values[0][1] == pytest.approx(0.2)
     assert row.policy_quality[0][1] == PUBLISHED
     assert row.delivery_timings[row.delivery_source_ids[1][1] - 1][-1] == 300
-    bounds = reservation_envelopes(frame, registry, None)
+    # Isolate the independently declared 10 kW limits from the fixture's live meters.
+    bounds = reservation_envelopes(replace(frame, observation_parts=()), registry, None)
     assert bounds["import"][:2] == (-2.0, -2.0)
     assert bounds["export"][:2] == (1.0, 1.0)
 

@@ -62,7 +62,7 @@ raw/encoded form declared for each node. Application adapters use the manifest's
 names and preprocessing metadata to construct those vectors. Mixed pipelines may
 supply both raw and encoded observations. Ensemble context vectors are routed to
 the corresponding member. `episode_step` is explicit for temporal signal policies.
-Final clipping/rejection follows the exported action bounds and policy.
+Chapter 7 controllers also require the entity frame and forecast context described below. Final clipping or rejection of equipment actions follows the exported bounds and policy.
 
 Pipelines run every stage in order and pass its signal onward. Ensembles execute
 each member on its observation slice. Joint Transformer graphs consume all
@@ -84,15 +84,18 @@ adapt to future membership changes.
 | MADDPG, MATD3, MASAC, PPO, TD3, IPPO, MAPPO, HAPPO | ONNX; base policies compared with actual evaluation. PPO/TD3 ensembles use explicit composition. |
 | TransformerMADDPG | Joint ONNX including learned CA/SRO/NFC tokenizer and actor, static layout; research checkpoint retained for restoration. |
 | AgentTransformerPPO / AgentTransformerMATD3 | ONNX per exported building/layout, tokenizer embedded by existing exporter; base policies verified. |
-| IQLEntityAgent / CQLEntityAgent | ONNX including learned mean/std and observation/action permutation; restoration sidecars retained. |
+| BCEntityAgent / IQLEntityAgent / CQLEntityAgent | ONNX including learned mean/std and observation/action permutation; restoration sidecars retained. |
 | BuildingAgent | ONNX with learned observation normalization and appended scalar context; tested with a signal manager and two members. |
 | RBC, BAU/Normal, random and signal-aware variants | `algorithms_policy` executable JSON state, exact registered implementation and Algorithms version. Old generic rule descriptions are not equivalent executable policies. |
 | FixedPriceSignal / CausalPriceSignal | Executable JSON state, including schedules/interval state; verified in whole pipelines. |
-| CCLevel1, CCLevel2, CommunityCoordinator | ONNX components retained and loadable; generic consumer still lacks the full context/history/interval adapter. Explicit research status. Downstream workers are not advertised as independent replacements for the hierarchy. |
-| CCLevel2Capacity | Research Torch payload and restoration metadata. |
-| BCAgent / flat IQLAgent | Historical Building_5 policy plus OfflineRBC companions; research export, not an interchangeable actor for arbitrary communities. |
+| CCLevel1, CCLevel2, CCLevel2Capacity, CommunityCoordinator | Frozen coordinator, normalisation and interval state. A price signal requires a downstream worker in the same pipeline. |
+| BCAgent / flat IQLAgent | The trained target building receives an independent ONNX actor with embedded standardisation. The other buildings retain the original OfflineRBC in the composition. |
+| ThesisLocalRBC, ThesisCommunityRBC, ConstructorPriceRule | CPU entity policy with the declared inventory, forecast adapter and original decision logic. |
+| ThesisMAPPO, MAT, ThesisMADDPG, ThesisMATD3, PaddedMAPPO, MAPPOLagrangian, PASPO, GNNDT | CPU entity policy with its learned weights and original action decoder. MAT retains site order. PASPO retains its fixed modes. GNN-DT requires the previous interval's measured charger execution and reward ledger. |
+| LocalMPC with issued forecasts | CPU entity policy with the equipment model and solver. Each frame supplies the issued forecast and any announced programme data. |
+| Weekly and annual site-service MILPs, perfect-forecast MPC and oracle replay variants | Offline reference covering the completed evaluation. Look up submitted actions by site and absolute source interval. |
+| GNNDTCollect / PASPOPrepare | Training data for GNN-DT / PASPO. Use the subsequent fitted controller for inference. |
 | TIMARL | Typed actor/deployment payload, interface registry and feasibility metadata retained; requires typed runtime/compiler/projector adapter, research status in this consumer. |
-| Oracle replay policies | Reference schedules/perfect-foresight research artifacts; no automatic production promotion. |
 
 Variants may add external residual teachers, price conditioning, local safety or
 other runtime state. Existing exporter guards remain active. Such variants must
@@ -118,6 +121,93 @@ Algorithms implementation version because behavior lives in that package.
 
 The shared [fixtures](../contracts/bundle/v2/README.md) are the handoff for
 [SOF-100](https://linear.app/softcps/issue/SOF-100) and
-[SOF-101](https://linear.app/softcps/issue/SOF-101). Integration into the separate
-inference service and backend remains tracked there. This delivery verifies the
-Algorithms reference consumer, not an unmodified production inference service.
+[SOF-101](https://linear.app/softcps/issue/SOF-101). The site delivery below adapts a verified export to the managed energAIze Inference service.
+
+## Deliver a policy to one site
+
+In a job, set `outputs.model_artifacts` to `bundle` or `both` and configure the site under `bundle`. The job writes the sealed source bundle and a separate `inference/artifact_manifest.json` for the selected installation.
+
+```yaml
+bundle:
+  inference_site:
+    building: Member_001
+    site_id: my-installation
+    device: cpu
+    action_conversions:
+      electrical_storage:
+        source_unit: fraction
+        target_unit: kW
+        positive_scale: 3
+        negative_scale: 2
+```
+
+For SoftCPS 2.2.0, AI Training can bind BESS nominal power or directional EV charger ratings from the selected house. Charger conversions can include `positive_minimum` and `negative_minimum` in target units to reproduce the physical minimum-power deadband. A proposal reports requested power. Applied power requires meter feedback. Without a verified conversion the receipt labels the value `model_unit`.
+
+The power ratings above are examples. Supply the installation's approved ratings. Omit conversions for outputs already expressed in the required units. For a completed job use `algorithms-inference BUNDLE NEW_DIRECTORY --building Member_001 --site-id my-installation`. The optional `--action-conversions FILE.json` takes the same mapping as the YAML. Register the generated manifest hash in the installation configuration and bind the declared channel names, units and directions to the site. Preparation checks the selected runtime before activation.
+
+Independent ONNX policies use the site's graph and declared encoders. The native backend replays the exported examples with the selected CPU or TensorRT provider. Executable BAU and local RBC policies use their original Algorithms implementation with only the selected observation row. Community rules and verified compositions retain their joint inputs. The CPU worker uses a pinned Algorithms environment and records the physical interval as `episode_step`. A repeated interval with identical values returns the previous action. After a restart, restore the sequence by replaying from its exported start. Names prefixed with `encoded/` identify policy-ready coordinates whose training transformation must be supplied upstream. The source bundle retains its reference samples, which can contain observations from all training sites.
+
+TI-MARL exports its actor, typed site descriptions, simulator bindings, decision interval and solver settings. The generic bundle keeps research status. The specialised site adapter supports a standalone `V5-Choice-Critic` with full equipment control and site reservations (legacy variant name `v2`). The fixed-allocation, charger-only and community-coordinated configurations require their own execution context.
+
+Use `--typed-bindings site-bindings.json` or `bundle.inference_site.typed_bindings` to prepare this actor. Map trained actuator IDs to equipment IDs. The optional `observations` mapping binds trained `sensor.channel.observation` paths to telemetry channels. The `forecasts` mapping identifies tariff in EUR/kWh, non-shiftable load and PV in kW. Set `pv_lag_steps` to the declared meter lag, or leave it null. The site actor can use CPU or CUDA. The reservation solver uses CPU.
+
+AI Training can resolve the physical equipment from the destination site's
+inventory. Flat deliveries can seal one equipment ID per action with
+`--equipment-by-action` (JSON) and validate the association during managed
+preparation. In typed deliveries, `observation_sources` binds a trained
+observation path to the equipment ID that the telemetry publisher must supply.
+Interval conversions for derived meter readings and the publication time of
+forecasts belong to that publisher. Device category alone establishes neither a
+writable channel nor a signed kW conversion.
+
+
+### Chapter 7 entity input
+
+Run the job with `outputs.model_artifacts: bundle` (or `both`) and a deterministic evaluation.
+The runnable comparator recipes set `bundle.require_deployable: true`. Before publishing the manifest the job reloads the sealed policy and replays its submitted actions. The receipt is `bundle_verification` in the job result. To retain a research artifact when parity is unavailable, explicitly set this flag to false. The source manifest lists
+the input buildings for each destination. A joint controller consumes all those sites at one
+decision time and returns the selected site's row. Use the matching Algorithms wheel in Inference. CI makes the tested wheel available as the workflow artifact `algorithms-runtime-<commit SHA>`. The `inference` entry in `algorithms-job --list-agents` describes the delivery role and formats before a job is launched.
+
+```sh
+algorithms-inference source-bundle house-bundle --building Building_1 --site-id RH01 --equipment-by-action equipment.json
+```
+
+For every projected controller or historical reference, submit a batch to the authenticated
+`POST /admin/v1/policy/evaluations`. Send an individual interval to
+`POST /admin/v1/policy/sessions/{uuid}/steps` for durable bounded replay. Vector models take
+`features` keyed by their exported observation names. For `algorithms.entity_site.v1`, send the buildings listed in `execution.buildings`. Each frame supplies `site_id`, `sequence`,
+`observations[building][channel]` and `entity_frame`. The latter contains the current SoftCPS
+entity payload (tables, edges and metadata) and `episode_start_time_step`. Put issued curves in
+`payload.meta.ti_marl_forecasts`. LocalMPC takes `issued` and `appliance_tables` alongside the
+payload. GNN-DT takes `previous_feedback` from the second frame onwards. The source leaf's
+`references.json` contains examples with the original dataset layout. Replay from the exported
+initial interval. Output values retain their model units unless a signed conversion was supplied.
+
+Local RBC and issued-forecast LocalMPC publish `execution.entity_scope: local`.
+Supply the selected house's raw channels and the meter columns and row IDs in
+`execution.entity_tables`. Number edges within those local tables. At each
+interval, `payload.meta.local_ev_ids` gives the EV row order for connected or
+announced vehicles at that house's chargers (an empty list if there are none).
+Use local runtime status, equipment feedback and forecast records. For MPC,
+key `issued` and `appliance_tables` by that same building ID. Preparation
+checks the projected commands against the house's original evaluation row
+and records the sample count and maximum error in `execution.site_verification`.
+Commands carry `unit: model_unit` or the explicit conversion's target unit.
+
+To inspect a foresight method, pass `--recorded-reference` instead of an equipment mapping.
+Submit `{"site_id":"RH01","sequence":672}` for absolute dataset interval 672. The response
+contains the commands submitted at that interval in source action units. This route has no
+connection to a device command channel.
+
+
+### Packaging a matched runtime
+
+On a release or a push to main, `runtime-distribution` publishes the tested wheel and its SHA-256 inventory at `calof/opeva_simulator:algorithms-runtime-<commit>`. Its job summary supplies the immutable OCI **index** digest used by the Training and Inference release workflows. Set their shared organisation variable `ALGORITHMS_RUNTIME_DIGEST` to that value before releasing both services. The same wheel is installed in their private Python environments. For an unpublished checkout:
+
+```sh
+stage=$(mktemp -d)
+python -m pip wheel --no-deps --wheel-dir "$stage" .
+docker/runtime/package.sh "$stage"/energaize_algorithms-*.whl "$stage/distribution"
+```
+
+Pass `--build-context algorithms_release="$stage/distribution"` to either consumer build.

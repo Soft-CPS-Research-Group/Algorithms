@@ -642,10 +642,54 @@ class ExecutionConfig(BaseModel):
     deucalion: Optional[DeucalionExecutionConfig] = None
 
 
+class ActionConversion(BaseModel):
+    source_unit: str = Field(min_length=1)
+    target_unit: str = Field(min_length=1)
+    positive_scale: float = Field(gt=0, allow_inf_nan=False)
+    negative_scale: float = Field(gt=0, allow_inf_nan=False)
+
+    positive_minimum: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    negative_minimum: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def valid_deadbands(self):
+        for minimum, maximum in (
+            (self.positive_minimum, self.positive_scale),
+            (self.negative_minimum, self.negative_scale),
+        ):
+            if minimum is not None and minimum > maximum:
+                raise ValueError("Charger minimum exceeds its directional rating")
+        return self
+
+
+def converted_action(value, spec):
+    direction = "positive" if value >= 0 else "negative"
+    scale = spec[direction + "_scale"]
+    requested = float(value) * scale
+    minimum = spec.get(direction + "_minimum") or 0
+    # SoftCPS accepts a float32 action that rounds just below the rated minimum.
+    if minimum and abs(requested) + 2**-23 * scale < minimum:
+        return 0.0
+    if minimum and requested:
+        return (1 if requested > 0 else -1) * max(abs(requested), minimum)
+    return requested
+
+
+class SiteDelivery(BaseModel):
+    building: str = Field(min_length=1)
+    site_id: str = Field(min_length=1)
+    device: Literal["cpu", "gpu"] = "cpu"
+    recorded_reference: bool = False
+    typed_bindings: Optional[Dict[str, Any]] = None
+    equipment_by_action: Optional[Dict[str, str]] = None
+    action_conversions: Dict[str, ActionConversion] = Field(default_factory=dict)
+
+
 class BundleConfig(BaseModel):
+    inference_site: Optional[SiteDelivery] = None
     verification_samples: int = Field(default=32, ge=2, le=1024)
-    verification_atol: float = Field(default=1e-5, gt=0)
-    verification_rtol: float = Field(default=1e-4, gt=0)
+    verification_atol: float = Field(default=1e-5, gt=0, allow_inf_nan=False)
+    verification_rtol: float = Field(default=1e-4, gt=0, allow_inf_nan=False)
     require_deployable: bool = False
     bundle_version: Optional[str] = Field(
         default=None, description="Bundle version published in manifest metadata"

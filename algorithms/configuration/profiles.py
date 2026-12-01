@@ -107,7 +107,14 @@ def validate_capabilities(project: Any) -> None:
         if not project.simulator.deterministic_finish:
             raise ValueError("require_deployable requires final deterministic evaluation")
     for index, stage in enumerate(stages):
-        if project.bundle.require_deployable and stage.algorithm in SPECIALISED_ADAPTERS:
+        issued_mpc = (
+            stage.algorithm == "LocalMPC" and stage.hyperparameters.demand_and_solar == "issued"
+        )
+        if (
+            project.bundle.require_deployable
+            and stage.algorithm in SPECIALISED_ADAPTERS
+            and not issued_mpc
+        ):
             raise ValueError(
                 f"{stage.algorithm} requires a specialised export runtime; cannot promise a deployable bundle"
             )
@@ -141,6 +148,8 @@ def validate_capabilities(project: Any) -> None:
                     f"evaluate requires a trained model source for {stage.algorithm}: "
                     "enable checkpointing.resume_training with a checkpoint source, or provide model_dir"
                 )
+    if project.bundle.inference_site and project.outputs.model_artifacts not in {"bundle", "both"}:
+        raise ValueError("bundle.inference_site requires outputs.model_artifacts=bundle or both")
     requested = project.outputs.model_artifacts
     if requested in {"checkpoint", "both"} and not any(
         agent_spec(stage.algorithm).capabilities.checkpoint_save for stage in stages

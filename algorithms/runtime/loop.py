@@ -256,6 +256,15 @@ def run_episodes(
         time_step = comparison.start if comparison else 0
         episode_rewards = RewardStatistics()
         last_rewards = None
+        recording = None
+        if episode_deterministic and getattr(self.model, "_export_references", None) is not None:
+            from algorithms.export.recorded import DecisionRecording, needs_recording
+
+            if needs_recording(self.config.get("pipeline", [])):
+                if getattr(self, "_offline_recording", None) is not None:
+                    self._offline_recording.close()
+                origin = getattr(self.episode_tracker, "episode_start_time_step", 0) or 0
+                recording = self._offline_recording = DecisionRecording(episode, int(origin))
 
         while not (terminated or truncated):
             step_start_time = time.perf_counter()
@@ -396,6 +405,10 @@ def run_episodes(
                         time.perf_counter() - phase_start_time
                     )
                     phase_start_time = time.perf_counter()
+            if recording is not None:
+                # The successor can already contain a different set of sites and actuators.
+                decision_buildings = tuple(self._resolve_building_names())
+                decision_labels = tuple(tuple(row) for row in self.action_names)
             simulator_step = self.simulator.step(env_actions)
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
@@ -407,6 +420,8 @@ def run_episodes(
                 )
                 if softcps_terminated and not terminated:
                     step_info = {**step_info, "algorithms_calendar_truncation": True}
+            if recording is not None:
+                recording.append(time_step, decision_buildings, decision_labels, actions)
             self._last_step_duration_seconds = simulator_step.duration_seconds
             if should_profile_step:
                 runtime_profile_metrics["Runtime/env_step_seconds"] = (

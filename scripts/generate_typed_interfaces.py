@@ -775,6 +775,12 @@ def augment_dynamic_assets(
         entity_id = f"{agent_id}/{asset_id}"
         source_id = str(event.get("source_asset_id") or asset_id)
         source_site = str(event.get("source_member_id") or agent_id)
+        previous = registered.get((agent_id, entity_id))
+        if previous is not None and (source_site, source_id) == (agent_id, asset_id) and not event.get("overrides"):
+            # Recommission the same model: discovery may have supplied capability
+            # bounds for fields absent from its static declaration.
+            future_bindings[agent_id, previous] = entity_id
+            continue
         source = buildings[source_site].get(field) or {}
         template = deepcopy(source.get(source_id) if collection else source) or {}
         if not template:
@@ -791,7 +797,6 @@ def augment_dynamic_assets(
         else:
             target[field] = template
         commissioned_schema = {**schema, "buildings": buildings}
-        previous = registered.get((agent_id, entity_id))
         sensor_id = previous or f"{prefix}_{len(existing) + 1}"
         if previous is None:
             interface["sensors"][sensor_id] = _sensor(

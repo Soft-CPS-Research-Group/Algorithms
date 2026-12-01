@@ -532,6 +532,72 @@ class GNNDT(ComparatorInterface):
         self.requested = self.codec.encode(self.snapshot, dispatch)
         return self.requested
 
+    def serving_history(self):
+        """State after metered feedback and before the next prediction."""
+        return {
+            "remaining_target": self.remaining_target,
+            "block_steps": self.block_steps,
+            "history": {
+                site: [
+                    {
+                        "features": graph.features.tolist(),
+                        "adjacency": graph.adjacency.tolist(),
+                        "actions": graph.actions.tolist(),
+                        "active": graph.active.tolist(),
+                        "rtg": graph.rtg,
+                        "targets": graph.targets.tolist(),
+                        "block_step": graph.block_step,
+                    }
+                    for graph in frames
+                ]
+                for site, frames in self.history.items()
+                if site in self.snapshot.agent_ids
+            },
+        }
+
+    def restore_serving_history(self, state, sites):
+        steps, target = state["block_steps"], state["remaining_target"]
+        limit = self.settings.context_steps - 1
+        if (
+            type(steps) is not int
+            or not 0 <= steps < self.settings.return_horizon_steps
+            or not math.isfinite(target)
+            or set(state["history"]).difference(sites)
+        ):
+            raise ValueError("Invalid GNN-DT return-conditioning state")
+        restored = {}
+        for site, frames in state["history"].items():
+            if len(frames) > min(steps, limit):
+                raise ValueError("Invalid GNN-DT context length")
+            history = deque(maxlen=limit)
+            for record in frames:
+                tensors = {
+                    key: torch.tensor(record[key], dtype=dtype)
+                    for key, dtype in (
+                        ("features", torch.float32),
+                        ("adjacency", torch.float32),
+                        ("actions", torch.float32),
+                        ("active", torch.bool),
+                        ("targets", torch.float32),
+                    )
+                }
+                n = len(tensors["actions"])
+                if (
+                    tensors["features"].shape != (n, feature_width(self.site_fields))
+                    or type(record["block_step"]) is not int
+                    or record["block_step"] != steps - len(frames) + len(history)
+                    or tensors["adjacency"].shape != (n, n)
+                    or any(tensors[k].shape != (n,) for k in ("actions", "active", "targets"))
+                    or not math.isfinite(record["rtg"])
+                    or not all(torch.isfinite(t).all() for t in tensors.values())
+                ):
+                    raise ValueError("Invalid GNN-DT history graph")
+                history.append(
+                    GraphFrame(**tensors, rtg=record["rtg"], block_step=record["block_step"])
+                )
+            restored[site] = history
+        self.history, self.remaining_target, self.block_steps = restored, target, steps
+
     def set_entity_transition_context(self, *, observation_payload, next_observation_payload, info):
         self.info = info or {}
 
@@ -602,6 +668,7 @@ class GNNDT(ComparatorInterface):
                         "actions": graph.actions.tolist(),
                         "active": graph.active.tolist(),
                         "targets": graph.targets.tolist(),
+                        "block_step": graph.block_step,
                     }
                     for site, (graph, _) in self.current.items()
                 }

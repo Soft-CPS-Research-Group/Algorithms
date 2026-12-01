@@ -28,7 +28,7 @@ class MAPPOLagrangian(ComparatorInterface):
         registry = self.compiler.type_registry
         self.actor = JointActor(
             registry,
-            variant="v0",
+            variant="V1-Independent",
             d_model=settings.hidden_size,
             attention_heads=settings.attention_heads,
             relation_layers=settings.attention_layers,
@@ -90,16 +90,14 @@ class MAPPOLagrangian(ComparatorInterface):
                 self.actor.order_seed,
             )
             bundle, _, self.traces[site], _ = self.actor._decode_site(
-                snapshot, site, domain, latent, contexts, bool(deterministic)
+                snapshot, site, domain, latent, contexts, bool(deterministic), rule_decisions={}
             )
             self.bundles.append(bundle)
         return self.codec.encode(snapshot, self.bundles)
 
     def set_entity_transition_context(self, *, observation_payload, next_observation_payload, info):
         self.info = info or {}
-        self.following = self._prepare_outlook(
-            self.compiler.compile(next_observation_payload), next_observation_payload, self.info
-        )
+        self.following = self._compile_outlook(next_observation_payload, self.info)
 
     def _requested_exceedance(self):
         reported = self.info.get("thesis_reward_terms", {}).get("proposal_exceedance_kwh")

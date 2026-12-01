@@ -151,3 +151,58 @@ def test_known_research_export_is_rejected_during_lightweight_validation():
     config["bundle"] = {"require_deployable": True}
     with pytest.raises(ValueError, match="specialised export runtime"):
         validate_config(config)
+
+
+def test_sealed_prepublication_replay_checks_actions_submitted_by_job(tmp_path):
+    from algorithms.export.consumer import verify_bundle
+    from utils.training_provenance import file_digest
+
+    root = tmp_path / "bundle"
+    shutil.copytree(FIXTURES / "valid_policy", root)
+    manifest = read_json(root / "artifact_manifest.json")
+    references = root / manifest["execution"]["nodes"][0]["references"]
+    samples = read_json(references)
+    samples["samples"][0]["submitted_actions"] = [[-0.12345]]
+    references.write_text(json.dumps(samples))
+    manifest["files"][references.relative_to(root).as_posix()] = file_digest(references)
+    with pytest.raises(ValueError):
+        verify_bundle(root, manifest=manifest)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "MILP",
+        "FixedServiceOracleReplayPolicy",
+        "TotalHomeOracleReplayPolicy",
+        "TotalOracleReplayPolicy",
+        "LocalMPC",
+    ],
+)
+def test_historical_delivery_returns_only_recorded_site_intervals(tmp_path, name):
+    from algorithms.export.recorded import DecisionRecording, needs_recording, read_intervals
+    from algorithms.export.site_delivery import prepare
+    from utils.training_provenance import file_digest
+
+    source = tmp_path / "source"
+    shutil.copytree(FIXTURES / "valid_policy", source)
+    manifest_path = source / "artifact_manifest.json"
+    manifest = read_json(manifest_path)
+    stage = {
+        "algorithm": name,
+        "hyperparameters": {"demand_and_solar": "perfect"} if name == "LocalMPC" else {},
+    }
+    assert needs_recording([stage])
+    manifest.update(algorithm={"name": name}, pipeline=[stage])
+    trace = DecisionRecording(1, 200)
+    trace.append(4, ["SyntheticBuilding"], [["action"]], [[0.35]])
+    manifest["offline_reference"] = trace.publish(source)
+    trace.close()
+    tape = manifest["offline_reference"]["path"]
+    manifest["files"][tape] = file_digest(source / tape)
+    manifest_path.write_text(json.dumps(manifest))
+    destination = tmp_path / "site"
+    prepare(source, destination, "SyntheticBuilding", "demo", recorded_reference=True)
+    assert read_intervals(destination, [{"site_id": "demo", "sequence": 204}]) == [{"action": 0.35}]
+    with pytest.raises(ValueError, match="no recorded action"):
+        read_intervals(destination, [{"site_id": "demo", "sequence": 205}])

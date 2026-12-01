@@ -496,6 +496,65 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     assert (missing_pv.import_reserve_kw[0], missing_pv.export_reserve_kw[0]) == (0, 4)
     assert unit.current_pv_bounds_kw == (0, 4)
     del unit.live.indices["pv"]
+    if demand_and_solar == "issued":
+        # Export an issued-forecast decision, then remove access to the dataset
+        # before replay. Both the current measurements and the forecast are needed.
+        from algorithms.export.references import begin_capture, set_capture_step
+        from algorithms.export.bundle import export_tree
+        from algorithms.export.consumer import BundleRuntime
+        from algorithms.export.portable import decode
+        from algorithms.runtime.interaction import decide
+        from algorithms.registry import agent_spec
+
+        policy.agent_name = "LocalMPC"
+        policy.capabilities = agent_spec(policy.agent_name).capabilities
+        begin_capture(policy, {})
+        set_capture_step(policy, 0)
+        payload = {
+            "meta": {"time_step": 0},
+            "tables": {k: v[2] for k, v in features.items()},
+            "edges": {"charger_to_ev_connected": [[0, 0]], "charger_to_ev_connected_mask": [1]},
+        }
+        policy.set_entity_observation_context(observation_payload=payload)
+        expected = decide(policy, [[]], True)
+        source = tmp_path / "bundle"
+        exported = export_tree(policy, source, {"config": {"training": {"seed": 22}}})
+        assert exported["deployment"]["eligible"]
+        runtime = BundleRuntime(
+            source, {"execution": exported["composition"], "agent": exported}, validate=False
+        )
+        (tmp_path / "load.parquet").unlink()
+        issued.unlink()
+        np.testing.assert_allclose(
+            runtime.predict([[]], entity_frame=decode(policy._export_references[0]["entity_frame"])),
+            expected,
+        )
+        # Exercise the actual site package with a visiting vehicle and no source datasets.
+        from algorithms.export.entity_delivery import EntityDelivery, prepare_entity
+        from algorithms.export.local_entity import project_frame
+
+        limits = {"low": [-1, 0], "high": [1, 1]}
+        labels = ["electrical_storage", "electric_vehicle_storage_c"]
+        source_manifest = {
+            "agent": exported, "algorithm": {"name": "LocalMPC"},
+            "execution": exported["composition"], "deployment": exported["deployment"],
+            "environment": {"building_names": ["A"], "action_names": labels, "action_bounds": [limits]},
+            "provenance": {},
+        }
+        (source / "artifact_manifest.json").write_text(json.dumps(source_manifest))
+        package = tmp_path / "local-mpc"
+        prepare_entity(source, package, source_manifest, "A", "house", "cpu",
+                       dict(zip(labels, ("battery", "charger"), strict=True)), {})
+        local = project_frame(decode(policy._export_references[0]["entity_frame"]),
+                              policy._attachment["metadata"]["entity_specs"], "A")
+        assert local["payload"]["meta"]["local_ev_ids"] == ["v"]
+        commands = EntityDelivery(package).predict({
+            "site_id": "house", "sequence": 0, "observations": {"A": {}}, "entity_frame": local,
+        })
+        np.testing.assert_allclose([c["value"] for c in commands], expected[0])
+        assert all(c["unit"] == "model_unit" for c in commands)
+        (tmp_path / "load.parquet").touch()
+
     unit.live.status = {
         "asset_availability": [
             {
