@@ -529,7 +529,7 @@ class PASPO(ComparatorInterface):
             decisions[key] = ActionDecision(
                 key, mode, fraction, MODES[groups[key].group_type].index(mode)
             )
-        bundle = LocalActionBundle(site, tuple(decisions[key] for key in domain.group_order))
+        bundle = LocalActionBundle(site, tuple(decisions[key] for key in self.slots))
         self.sample = Allocation(view, tuple(trace), bundle)
         return self.codec.encode(self.snapshot, (bundle,))
 

@@ -298,7 +298,7 @@ def forecast_metadata_parts(snapshot):
 
 
 def charging_policy_view(snapshot):
-    chargers = tuple(group for group in snapshot.action_groups if group.group_type == "ev_session")
+    chargers = tuple(group for group in snapshot.action_groups if group.group_type == "ev_session" and not group.retired_pending_service)
     charger_modules = {(group.owner_agent_id, group.module_id) for group in chargers}
     connected = {
         (part.owner_agent_id, part.sensor_id)

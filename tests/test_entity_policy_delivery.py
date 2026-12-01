@@ -186,9 +186,15 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
             (payload["tables"]["storage"], [10.0] * len(sites), [0.0] * len(sites))
         )
         if ev_controller:
-            payload["tables"]["charger"] = np.column_stack(
-                (payload["tables"]["charger"], *([v] for _, v in charger_values.values()))
-            )
+            readings = [
+                [value - step if field == "connected_ev_departure_time_step" else value]
+                for field, (_, value) in charger_values.items()
+            ]
+            if recipe == "paspo" and step == 1:
+                # A changed departure leaves an unsettled service record for the
+                # former visit without adding a new physical charging slot.
+                readings[list(charger_values).index("connected_ev_departure_time_step")] = [24.0]
+            payload["tables"]["charger"] = np.column_stack((payload["tables"]["charger"], *readings))
         if recipe == "gnn-dt" and step:
             from algorithms.ti_marl.learning.operating_reward import OPTIONAL_TERMS, TERM_WEIGHTS
 
@@ -217,6 +223,9 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
         unit.set_entity_observation_context(observation_payload=payload, info={})
         previous_payload = payload
         outputs.append(decide(unit, rows, True)[-1])
+        if recipe == "paspo" and step == 1:
+            assert any(g.retired_pending_service for g in unit.snapshot.groups_for(sites[0]))
+            assert [d.group_id for d in unit.sample.bundle.decisions] == list(unit.slots)
         if recipe == "gnn-dt":
             assert unit.current[sites[0]][1], "the network must control an active EV"
         frames.append(
@@ -308,6 +317,7 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
             assert outlook[1, 95].item() == pytest.approx(np.arcsinh(previous_kw))
             without_load_history = EntityDelivery(delivery)
             without_load_history.policy.unit.forecasts.history.clear()
+            without_load_history.policy.unit.forecasts.policy_history.clear()
             cold_commands = without_load_history.predict(frames[0])
             assert first_commands[0]["value"] != pytest.approx(cold_commands[0]["value"])
     commands = replay(delivery, frames)

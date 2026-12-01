@@ -56,9 +56,13 @@ def slot_limit_reading(snapshot, site, key, kind, site_meters):
 
 def fixed_allocation_domain(snapshot, site, modes, *, tolerance_soc, reserve_programmes, budget):
     groups = {g.group_id: g for g in snapshot.groups_for(site)}
-    if groups.keys() != modes.keys():
+    retired = {key for key, group in groups.items() if getattr(group, "retired_pending_service", False)}
+    if groups.keys() - retired != modes.keys():
         raise ValueError("Fixed mode map differs from the declared equipment inventory")
-    for key, mode in modes.items():
+    # Retired sessions retain their unpaid service in the reservation ledger. They
+    # have no actuator or policy slot and can supply no power in any interval.
+    declared = {**modes, **dict.fromkeys(retired, "IDLE")}
+    for key, mode in declared.items():
         group_type = groups[key].group_type
         compatible = any(
             profile["group_type"] == group_type and mode in profile["modes"]
@@ -69,25 +73,28 @@ def fixed_allocation_domain(snapshot, site, modes, *, tolerance_soc, reserve_pro
                 f"Fixed mode {mode} is incompatible with {key} ({groups[key].group_type})"
             )
     inputs = read_site_inputs(snapshot, site, 900, tolerance_soc)
-    if {u.key for u in inputs.equipment} != modes.keys():
+    if {u.key for u in inputs.equipment} != declared.keys():
         raise ValueError("Fixed mode map differs from the declared equipment inventory")
     domain = SiteReservation.plan(
         inputs,
         step_seconds=900,
-        group_order=tuple(sorted(modes)),
-        declared_modes=modes,
+        group_order=tuple(sorted(declared)),
+        declared_modes=declared,
         reserve_programmes_in_certified_window=reserve_programmes,
         allow_partial_forecast_horizon=False,
         budget_seconds=budget,
     )
     for key in domain.group_order:
         domain.select_mode(key, domain.declared_modes[key])
+        if key in retired:
+            domain.select_fraction(key, 0.0)
     return domain
 
 
 def fixed_allocation_view(snapshot):
     """Keep the policy inputs of the charging comparison separate from solver evidence."""
-    modules = {(group.owner_agent_id, group.module_id) for group in snapshot.action_groups}
+    physical_groups = tuple(group for group in snapshot.action_groups if not group.retired_pending_service)
+    modules = {(group.owner_agent_id, group.module_id) for group in physical_groups}
     sensor_types = {
         (part.owner_agent_id, part.sensor_id): part.sensor_type for part in snapshot.observation_parts
     }
@@ -100,13 +107,13 @@ def fixed_allocation_view(snapshot):
             sensor_type=sensor_types.get((group.owner_agent_id, group.module_id), "unknown_sensor"),
             channel_id="capability", observation_id=field,
         )
-        for group in snapshot.action_groups
+        for group in physical_groups
         for field, value in (("slot_enabled", float(group.enabled)), ("slot_rated_charge_kw", group.max_charge_power_kw))
     )
     constraints = []
     limit_parts = []
     site_meters = {site: meter_records(snapshot, site).get("self", {}) for site in snapshot.agent_ids}
-    for group in snapshot.action_groups:
+    for group in physical_groups:
         for kind in SLOT_LIMITS:
             owner = group.owner_agent_id
             reading = slot_limit_reading(snapshot, owner, group.group_id, kind, site_meters[owner])
@@ -135,7 +142,7 @@ def fixed_allocation_view(snapshot):
     changes = {
         "action_groups": tuple(
             replace(group, max_discharge_power_kw=0.0, activation_power_kw=0.0)
-            for group in snapshot.action_groups
+            for group in physical_groups
         ),
         "agent_metadata": (),
         "observation_parts": equipment_facts + tuple(forecast_metadata_parts(snapshot)) + tuple(

@@ -458,7 +458,7 @@ class GNNDT(ComparatorInterface):
         add(0, site_readings, site_columns)
         charger_nodes = {}
         for group in self.snapshot.groups_for(site):
-            if group.group_type != "ev_session":
+            if group.group_type != "ev_session" or group.retired_pending_service:
                 continue
             reading = dict(values.get(group.module_id, {}))
             reading.update(charger_capability_values(group))

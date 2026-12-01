@@ -336,9 +336,11 @@ class JointActor(TypedActor):
     def _decode_site(
         self, snapshot, site, domain, site_latent, contexts, deterministic, *, rule_decisions, rng=None,
     ):
-        order = tuple(domain.group_order)
-        policy_order = tuple(key for key in order if key in contexts)
         groups = {g.group_id: g for g in snapshot.groups_for(site)}
+        order = tuple(domain.group_order)
+        if getattr(self, "fixed_allocation_modes", None) is not None:
+            order = tuple(key for key in order if not groups[key].retired_pending_service)
+        policy_order = tuple(key for key in order if key in contexts)
         state = self.memory.start([contexts[key] for key in policy_order], site_latent)
         modes, fractions, log_probs, choices = {}, {}, {}, []
         for key in order:
