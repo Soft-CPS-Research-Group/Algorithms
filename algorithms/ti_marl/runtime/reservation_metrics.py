@@ -7,7 +7,7 @@ import re
 
 from algorithms.ti_marl.learning.operating_reward import proposal_exceedance_kwh
 
-from .reservation_inputs import physical_reading
+from .reservation_inputs import live_rating_kw, physical_reading
 
 
 def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
@@ -23,6 +23,9 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
     site = bundle.agent_id
     groups = {g.group_id: g for g in snapshot.groups_for(site)}
     decisions = {d.group_id: d for d in bundle.decisions}
+    public = getattr(snapshot, "electrical_declarations", None)
+    if public is not None:
+        declared = public[site]
     if decisions.keys() != groups.keys() or not declared:
         return None
     readings = {
@@ -30,6 +33,7 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
         for p in snapshot.parts_for(site)
         if physical_reading(p)
     }
+    site_meters = {key: value for (sensor, key), value in readings.items() if sensor == "self"}
     limits = [c for c in snapshot.constraints if c.owner_agent_id == site and c.active]
     changes, proposed = {}, {}
     for key, group in groups.items():
@@ -68,6 +72,8 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
         if declaration is None:
             continue
         limit = declaration.get("max")
+        if public is None:
+            limit = live_rating_kw(site_meters, limit, export=side == "export")
         net = readings.get(("self", "net_power_kw"))
         if limit is None or net is None:
             return None
@@ -97,6 +103,10 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
         for side, sign in (("import", 1.0), ("export", -1.0)):
             ratings = declared.get("phase_" + side, {}).get("max", {})
             for phase, limit in ratings.items():
+                if public is None:
+                    limit = live_rating_kw(site_meters, limit, export=side == "export", phase=phase)
+                if limit is None:
+                    return None
                 net = readings.get(("self", f"charging_phase_{phase}_power_kw"))
                 if net is None:
                     return None

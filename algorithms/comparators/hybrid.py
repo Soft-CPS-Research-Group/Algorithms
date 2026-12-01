@@ -20,6 +20,7 @@ from algorithms.comparators.hybrid_networks import OnPolicyNetwork
 from algorithms.comparators.interface import ComparatorInterface, IndividualDomain
 from algorithms.comparators.off_policy import OffPolicyLearner
 from algorithms.comparators.on_policy import OnPolicyLearner
+from algorithms.configuration.episodes import episode_plan
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.registry import agent_spec, import_symbol
 from algorithms.ti_marl.contracts.models import LocalActionBundle
@@ -45,19 +46,23 @@ class HybridComparator(ComparatorInterface):
         self.family = stage["name"]
         self.padded = self.family == "PaddedMAPPO"
         self.off_policy = self.family in {"ThesisMADDPG", "ThesisMATD3"}
+        self.warmup = self.off_policy and settings.warmup_steps > 0
         self.changed_inventory = (
             self.off_policy and config["simulator"]["topology_mode"] == "dynamic"
         )
         self.seed = config["training"]["seed"]
+        self.checkpoint_training_seed = self.seed
         self.layout = (
             PaddedInventory(settings, self.compiler.interface_registry) if self.padded else None
         )
         self.network = None
         self.learner = None
         self.training_episode = False
+        self.training_episodes = episode_plan(config)["training"]
         self.pending_restore = None
         self.frame = None
         self.next_snapshot = None
+        self._prepared_successor = None
         self.action_log = None
         self.fallback = (
             NormalTargetPolicy(
@@ -98,7 +103,10 @@ class HybridComparator(ComparatorInterface):
             self.fallback.on_episode_start(episode=episode, training=training)
         self.episode = episode
         self.training_episode = training
+        if training:
+            self.checkpoint_training_seed = self.seed
         self.next_snapshot = None
+        self._prepared_successor = None
         self.frame = None
 
     def set_entity_transition_context(self, *, observation_payload, next_observation_payload, info):
@@ -168,22 +176,32 @@ class HybridComparator(ComparatorInterface):
         self.warmup = self.off_policy and global_learning_step < self.settings.warmup_steps
         return not self.warmup
 
+    def _decision_inputs(self, snapshot):
+        sites, rows, slots, outside = self._view(snapshot)
+        mask, bounds = self._inputs(snapshot, sites, slots)
+        inputs = tuple(torch.from_numpy(value) for value in (rows, mask, bounds))
+        return sites, slots, outside, inputs
+
     @torch.no_grad()
     def predict(self, observations, deterministic=None, *, context=None):
         if self.network is None:
             self._initialise()
-        sites, row, slots, outside = self._view(self.snapshot)
-        masks = self._inputs(self.snapshot, sites, slots)
-        x, mask, bounds = (torch.from_numpy(a) for a in (row, *masks))
-        inputs = x, mask, bounds
+        cached = self._prepared_successor
+        self._prepared_successor = None
+        if cached is not None and cached[0] is self.snapshot:
+            sites, slots, outside, inputs = cached[1]
+        else:
+            sites, slots, outside, inputs = self._decision_inputs(self.snapshot)
         if self.off_policy:
-            modes, frac, action = self.learner.propose(
-                *inputs, bool(deterministic), getattr(self, "warmup", True)
-            )
+            modes, frac, action = self.learner.propose(*inputs, bool(deterministic), self.warmup)
             samples = {"action": action}
         elif sites:
             modes, unit, frac, log_prob, _ = self.network.policy(*inputs, bool(deterministic))
-            samples = {"unit": unit, "value": self.network.values(x), "log_prob": log_prob}
+            samples = (
+                {"unit": unit, "value": self.network.values(inputs[0]), "log_prob": log_prob}
+                if self.training_episode and not self.frozen
+                else {}
+            )
         else:
             modes = frac = torch.empty((0, self.layout.action_slots))
             samples = {"value": torch.empty(0)}
@@ -195,6 +213,7 @@ class HybridComparator(ComparatorInterface):
             g.group_id for g in self.snapshot.action_groups if g.group_id not in covered
         )
         fallback_actions = {}
+        exogenous = {}
         if outside or uncovered:
             if self.fallback is None:
                 raise ValueError("The active equipment differs from the fixed training inventory")
@@ -208,13 +227,46 @@ class HybridComparator(ComparatorInterface):
                     b.agent_id: tuple(d for d in b.decisions if d.group_id not in covered)
                     for b in bau
                 }
+                exogenous = {
+                    site: {d.group_id for d in decisions} for site, decisions in extra.items()
+                }
                 proposals = tuple(
                     LocalActionBundle(b.agent_id, b.decisions + extra[b.agent_id])
                     for b in proposals
                 )
-        requested = tuple(self.reservation(b.agent_id).reconcile(b) for b in proposals)
-        submitted = self.codec.encode(self.snapshot, requested)
         raw = self.codec.encode(self.snapshot, proposals)
+        outside_ports = set()
+        bau_slots = []
+        if exogenous:
+            for group in self.snapshot.action_groups:
+                site = group.owner_agent_id
+                if group.group_id not in exogenous.get(site, ()):
+                    continue
+                i = self.codec.building_names.index(site)
+                name = self.codec._flat_action_name(
+                    group.group_type, group.adapter_target_entity_id or group.module_id
+                )
+                j = self.codec.action_names[i].index(name)
+                value = bau_rows[i][j]
+                if not np.isclose(raw[i][j], value, atol=1e-8, rtol=0):
+                    outside_ports.add(site)
+                bau_slots.append((i, j, value))
+        requested = []
+        for bundle in proposals:
+            site = bundle.agent_id
+            if site in outside_ports:
+                command = self.isolate_site(
+                    site, "Exogenous BAU command outside the admitted port", exogenous[site], bundle
+                )
+            elif exogenous.get(site):
+                command = self.reconcile_site(bundle, fixed_group_ids=exogenous[site])
+            else:
+                command = self.reconcile_site(bundle)
+            requested.append(command)
+        requested = tuple(requested)
+        submitted = self.codec.encode(self.snapshot, requested)
+        for i, j, value in bau_slots:
+            raw[i][j] = submitted[i][j] = value
         for i, site in enumerate(self.codec.building_names):
             if site in fallback_actions:
                 raw[i] = submitted[i] = fallback_actions[site]
@@ -276,6 +328,9 @@ class HybridComparator(ComparatorInterface):
             "sites": self.frame["decision_sites"],
             "proposal": self.frame["proposals"],
             "requested": self.frame["requested"],
+            "site_interventions": {
+                b.agent_id: b.interventions for b in self.frame["bundles"] if b.interventions
+            },
             "execution": self.info.get("entity_action_execution"),
             "outside_inventory_sites": self.frame["outside"],
             "outside_inventory_equipment": self.frame["uncovered"],
@@ -308,16 +363,18 @@ class HybridComparator(ComparatorInterface):
         gamma = self.settings.gamma_per_hour ** (self.forecasts.step_seconds / 3600)
         boundary = terminated or truncated
         sites = self.frame["sites"]
-        next_sites, next_rows, next_slots, _ = self._view(self.next_snapshot)
-        next_x = torch.from_numpy(next_rows)
         if self.off_policy:
-            masks = (
-                self._inputs(self.next_snapshot, next_sites, next_slots)
-                if not terminated
-                else tuple(t.numpy() for t in self.frame["inputs"][1:])
-            )
-            next_mask, next_bounds = (torch.from_numpy(item) for item in masks)
             x, mask, bounds = self.frame["inputs"]
+            if terminated:
+                _, next_rows, _, _ = self._view(self.next_snapshot)
+                next_x, next_mask, next_bounds = torch.from_numpy(next_rows), mask, bounds
+            else:
+                prepared = self._decision_inputs(self.next_snapshot)
+                next_x, next_mask, next_bounds = prepared[3]
+                if not truncated:
+                    # The next decision receives this exact compiled snapshot. Reuse its
+                    # immutable tensors across the adjacent transitions in joint replay.
+                    self._prepared_successor = self.next_snapshot, prepared
             self.learner.remember(
                 (
                     x,
@@ -331,9 +388,15 @@ class HybridComparator(ComparatorInterface):
                     torch.tensor(terminated),
                 )
             )
-            if update_step and initial_exploration_done:
+            if (
+                update_step
+                and initial_exploration_done
+                and global_learning_step > self.settings.warmup_steps
+            ):
                 self.learner.train_step(gamma)
         else:
+            next_sites, next_rows, _, _ = self._view(self.next_snapshot)
+            next_x = torch.from_numpy(next_rows)
             with torch.no_grad():
                 future = (
                     dict(zip(next_sites, self.network.values(next_x)))
@@ -342,10 +405,44 @@ class HybridComparator(ComparatorInterface):
                 )
             if sites or self.padded:
                 self.learner.rollout.append((self.frame, reward, future, terminated, boundary))
-            if boundary or (
+            # Boundaries stop the return recursion. Collection can continue
+            # with this policy version until the complete physical rollout.
+            final_training_boundary = boundary and self.episode + 1 == self.training_episodes
+            if final_training_boundary or (
                 update_step and len(self.learner.rollout) >= self.settings.rollout_steps
             ):
                 self.learner.train_step(gamma)
+
+    def evaluation_policy_state(self):
+        if self.pending_restore is not None:
+            layout = self.pending_restore["layout"]
+            state = self.pending_restore["model"]
+        elif self.network is not None:
+            layout = self.layout.signature
+            state = self.network.state_dict()
+        else:
+            return None
+        if self.off_policy:
+            acting_state = {key: value for key, value in state.items() if key.startswith("actors.")}
+        else:
+            acting_state = {
+                key: value
+                for key, value in state.items()
+                if not key.startswith(("state.", "central.", "value."))
+            }
+        return (
+            self.family,
+            layout,
+            self.acting_settings(),
+        ), acting_state
+
+    @property
+    def validation_training_inventory(self):
+        if self.padded:
+            return None
+        # A static layout is compared with the checkpoint on materialisation.
+        # Reconfiguration panels can admit BAU fallbacks for additional devices.
+        return self.network is not None and not self.changed_inventory
 
     def save_checkpoint(self, output_dir, step):
         if self.network is None:
@@ -358,6 +455,9 @@ class HybridComparator(ComparatorInterface):
 
     def _save(self, path):
         state = {
+            "chapter7_schema": "inventory-observed-topology-ppo-v3",
+            "training_seed": self.checkpoint_training_seed,
+            "acting_settings": self.acting_settings(),
             "family": self.family,
             "layout": self.layout.signature,
             "model": self.network.state_dict(),
@@ -375,7 +475,8 @@ class HybridComparator(ComparatorInterface):
                 updates=self.learner.updates,
             )
         else:
-            state["optimizer"] = self.learner.optimizer.state_dict()
+            state["actor_optimizer"] = self.learner.actor_optimizer.state_dict()
+            state["critic_optimizer"] = self.learner.critic_optimizer.state_dict()
         atomic_save(state, path)
 
     def _restore(self, state):
@@ -393,14 +494,32 @@ class HybridComparator(ComparatorInterface):
                     opt.load_state_dict(value)
             self.learner.updates = state["updates"]
         else:
-            self.learner.optimizer.load_state_dict(state["optimizer"])
+            self.learner.actor_optimizer.load_state_dict(state["actor_optimizer"])
+            self.learner.critic_optimizer.load_state_dict(state["critic_optimizer"])
 
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if state.get("acting_settings") != self.acting_settings():
+            raise ValueError("Chapter 7 checkpoint actor architecture or operating settings differ")
+        if state.get("chapter7_schema") != "inventory-observed-topology-ppo-v3":
+            raise ValueError(
+                f"{self.family} requires a Chapter 7 checkpoint trained with quality-aware observations"
+            )
+        if state.get("family") != self.family:
+            raise ValueError("Chapter 7 checkpoint family differs from the job")
+        if self.padded and self.layout.signature != state["layout"]:
+            trained = PaddedInventory.from_signature(state["layout"])
+            if trained.counts != self.layout.counts:
+                raise ValueError("Padded MAPPO equipment ceilings differ from the checkpoint")
+            # Each site's observed readings are projected into the original
+            # training columns; a deployment can have no sensor of a given type.
+            self.layout = trained
+            self.network = self.learner = None
         if self.network is None:
             self.pending_restore = state
         else:
             self._restore(state)
+        self.checkpoint_training_seed = state["training_seed"]
 
     def export_artifacts(self, output_dir, context=None):
         path = Path(output_dir) / "chapter7-policy.pth"

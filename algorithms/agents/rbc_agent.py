@@ -1383,6 +1383,7 @@ class RulePolicyBase(BaseAgent):
         charger_info: Dict[str, List[ChargerInfo]] = {name: [] for name in building_order}
         storage_info: Dict[str, StorageInfo] = {}
         electrical_service_info: Dict[str, ElectricalServiceInfo] = {}
+        programme_phases = {}
         charger_to_building: Dict[str, str] = {}
 
         for building_name, data in schema.get("buildings", {}).items():
@@ -1409,6 +1410,12 @@ class RulePolicyBase(BaseAgent):
                     default_split=str(electrical_service.get("default_split", "balanced")),
                 )
 
+            for aid, definition in (data.get("deferrable_appliances") or {}).items():
+                phase = (definition.get("attributes") or {}).get("phase_connection")
+                default = electrical_service.get("default_split", "balanced")
+                programme_phases[building_name, f"deferrable_appliance_{aid}"] = phase or (
+                    "all_phases" if default == "balanced" else default
+                )
             storage_data = data.get("electrical_storage") or {}
             storage_attrs = (
                 storage_data.get("attributes", {}) if isinstance(storage_data, dict) else {}
@@ -1446,6 +1453,25 @@ class RulePolicyBase(BaseAgent):
 
         root_dir = dataset_path.parent
         ev_models = schema.get("electric_vehicles_def", {})
+        # A common declared battery curve is a public equipment rating.
+        # Neither the active vehicle identity nor a session file is needed.
+        efficiencies = {
+            tuple(
+                float(point[1])
+                for point in (
+                    ((ev.get("battery") or {}).get("attributes") or {}).get(
+                        "power_efficiency_curve"
+                    )
+                    or ()
+                )
+            )
+            for ev in ev_models.values()
+        }
+        battery_factor = 1.0
+        if len(efficiencies) == 1:
+            (curve,) = efficiencies
+            if len(set(curve)) == 1 and 0 < curve[0] <= 1:
+                battery_factor = math.sqrt(curve[0])
         if getattr(self, "_charger_observations_only", False):
             ev_models = {}
         for ev_name, ev_def in ev_models.items():
@@ -1481,4 +1507,6 @@ class RulePolicyBase(BaseAgent):
             "charger_info": charger_info,
             "storage_info": storage_info,
             "electrical_service_info": electrical_service_info,
+            "programme_phases": programme_phases,
+            "common_ev_battery_charge_factor": battery_factor,
         }

@@ -1,0 +1,453 @@
+"""Public operating evidence and fixed-policy fallback on synthetic records."""
+
+from dataclasses import replace
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from algorithms.comparators.hybrid_layout import (
+    GROUP_WIDTH,
+    InventoryLayout,
+    Slot,
+    group_features,
+    topology_vector,
+)
+from algorithms.comparators.interface import ComparatorView
+from algorithms.comparators.observed_view import release_parts
+from algorithms.comparators.operating_compiler import ComparatorCompiler
+from algorithms.comparators.rule_inputs import RuleInputs
+from algorithms.ti_marl.contracts.enums import HealthState
+from algorithms.ti_marl.contracts.models import (
+    ActionDecision,
+    LocalActionBundle,
+    LocalConstraint,
+    ObservationPart,
+)
+from algorithms.ti_marl.runtime.reservation import SiteReservation
+from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+from tests.test_ti_marl_reservation import example
+from tests.ti_marl_fixtures import (
+    entity_payload,
+    entity_specs,
+    stuck_sensor_status,
+    write_typed_interfaces,
+)
+
+
+def reading(sensor, kind, field, value, *, valid=True):
+    return ObservationPart(
+        f"home:{sensor}:{field}",
+        "home",
+        "home/" + sensor,
+        "local_energy",
+        (field,),
+        (value,),
+        HealthState.HEALTHY if valid else HealthState.MISSING,
+        valid=valid,
+        sensor_id=sensor,
+        sensor_type=kind,
+        channel_id="state",
+        observation_id=field,
+        policy_input=True,
+    )
+
+
+def test_real_compiler_uses_the_causal_boundary_without_starting_a_simulator(tmp_path):
+    entries = ("Building_1", "Building_2")
+    compiler = ComparatorCompiler(
+        contract_version="ti_marl_v1",
+        typed_interfaces_dir=write_typed_interfaces(tmp_path / "interfaces", entries),
+    )
+    compiler.attach_entity_specs(entity_specs(entries), seconds_per_time_step=900.0)
+    snapshot = compiler.compile(entity_payload(entries))
+    corrupted = entity_payload(entries)
+    status = stuck_sensor_status(duration=2, age=2)
+    status["sensor_channels"][0]["fault_mode"] = None
+    corrupted["meta"]["runtime_status"] = status
+    hidden = compiler.compile(corrupted)
+    assert not any(
+        e.fault_mode == "stuck" or "sensor-stuck" in e.event_ids for e in hidden.fault_evidence
+    )
+    assert snapshot.action_groups
+    assert all(not e.values and e.entity_type != "ev" for e in snapshot.entities)
+    assert all(p.sensor_type != "ev_session" and p.policy_input for p in snapshot.observation_parts)
+    assert all(len(group_features(g)) == GROUP_WIDTH for g in snapshot.action_groups)
+    layout = InventoryLayout(snapshot)
+    assert InventoryLayout.from_signature(layout.signature).signature == layout.signature
+
+
+def test_released_surplus_bounds_and_ev_deficit_follow_only_public_readings():
+    def site(field, value, valid=True):
+        return reading("self", "building_meter", field, value, valid=valid)
+
+    def charger(field, value, valid=True):
+        return reading("plug", "bidirectional_ev_charger", field, value, valid=valid)
+
+    registry = NS(
+        for_agent=lambda _: NS(
+            constraints={"grid_import": {"max": 10.0}, "grid_export": {"max": 6.0}},
+            sensors=(NS(sensor_type="pv_monitor", sensor_id="pv"),),
+            actuators=(),
+        )
+    )
+    parts = [
+        site("non_shiftable_load", 1.0),
+        site("solar_generation", 2.0),
+        site("charging_building_headroom_kw", 99),
+        site("charging_building_export_headroom_kw", 99),
+        site("pv_surplus_power_kw", 100),
+        reading("pv", "pv_monitor", "installed_power_kw", 8),
+        charger("connected_state", 1),
+        charger("connected_ev_soc", 0.4),
+        charger("connected_ev_battery_capacity_kwh", 50),
+        charger("connected_ev_required_soc_departure", 0.7),
+        charger("max_charging_power_kw", 10),
+        charger("connected_ev_departure_time_step", 12),
+        charger("hours_until_departure", 999),
+        charger("required_average_power_kw", 999),
+        charger("energy_to_required_soc_kwh", 111),
+        charger("charging_slack_kw", 111),
+        charger("charging_priority_ratio", 111),
+        reading("other", "ev_session", "soc", 0.99),
+        site("robustness_active", 1),
+        site("forecast_load_next_1h_kw", 999),
+        charger("available_charge_action_normalized", 0.345),
+        charger("incoming_ev_estimated_soc_arrival", 0.99),
+    ]
+
+    def values(parts):
+        return {p.observation_id: p for p in release_parts(parts, registry, seconds=900, now=2)}
+
+    observed = values(parts)
+    assert {
+        k
+        for k in observed
+        if "forecast" in k
+        or "incoming" in k
+        or "robustness" in k
+        or k in {"soc", "available_charge_action_normalized"}
+    } == set()
+    for name, value in (
+        ("pv_surplus_power_kw", 4.0),
+        ("charging_building_headroom_kw", 14.0),
+        ("charging_building_export_headroom_kw", 2.0),
+        ("energy_to_required_soc_kwh", 15.0),
+        ("hours_until_departure", 3.0),
+        ("required_average_power_kw", 5.0),
+        ("charging_slack_kw", 5.0),
+        ("charging_priority_ratio", 0.5),
+    ):
+        assert observed[name].values == pytest.approx((value,))
+    lost_pv = values(
+        [replace(p, valid=False) if p.observation_id == "solar_generation" else p for p in parts]
+    )
+    assert not lost_pv["pv_surplus_power_kw"].valid
+    assert lost_pv["charging_building_headroom_kw"].values == (6.0,)
+    assert lost_pv["charging_building_export_headroom_kw"].values == (2.0,)
+    lost = values(
+        [
+            replace(p, valid=False)
+            if p.observation_id in {"connected_ev_soc", "non_shiftable_load"}
+            else p
+            for p in parts
+        ]
+    )
+    for name in (
+        "energy_to_required_soc_kwh",
+        "required_average_power_kw",
+        "charging_building_headroom_kw",
+        "charging_building_export_headroom_kw",
+    ):
+        assert not lost[name].valid
+
+
+def test_published_contract_survives_the_compiler_and_physical_audit(tmp_path):
+    import yaml
+
+    from algorithms.runtime.action_audit import _contract_issue
+    from algorithms.runtime.simulator import published_service_contracts
+    from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
+    from tests.ti_marl_fixtures import typed_interface_payload
+
+    site = "Building_2"
+    source = typed_interface_payload(site, controllable=False)
+    source["constraints"] = {
+        "grid_import": {"max": 10, "unit": "kW"},
+        "phase_import": {"max": {"L1": 10}, "unit": "kW"},
+        "background_phase_weights": {"L1": 1.0, "L2": 0.0, "L3": 0.0},
+    }
+    channels = source["sensors"]["self"]["channels"]
+    for field in (
+        "charging_phase_L1_power_kw",
+        "charging_phase_L1_headroom_kw",
+        "available_grid_power",
+    ):
+        channels["grid"]["observations"][field] = {"unit": "kW", "policy_input": True}
+    (tmp_path / f"{site}.yaml").write_text(yaml.safe_dump(source), encoding="utf-8")
+    compiler = ComparatorCompiler(contract_version="ti_marl_v1", typed_interfaces_dir=tmp_path)
+    specs = entity_specs((site,))
+    specs["tables"]["building"]["features"].extend(
+        ("charging_phase_L1_power_kw", "charging_phase_L1_headroom_kw", "available_grid_power")
+    )
+    native = {"total": {"import_kw": 6}, "per_phase": {"L1": {"import_kw": 6}}}
+    service = {"limits": native}
+
+    def snapshot(*, measured):
+        specs["published_service_contracts"] = published_service_contracts(
+            [{"name": site, "electrical_service": service}]
+        )
+        compiler.attach_entity_specs(specs, seconds_per_time_step=900)
+        payload = entity_payload((site,))
+        # One measured kWh of demand (4 kW), no PV. Other native derivatives
+        # deliberately describe a different underlying meter and must stay hidden.
+        payload["tables"]["building"] = np.asarray([[1, 0, 900, 599, 700, 500, 300, measured]])
+        return compiler.compile(payload)
+
+    def verify(snap, rating, source_name):
+        by_key = {l.constraint_id: l for l in snap.constraints}
+        limit = by_key[site + ":charging_headroom_kw"]
+        assert (limit.nameplate_kw, limit.rating_source) == (rating, source_name)
+        parts = {p.observation_id: p for p in snap.parts_for(site)}
+        assert parts["net_power_kw"].values == (4.0,)
+        assert parts["charging_phase_L1_headroom_kw"].values == (2.0,)
+        if rating is not None:
+            assert parts["charging_building_headroom_kw"].values == (rating - 4.0,)
+        else:
+            assert not parts["charging_building_headroom_kw"].valid
+        return prelimit_exceedance_kwh(
+            snap, LocalActionBundle(site, ()), step_seconds=900, declared=source["constraints"]
+        )
+
+    mounted = snapshot(measured=float("nan"))
+    assert verify(mounted, 6, "mounted_electrical_service") == 0
+    assert _contract_issue(mounted.electrical_declarations[site], native) is None
+    service["available_grid_power"] = "private-future-ratings.parquet"
+    missing = snapshot(measured=float("nan"))
+    assert verify(missing, None, "unpublished_variable_import") is None
+    assert "not published" in _contract_issue(missing.electrical_declarations[site], native)
+    published = snapshot(measured=3)
+    assert verify(published, 3, "current_available_grid_power") == pytest.approx(0.25)
+    assert "differs" in _contract_issue(published.electrical_declarations[site], native)
+
+
+def test_rules_do_not_recover_private_flattened_values():
+    index = {
+        "charger::home/plug::connected_ev_soc": 0,
+        "ev::private::soc": 1,
+        "district__community_net_power_kw": 2,
+        "robustness_active": 3,
+    }
+    rule = NS(_obs_index=[index])
+    inputs = RuleInputs(rule)
+    inputs.names = ["home"]
+    parts = (
+        reading("plug", "bidirectional_ev_charger", "connected_ev_soc", 0.55),
+        reading("community", "community_aggregate_service", "community_net_power_kw", 8.0),
+    )
+    snapshot = NS(outlooks=(), parts_for=lambda site: parts)
+    (row,) = inputs.observations(snapshot, [[0.99, 0.99, 99.0, 1.0]])
+    assert row[[0, 2]].tolist() == [0.55, 8.0]
+    assert np.isnan(row[[1, 3]]).all()
+
+
+def test_numeric_topology_follows_slots_and_exposes_frozen_bounds():
+    a, b = Slot("home:a", "ev_session"), Slot("home:b", "ev_session")
+    circuit = LocalConstraint(
+        "home:circuit",
+        "home",
+        "group_import_limit_kw",
+        upper_bound=5.0,
+        member_group_ids=(a.group_id, b.group_id),
+        member_group_coefficients=((a.group_id, 0.33), (b.group_id, 0.67)),
+    )
+    grid = LocalConstraint(
+        "home:charging_headroom_kw",
+        "home",
+        "charging_headroom_kw",
+        upper_bound=4.0,
+        nameplate_kw=9.0,
+        member_group_ids=(a.group_id,),
+    )
+    snap = NS(constraints=(circuit, grid), reservation_envelopes={grid.constraint_id: (0.0, 3.0)})
+    normal = topology_vector(snap, "home", (a, b), 2, 1)
+    reverse = topology_vector(snap, "home", (b, a), 2, 1)
+    assert normal[5:7].tolist() == [1, 0] and reverse[5:7].tolist() == [0, 1]
+    assert normal[8 * 7 + 5 : 9 * 7] == pytest.approx([0.33, 0.67])
+    assert reverse[8 * 7 + 5 : 9 * 7] == pytest.approx([0.67, 0.33])
+    assert normal[9 * 7 : 9 * 7 + 6] == pytest.approx([0, 1, np.arcsinh(3), 1, 0, 0])
+
+
+def test_exogenous_bau_is_fixed_or_reported_uncertified():
+    proposal = LocalActionBundle(
+        "site",
+        (
+            ActionDecision("A", "CHARGE_EV", 0.99, 1),
+            ActionDecision("B", "CHARGE_EV", 1.5 / 7, 1),
+            ActionDecision("W", "START", 1, 1),
+        ),
+    )
+    command = SiteReservation(example()).reconcile(proposal, fixed_group_ids={"B"})
+    assert next(d.fraction for d in command.decisions if d.group_id == "B") == pytest.approx(
+        1.5 / 7
+    )
+
+    def unavailable(_):
+        raise ReservationUnavailable("incompatible with exogenous BAU")
+
+    view = NS(
+        reservation=unavailable,
+        snapshot=NS(groups_for=lambda _: [NS(group_id=d.group_id) for d in proposal.decisions]),
+    )
+    view.isolate_site = lambda *args: ComparatorView.isolate_site(view, *args)
+    result = ComparatorView.reconcile_site(view, proposal, fixed_group_ids={"A"})
+    assert result.decisions[0] == proposal.decisions[0]
+    assert [d.mode for d in result.decisions[1:]] == ["IDLE", "IDLE"]
+    assert result.interventions[0]["verified"] is False
+
+
+def test_mat_checkpoint_compares_attention_heads_even_with_identical_tensor_shapes(tmp_path):
+    from algorithms.comparators.on_policy import OnPolicyLearner
+    from tests.test_chapter7_learners import controller
+
+    model, _ = controller("mat", "MAT")
+    model.pending_restore = None
+    model.learner = OnPolicyLearner(model.network, model.settings)
+    state, _ = model.evaluation_policy_state()
+    filename = model.save_checkpoint(tmp_path, 0)
+    model.settings = model.settings.model_copy(update={"attention_heads": 2})
+    changed, _ = model.evaluation_policy_state()
+    assert state != changed
+    with pytest.raises(ValueError, match="architecture"):
+        model.load_checkpoint(filename)
+
+
+def test_padded_checkpoint_keeps_the_training_columns_on_an_unseen_empty_site(tmp_path):
+    import torch
+
+    from algorithms.comparators.hybrid import HybridComparator
+    from algorithms.comparators.hybrid_layout import PaddedInventory
+    from tests.test_chapter7_learners import settings
+
+    wrapper = HybridComparator.__new__(HybridComparator)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.family, wrapper.padded = "PaddedMAPPO", True
+    wrapper.settings = settings("padded-mappo")
+    field = NS(channel_id="equipment", observation_id="installed_power_kw", policy_input=True)
+    panel = NS(sensor_id="pv_1", sensor_type="pv_monitor", observations=[field])
+    original = PaddedInventory(
+        wrapper.settings, NS(interfaces={"train": NS(actuators=[], sensors=[panel])})
+    )
+    wrapper.layout = PaddedInventory(
+        wrapper.settings, NS(interfaces={"deploy": NS(actuators=[], sensors=[])})
+    )
+    assert original.input_size != wrapper.layout.input_size
+    state = {
+        "family": wrapper.family,
+        "layout": original.signature,
+        "acting_settings": wrapper.acting_settings(),
+        "training_seed": 17,
+        "chapter7_schema": "inventory-observed-topology-ppo-v3",
+    }
+    path = tmp_path / "padded.pth"
+    torch.save(state, path)
+    wrapper.load_checkpoint(path)
+    snapshot = NS(modules=[], outlooks=[], groups_for=lambda _: [], parts_for=lambda _: [])
+    for layout in (original, wrapper.layout):
+        names, rows, slots, outside = layout.project(snapshot, ["unseen"], None)
+        assert names == ("unseen",) and not outside and all(s is None for s in slots["unseen"])
+        assert rows.shape == (1, original.input_size)
+    assert wrapper.pending_restore == state and wrapper.layout.signature == original.signature
+
+
+def test_new_members_and_devices_use_their_own_ratings_wiring_and_physical_ids():
+    from scripts.generate_typed_interfaces import (
+        augment_dynamic_assets,
+        generate,
+        generate_simulator_bindings,
+    )
+
+    battery = {
+        "nominal_power": 5,
+        "capacity": 15,
+        "efficiency": 0.9,
+        "loss_coefficient": 0,
+        "capacity_loss_coefficient": 0,
+        "power_efficiency_curve": [[0, 0.9], [1, 0.9]],
+        "capacity_power_curve": [[0, 1], [1, 1]],
+        "phase_connection": "L1",
+    }
+    charger = {
+        "attributes": {"nominal_power": 7, "min_charging_power": 1, "phase_connection": "L1"}
+    }
+    service = {"mode": "three_phase", "default_split": "L3", "limits": {"total": {"import_kw": 4}}}
+
+    def addition(kind, **values):
+        return dict(
+            operation="add_asset",
+            target_member_id="B",
+            source_member_id="A",
+            target_asset_type=kind,
+            **values,
+        )
+
+    schema = {
+        "buildings": {
+            "A": {
+                "chargers": {"charger_1": charger},
+                "electrical_storage": {"attributes": battery},
+                "deferrable_appliances": {"washer": {"type": "programme"}},
+                "electrical_service": {"mode": "single_phase"},
+            },
+            "B": {
+                "chargers": {"original": {"attributes": {"nominal_power": 3}}},
+                "electrical_service": service,
+            },
+        },
+        "electric_vehicles_def": {
+            "EV": {
+                "battery": {
+                    "attributes": {
+                        **battery,
+                        "nominal_power": 7,
+                        "capacity_power_curve": [[0, 1], [0.9, 1], [1, 0.25]],
+                    }
+                }
+            }
+        },
+        "topology_events": [
+            {"operation": "add_member", "target_member_id": "B"},
+            addition(
+                "charger",
+                source_asset_id="charger_1",
+                target_asset_id="new",
+                overrides={"max_charging_power": 11, "phase_connection": "L2"},
+            ),
+            addition("electrical_storage"),
+            addition("deferrable_appliance", source_asset_id="washer", target_asset_id="copy"),
+        ],
+    }
+    specs, payload = entity_specs(("A",)), entity_payload(("A",))
+    interfaces, _ = generate(specs, payload, schema)
+    future = augment_dynamic_assets(interfaces, schema, specs)
+    mounted = generate_simulator_bindings(specs, payload, interfaces, future)["agents"]["B"]
+    b = interfaces["B"]
+    assert b["constraints"]["grid_import"]["max"] == 4
+    assert mounted["sensors"]["charger_1"]["entity_id"] == "B/original"
+    assert b["actuators"]["charger_1"]["actions"]["charge"]["parameter"]["bounds"] == [0, 3]
+    for key, physical in (
+        ("charger_2", "new"),
+        ("battery_1", "electrical_storage"),
+        ("deferrable_1", "copy"),
+    ):
+        assert (
+            mounted["sensors"][key]["entity_id"]
+            == mounted["actuators"][key]["entity_id"]
+            == "B/" + physical
+        )
+    plug = b["actuators"]["charger_2"]
+    assert plug["actions"]["charge"]["parameter"]["bounds"] == [1, 11]
+    assert plug["phase_weights"] == {"L1": 0, "L2": 1, "L3": 0}
+    assert plug["reservation_profile"]["ev_battery_rating_kw"] == 7
+    assert b["actuators"]["battery_1"]["reservation_profile"]["battery_efficiency"] == 0.9
+    assert b["actuators"]["deferrable_1"]["phase_weights"]["L3"] == 1

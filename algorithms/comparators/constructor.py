@@ -1,14 +1,13 @@
 """Keep the physical constructor and choose each bounded action by the Local RBC rule."""
 
 import json
-from dataclasses import replace
 from pathlib import Path
 
 from algorithms.agents.baseline_policies import RBCSmartLocalPolicy
 from algorithms.comparators.interface import ComparatorInterface
 from algorithms.comparators.rule_inputs import RuleInputs
 from algorithms.configuration.comparators import ConstructorPriceSettings
-from algorithms.ti_marl.contracts.models import LocalActionBundle
+from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
 from algorithms.ti_marl.contracts.profile_registry import ACTION_PROFILES
 from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
 
@@ -19,38 +18,102 @@ MODES = {
 }
 
 
-def construct_from_preferences(domain, preferences, group_types):
-    """Keep the preferred mode if feasible, otherwise choose the closest available alternative."""
-    desired = {decision.group_id: decision for decision in preferences.decisions}
-    modes = {}
-    for key in domain.group_order:
-        choice = desired[key]
-        admissible = domain.admissible_modes(key)
-        mode = next(
-            (
-                value
-                for value in (choice.mode, "IDLE", *MODES[group_types[key]])
-                if value in admissible
-            ),
-            None,
-        )
-        if mode is None:
-            raise ReservationUnavailable(f"No constructive mode for {key}")
-        domain.select_mode(key, mode)
-        modes[key] = mode
+class SitePriceRule:
+    """Evaluate the same price and service rules against the actually selected site prefix."""
 
-    selected = []
-    for key in domain.group_order:
-        choice, mode = desired[key], modes[key]
-        lower, upper = domain.fraction_bounds(key)
-        fraction = min(upper, max(lower, choice.fraction if choice.mode == mode else lower))
-        domain.select_fraction(key, fraction)
-        selected.append(
-            replace(
-                choice, mode=mode, mode_index=MODES[group_types[key]].index(mode), fraction=fraction
+    def __init__(self, rule, codec, site, groups, row):
+        self.rule = rule
+        self.site = site
+        self.i = codec.building_names.index(site)
+        self.obs = rule._meter_row(row, self.i)
+        self.index = rule._obs_index[self.i]
+        self.groups = {group.group_id: group for group in groups}
+        self.slots = {
+            group.group_id: codec._flat_action_name(
+                group.group_type, group.adapter_target_entity_id or group.module_id
             )
+            for group in groups
+        }
+        self.positions = {name: j for j, name in enumerate(codec.action_names[self.i])}
+        rule._set_site_thresholds(self.i)
+        rule._refresh_storage_info(self.i, self.obs, self.index)
+        rule._init_dispatch_budget(self.i, self.obs, self.index)
+
+    def preferred(self, key):
+        group = self.groups[key]
+        rule, i, obs, index = self.rule, self.i, self.obs, self.index
+        name = self.slots[key]
+        local = i, obs, index
+        reduction = rule._reduction_active(obs, index)
+        mode, fraction = "IDLE", 0.0
+        if group.enabled and name in self.positions:
+            if group.group_type == "deferrable":
+                value = rule._compute_deferrable_action(*local, name, (0, 1))
+                prefix = rule._resolve_deferrable_observation_prefix(name, index)
+                if value > 0 and (
+                    not reduction or rule._deferrable_must_start_now(obs, index, prefix)
+                ):
+                    mode, fraction = "START", 1.0
+            elif group.group_type == "ev_session":
+                charger = rule._get_charger_info(i, self.positions[name])
+                ctx = rule._connected_ev_context(*local, charger, name)
+                value = rule._compute_ev_action(*local, charger, (-1, 1), name)
+                if value > 0 and (not reduction or rule._ev_service_is_urgent(ctx)):
+                    mode, fraction = "CHARGE_EV", value
+            else:
+                value = rule._compute_storage_action(*local, name, (-1, 1))
+                if value:
+                    mode = "CHARGE_STATIONARY" if value > 0 else "DISCHARGE_STATIONARY"
+                    fraction = abs(value)
+        if mode not in {"IDLE", "START"}:
+            port = next((p for p in group.ports if p.mode == mode and p.valid), None)
+            if port and port.upper_bound > 0:
+                fraction = min(1.0, fraction / port.upper_bound)
+            else:
+                mode, fraction = "IDLE", 0.0
+        return ActionDecision(key, mode, fraction, MODES[group.group_type].index(mode))
+
+    def account(self, power_kw):
+        # The local economic rule can use the surplus or import remaining after
+        # exact programme starts and already-selected continuous powers.
+        budget = self.rule._dispatch_budgets[self.i]
+        net = budget["local_import_kw"] - budget["local_surplus_kw"] + power_kw
+        budget["local_import_kw"] = max(0.0, net)
+        budget["local_surplus_kw"] = max(0.0, -net)
+
+    def construct(self, domain):
+        proposals, modes, selected = {}, {}, []
+        for key in domain.group_order:
+            proposal = self.preferred(key)
+            proposals[key] = proposal
+            admissible = domain.admissible_modes(key)
+            candidates = (proposal.mode, "IDLE", *MODES[self.groups[key].group_type])
+            mode = next((mode for mode in candidates if mode in admissible), None)
+            if mode is None:
+                raise ReservationUnavailable(f"No constructive mode for {key}")
+            domain.select_mode(key, mode)
+            modes[key] = mode
+            if mode == "START":
+                self.account(domain.units[key].programme_kw[0])
+
+        for key in domain.group_order:
+            mode = modes[key]
+            lo, hi = domain.fraction_bounds(key)
+            proposal = self.preferred(key) if mode not in {"IDLE", "START"} else proposals[key]
+            desired = proposal.fraction if proposal.mode == mode else lo
+            fraction = min(hi, max(lo, desired))
+            domain.select_fraction(key, fraction)
+            if mode not in {"IDLE", "START"}:
+                if proposal.mode == proposals[key].mode:
+                    proposals[key] = proposal
+                profile = domain.modes[key][mode]
+                self.account(profile.direction * profile.current_max_kw * fraction)
+            selected.append(
+                ActionDecision(key, mode, fraction, MODES[self.groups[key].group_type].index(mode))
+            )
+        return LocalActionBundle(self.site, tuple(proposals.values())), LocalActionBundle(
+            self.site, tuple(selected)
         )
-    return LocalActionBundle(preferences.agent_id, tuple(selected))
 
 
 class ConstructorPriceRule(ComparatorInterface):
@@ -81,24 +144,41 @@ class ConstructorPriceRule(ComparatorInterface):
             raise ValueError("ConstructorPriceRule is an evaluation comparator")
         super().on_episode_start(episode=episode, training=training)
         self.proposals = None
+        self.frame = {}
         self.rule.on_episode_start(episode=episode, training=training)
 
     def predict(self, observations, deterministic=None, *, context=None):
-        self.proposals = self.rule_inputs.predict(self.snapshot, observations)
-        requested = self.codec.decode_teacher_actions(
-            self.snapshot, self.proposals, group_modes=MODES
-        )
-        dispatched = []
-        for bundle in requested:
-            domain = self.reservation(bundle.agent_id)
-            types = {
-                group.group_id: group.group_type
-                for group in self.snapshot.groups_for(bundle.agent_id)
-            }
+        rows = self.rule_inputs.observations(self.snapshot, observations)
+        self.rule._dispatch_budgets = {}
+        self.rule._shared_community_budget = None
+        self.rule._observed_storage_info = {}
+        proposed, dispatched = [], []
+        for site in self.snapshot.agent_ids:
             try:
-                dispatched.append(construct_from_preferences(domain, bundle, types))
-            except ReservationUnavailable:
-                dispatched.append(domain.verified_fallback(bundle.agent_id))
+                domain = self.reservation(site)
+            except ReservationUnavailable as exc:
+                isolated = self.isolate_site(site, exc)
+                proposed.append(isolated)
+                dispatched.append(isolated)
+                continue
+            policy = SitePriceRule(
+                self.rule,
+                self.codec,
+                site,
+                self.snapshot.groups_for(site),
+                rows[self.codec.building_names.index(site)],
+            )
+            try:
+                raw, selected = policy.construct(domain)
+            except ReservationUnavailable as exc:
+                try:
+                    raw = selected = domain.verified_fallback(site, cause=exc)
+                except ReservationUnavailable:
+                    raw = selected = self.isolate_site(site, exc)
+            proposed.append(raw)
+            dispatched.append(selected)
+        self.proposals = self.codec.encode(self.snapshot, proposed)
+        self.frame = {"bundles": tuple(dispatched)}
         return self.codec.encode(self.snapshot, dispatched)
 
     def audit_action_proposal(self):

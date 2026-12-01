@@ -83,6 +83,12 @@ def proposal_exceedance_kwh(
     return excess_kw * seconds / 3600.0
 
 
+class MissingRewardEvidence(ValueError):
+    def __init__(self, profile, terms):
+        self.terms = tuple(terms)
+        super().__init__(f"{profile} lacks physical reward terms: {', '.join(terms)}")
+
+
 def operating_reward(
     info: Mapping,
     *,
@@ -119,13 +125,17 @@ def operating_reward(
         if name in terms and not math.isclose(value, terms[name], rel_tol=1e-6, abs_tol=1e-8):
             raise ValueError(f"Physical ledger disagrees with the simulator for {name}")
         terms[name] = value
+    if info.get("contract_rating_issues"):
+        # An exceedance calculated against a different physical contract
+        # cannot establish the requested exceedance of this experiment.
+        terms.pop("proposal_exceedance_kwh", None)
     missing = tuple(name for name in TERM_WEIGHTS if name not in terms)
     required = tuple(TERM_WEIGHTS) if profile == THESIS_PROFILE else SMOKE_TERMS
     if profile == THESIS_PROFILE and penalties is not None:
         required += tuple(key for key in OPTIONAL_TERMS if getattr(penalties, key) > 0)
     unavailable = [name for name in required if name not in terms]
     if unavailable:
-        raise ValueError(f"{profile} lacks physical reward terms: {', '.join(unavailable)}")
+        raise MissingRewardEvidence(profile, unavailable)
     weights = TERM_WEIGHTS if penalties is None else {**TERM_WEIGHTS, **penalties.model_dump()}
     reward = -math.fsum(weights[name] * terms[name] for name in required) / reference_sites
     return OperatingReward(value=reward, profile=profile, terms=terms, missing_terms=missing)

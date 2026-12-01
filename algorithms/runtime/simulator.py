@@ -9,6 +9,7 @@ from typing import Any, Mapping, Optional
 
 import numpy as np
 import yaml
+from loguru import logger
 
 from algorithms.contracts import SimulatorStep
 from algorithms.registry import ENCODED_OBSERVATION_ALGORITHMS
@@ -53,6 +54,46 @@ class SimulatorAdapter:
         close = getattr(self.env, "close", None)
         if callable(close):
             close()
+
+    def close_after_error(self) -> None:
+        """Keep the original failure if closing a partially used environment also fails."""
+        try:
+            self.close()
+        except Exception:
+            logger.exception("Simulator cleanup failed while handling an earlier error")
+
+
+def published_service_contracts(buildings):
+    """Extract commissioned site/phase kW from public SoftCPS building metadata."""
+    phases_by_name = {
+        label: phase
+        for index, phase in enumerate(("L1", "L2", "L3"), start=1)
+        for label in (phase.lower(), f"phase_{index}")
+    }
+    contracts = {}
+    for building in buildings:
+        service = building.get("electrical_service") or {}
+        if not service or not building.get("name"):
+            continue
+        limits = service.get("limits") or {}
+        site = {}
+        for direction in ("import", "export"):
+            key = direction + "_kw"
+            total = (limits.get("total") or {}).get(key)
+            if total is not None:
+                site["grid_" + direction] = {"unit": "kW", "max": float(total)}
+            phases = {
+                phases_by_name[str(phase).strip().lower()]: float(row[key])
+                for phase, row in (limits.get("per_phase") or {}).items()
+                if row and row.get(key) is not None
+            }
+            if phases:
+                site["phase_" + direction] = {"unit": "kW", "max": phases}
+        # A file reference names a variable contract. It does not publish the
+        # rate at this decision or grant a controller access to its future.
+        site["variable_import"] = bool(service.get("available_grid_power"))
+        contracts[str(building["name"])] = site
+    return contracts
 
 
 def _community_market_overlay(simulator_cfg: Mapping[str, Any] | None) -> dict[str, Any] | None:

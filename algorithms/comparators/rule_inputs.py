@@ -1,37 +1,37 @@
 """Feed the reference RBCs the same issued curves as the learned policies."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
 from algorithms.agents.baseline_policies import RBCCommunityPolicy, RBCSmartLocalPolicy
+from algorithms.agents.rbc_agent import ElectricalServiceInfo
 from algorithms.comparators.interface import ComparatorInterface
 from algorithms.configuration.comparators import ConstructorPriceSettings
 from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED
 
 
 class RuleInputs:
-    def __init__(self, rule, *, shared=False):
+    def __init__(self, rule):
         self.rule = rule
-        self.shared = shared
 
     def attach(self, **kwargs):
         self.rule.attach_environment(**kwargs)
         self.names = tuple(kwargs["metadata"]["building_names"])
+        self.original_dataset = self.rule._dataset_info
         self.raw_widths = [len(row) for row in kwargs["observation_names"]]
+        columns = self.column_names()
         for width, index in zip(self.raw_widths, self.rule._obs_index, strict=True):
             # Native heuristic aliases can mix independently generated
             # forecasts. Keep raw positions intact, then add the common view.
             for key in tuple(index):
                 if "forecast" in key.casefold() or "predicted" in key.casefold():
                     del index[key]
-            columns = self.column_names()
             index.update({key: width + i for i, key in enumerate(columns)})
 
     def column_names(self):
         channels = ["price", "pv", "net"]
-        if self.shared:
-            channels += ["community_net", "community_pv"]
         return tuple(
             f"forecast_{channel}_next_{quarter * 15}m"
             for channel in channels
@@ -52,45 +52,63 @@ class RuleInputs:
 
     def observations(self, snapshot, raw):
         issued = {c.site: self.curves(c) for c in snapshot.outlooks}
-        enabled = tuple(snapshot.agent_ids)
-        views = {}
-        for site in self.names:
-            p, load, pv = issued.get(site, self.curves(None))
-            local = [p, pv, load - pv]
-            views[site] = local
-        if self.shared:
-            shared = (
-                np.sum([issued.get(site, self.curves(None))[1:] for site in enabled], axis=0)
-                if enabled
-                else np.full((2, 95), np.nan)
-            )
+        absent = self.curves(None)
         rows = []
-        missing = {}
-        for fault in snapshot.fault_evidence:
-            if fault.fault_mode != "missing":
-                continue
-            if fault.target_type == "district":
-                for site in self.names:
-                    missing.setdefault(site, set()).add(f"district__{fault.target_feature}")
-            elif fault.target_type == "building":
-                missing.setdefault(fault.target_id, set()).add(fault.target_feature)
-            else:
-                site = fault.target_id.partition("/")[0]
-                key = f"{fault.target_type}::{fault.target_id}::{fault.target_feature}"
-                missing.setdefault(site, set()).add(key)
+        entity_kinds = {
+            "stationary_battery": "storage",
+            "bidirectional_ev_charger": "charger",
+            "ev_charger": "charger",
+            "deferrable_appliance": "deferrable_appliance",
+            "pv_monitor": "pv",
+        }
         for site, row, index in zip(self.names, raw, self.rule._obs_index, strict=True):
-            features = views[site]
-            if self.shared:
-                features.extend((shared[0] - shared[1], shared[1]))
-            augmented = np.concatenate((row, *features))
-            for key in missing.get(site, ()):
-                if key in index:
-                    augmented[index[key]] = np.nan
+            price, load, pv = issued.get(site, absent)
+            # The flattened source can also contain true-state diagnostics and
+            # direct EV rows. Only repopulate columns present in the released
+            # typed observations, preserving the rule's original action binding.
+            augmented = np.concatenate((np.full(len(row), np.nan), price, pv, load - pv))
+            for part in snapshot.parts_for(site):
+                if not part.policy_input or not part.valid or len(part.values) != 1:
+                    continue
+                field = part.observation_id
+                if part.sensor_type == "community_aggregate_service":
+                    if field.startswith("community_") and isinstance(
+                        self.rule, RBCSmartLocalPolicy
+                    ):
+                        continue
+                    keys = ("district__" + field, field)
+                elif part.sensor_type == "building_meter":
+                    keys = (field,)
+                elif part.sensor_type in entity_kinds:
+                    kind = entity_kinds[part.sensor_type]
+                    keys = (f"{kind}::{part.source_entity_id}::{field}",)
+                else:
+                    continue
+                for key in keys:
+                    if key in index:
+                        augmented[index[key]] = part.values[0]
             rows.append(augmented)
         return rows
 
     def predict(self, snapshot, raw):
-        return self.rule.predict(self.observations(snapshot, raw), deterministic=True)
+        dataset = self.original_dataset or {}
+        services = dict(dataset.get("electrical_service_info") or {})
+        for site, declaration in (getattr(snapshot, "electrical_declarations", None) or {}).items():
+            initial = services.get(site, ElectricalServiceInfo())
+            new = {}
+            for side in ("import", "export"):
+                total = declaration.get("grid_" + side, {}).get("max")
+                phases = declaration.get("phase_" + side, {}).get("max")
+                if total is not None:
+                    new["total_" + side + "_kw"] = total
+                if phases is not None:
+                    new["phase_" + side + "_kw"] = phases
+            services[site] = replace(initial, **new)
+        self.rule._dataset_info = {**dataset, "electrical_service_info": services}
+        try:
+            return self.rule.predict(self.observations(snapshot, raw), deterministic=True)
+        finally:
+            self.rule._dataset_info = self.original_dataset
 
 
 class ThesisRBC(ComparatorInterface):
@@ -111,7 +129,7 @@ class ThesisRBC(ComparatorInterface):
                 },
             }
         )
-        self.rule_inputs = RuleInputs(self.rule, shared=shared)
+        self.rule_inputs = RuleInputs(self.rule)
 
     def attach_environment(self, **kwargs):
         super().attach_environment(**kwargs)

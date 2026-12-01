@@ -224,7 +224,7 @@ class SiteReservation:
         self._original_problem = self.model.verification_problem()
         self._initial_witness = self.witness.copy()
 
-    def verified_fallback(self, agent_id):
+    def verified_fallback(self, agent_id, *, cause=None):
         """Complete action certified before sampling, independent of the failed prefix."""
         x = self._initial_witness
         if not self._original_problem.verify(x):
@@ -239,9 +239,10 @@ class SiteReservation:
                 else float(x[col]) / self.power_scale_kw(key, name)
             )
             decisions.append(ActionDecision(key, name, fraction, _mode_index(name)))
-        return LocalActionBundle(
-            agent_id, tuple(decisions), ({"reason": "reservation_supervised_fallback"},)
-        )
+        intervention = {"reason": "reservation_supervised_fallback", "verified": True}
+        if cause is not None:
+            intervention["cause"] = str(cause)
+        return LocalActionBundle(agent_id, tuple(decisions), (intervention,))
 
     def _witness_mode(self, x, key, interval):
         for name in self.modes[key]:
@@ -930,28 +931,39 @@ class SiteReservation:
         if commands.keys() != self.units.keys():
             raise ReservationUnavailable("Requested actions do not cover the site's equipment")
         for key, (mode, signed_kw) in commands.items():
-            if not math.isfinite(signed_kw):
-                raise ReservationUnavailable(f"{key}: unknown requested power")
-            if mode not in self.equipment_modes(key):
-                raise ReservationInfeasible(f"{key}: requested mode is unavailable")
-            for candidate in self.modes[key]:
-                bit = self.binary.get((key, 0, candidate))
-                if bit is not None:
-                    selected = float(candidate == mode)
-                    self.model.row({bit: 1.0}, selected, selected)
-            col = self.controls.get((key, 0, mode))
-            if col is not None:
-                power = abs(signed_kw)
-                self.model.row({col: 1.0}, power, power)
+            self._require_first_command(key, mode, abs(signed_kw))
         self.model.solve()
 
-    def reconcile(self, raw):
+    def _require_first_command(self, key, mode, power):
+        if not math.isfinite(power):
+            raise ReservationUnavailable(f"{key}: unknown requested power")
+        if mode not in self.equipment_modes(key):
+            raise ReservationInfeasible(f"{key}: requested mode is unavailable")
+        for candidate in self.modes[key]:
+            bit = self.binary.get((key, 0, candidate))
+            if bit is not None:
+                selected = float(candidate == mode)
+                self.model.row({bit: 1.0}, selected, selected)
+        col = self.controls.get((key, 0, mode))
+        if col is not None:
+            self.model.row({col: 1.0}, power, power)
+
+    def reconcile(self, raw, *, fixed_group_ids=()):
         """Minimum altered modes, then minimum normalised power change (V0)."""
         if self.fixed_modes:
             raise ValueError("Reconciliation requires an empty site prefix")
         by_key = {decision.group_id: decision for decision in raw.decisions}
         if by_key.keys() != self.units.keys():
             raise ValueError("Missing or extraneous action groups in site proposal")
+        # Equipment added after fixed-inventory training is operated by BAU.
+        # Its command is an exogenous load in both optimisation stages.
+        fixed = set(fixed_group_ids)
+        if fixed - by_key.keys():
+            raise ValueError("Unknown exogenous groups in site proposal")
+        for key in fixed:
+            proposal = by_key[key]
+            power = proposal.fraction * self.power_scale_kw(key, proposal.mode) if proposal.mode in self.modes[key] else 0.0
+            self._require_first_command(key, proposal.mode, power)
         change_cost = {}
         distance = {}
         for key, proposal in by_key.items():
@@ -966,13 +978,13 @@ class SiteReservation:
             for name, m in self.modes[key].items():
                 col = self.controls.get((key, 0, name))
                 if col is not None:
-                    command[col] = m.direction / m.current_max_kw
+                    command[col] = m.direction / m.rating_kw
                 if name == "START" and (key, 0, name) in self.binary:
                     command[self.binary[key, 0, name]] = 1.0
             m = self.modes[key].get(proposal.mode)
             target = (
-                proposal.fraction * m.direction
-                if m and m.direction
+                proposal.fraction * m.direction * m.current_max_kw / m.rating_kw
+                if m and m.direction and m.rating_kw > 0
                 else float(proposal.mode == "START")
             )
             self.model.row({**command, dev: -1.0}, hi=target)

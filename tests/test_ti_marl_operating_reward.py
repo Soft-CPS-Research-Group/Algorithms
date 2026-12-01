@@ -161,6 +161,17 @@ def test_only_verified_supervisor_replaces_raw_proposal_for_prelimit_evidence(mo
     terms["proposal_exceedance_kwh"] = 6
     with pytest.raises(ValueError, match="disagree"):
         OperatingControl._real_reward(agent, None, [])
+    # Entity-MAPPO's first action is reconciled to zero before it reaches the meter.
+    agent.method_variant = "v0"
+    terms["proposal_exceedance_kwh"] = 2
+    calls.clear()
+    assert OperatingControl._real_reward(agent, None, []) == pytest.approx(-60)
+    assert not calls
+    agent.realised_reward = None
+    del terms["proposal_exceedance_kwh"]
+    assert OperatingControl._real_reward(agent, None, []) == pytest.approx(-60)
+    assert calls == [("A", 0), ("B", 2)]
+    agent.realised_reward = None
     pending["reservations"]["B"]["verified"] = False
     with pytest.raises(ValueError, match="Unverified"):
         OperatingControl._real_reward(agent, None, [])

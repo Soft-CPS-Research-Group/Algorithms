@@ -165,13 +165,32 @@ def align_simulator_linear_problem(problem: TotalEnergyProblem, schema: Mapping[
                 allow_charge_clipping=True,
             )
         )
+    # SoftCPS has one physical L1 for a native single-phase service, even
+    # when the schema spells the default allocation "balanced".
+    single_phase = {
+        site for site in problem.building_ids
+        if (service := schema["buildings"][site].get("electrical_service"))
+        and str(service.get("mode", "single_phase")).strip().lower() == "single_phase"
+    }
+    services = tuple(
+        replace(service, default_split="L1") if service.building_id in single_phase else service
+        for service in problem.electrical_services
+    )
     return replace(
         problem,
-        stationary_storage=tuple(storage),
-        ev_sessions=tuple(sessions),
+        electrical_services=services,
+        stationary_storage=tuple(
+            replace(asset, phase_connection="L1") if asset.building_id in single_phase else asset
+            for asset in storage
+        ),
+        ev_sessions=tuple(
+            replace(session, phase_connection="L1") if session.building_id in single_phase else session
+            for session in sessions
+        ),
         metadata={
             **problem.metadata,
             "physics": "simulator_linear",
+            "softcps_programme_admission": True,
             "stationary_model": "constant directional efficiency; exact capacity and concave power envelope; discharge-only reserve",
             "ev_model": "constant charger/battery efficiency; concave SOC taper; command deadband with capacity/power clipping",
             "delivered_power_clipping": True,

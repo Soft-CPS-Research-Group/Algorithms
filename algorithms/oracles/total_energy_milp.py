@@ -163,7 +163,8 @@ class StorageAsset:
         # the reserve through actual charging, never by raising the initial state.
         if initial > capacity + _TOLERANCE:
             raise ValueError("initial_energy_kwh is outside battery energy bounds.")
-        if not minimum - _TOLERANCE <= final_min <= capacity + _TOLERANCE:
+        terminal_floor = 0.0 if self.reserve_is_discharge_only else minimum
+        if not terminal_floor - _TOLERANCE <= final_min <= capacity + _TOLERANCE:
             raise ValueError("final_energy_min_kwh is outside battery energy bounds.")
         object.__setattr__(self, "building_id", str(self.building_id))
         object.__setattr__(self, "action_name", str(self.action_name))
@@ -360,10 +361,14 @@ class ElectricalService:
     phase_import_kw: Mapping[str, Optional[float]] = field(default_factory=dict)
     phase_export_kw: Mapping[str, Optional[float]] = field(default_factory=dict)
     default_split: str = "balanced"
+    available_grid_power_kw: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         if not str(self.building_id).strip():
             raise ValueError("ElectricalService building_id must be non-empty.")
+        object.__setattr__(self, "available_grid_power_kw", tuple(
+            _finite("available_grid_power_kw", x, minimum=0.0) for x in self.available_grid_power_kw
+        ))
         split = str(self.default_split).strip().lower()
         if split not in {"balanced", "l1", "l2", "l3"}:
             raise ValueError("default_split must be balanced or L1/L2/L3.")
@@ -420,6 +425,8 @@ class ElectricalService:
             "phase_import_kw": dict(self.phase_import_kw),
             "phase_export_kw": dict(self.phase_export_kw),
             "default_split": self.default_split,
+            **({"available_grid_power_kw": list(self.available_grid_power_kw)}
+               if self.available_grid_power_kw else {}),
         }
 
 
@@ -439,6 +446,8 @@ class TotalEnergyProblem:
     electrical_services: tuple[ElectricalService, ...] = ()
     metadata: Mapping[str, Any] = field(default_factory=dict)
     future_passive_error_kw: float = 0.0
+    import_reserve_kw: tuple[float, ...] = ()
+    export_reserve_kw: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         if not str(self.problem_id).strip():
@@ -516,12 +525,22 @@ class TotalEnergyProblem:
         object.__setattr__(self, "stationary_storage", tuple(self.stationary_storage))
         object.__setattr__(self, "ev_sessions", tuple(self.ev_sessions))
         object.__setattr__(self, "deferrable_cycles", tuple(self.deferrable_cycles))
+        if any(s.available_grid_power_kw and len(s.available_grid_power_kw) != len(prices) for s in services):
+            raise ValueError("The available grid power series must span the entire horizon")
         object.__setattr__(self, "electrical_services", services)
         object.__setattr__(self, "metadata", dict(self.metadata))
         object.__setattr__(
             self, "future_passive_error_kw",
             _finite("future_passive_error_kw", self.future_passive_error_kw, minimum=0.0),
         )
+
+        for name in ("import_reserve_kw", "export_reserve_kw"):
+            curve = tuple(_finite(name, x, minimum=0.0) for x in getattr(self, name))
+            # Directional bounds may also cover the current interval when a
+            # local PV measurement is missing but its installed rating is known.
+            if curve and len(curve) != len(prices):
+                raise ValueError(f"{name} must span the horizon")
+            object.__setattr__(self, name, curve)
 
     @property
     def horizon(self) -> int:
@@ -540,6 +559,8 @@ class TotalEnergyProblem:
             "deferrable_cycles": [item.to_dict() for item in self.deferrable_cycles],
             "electrical_services": [item.to_dict() for item in self.electrical_services],
             "metadata": dict(self.metadata),
+            **({name: list(getattr(self, name)) for name in ("import_reserve_kw", "export_reserve_kw")
+                if getattr(self, name)}),
             **({"future_passive_error_kw": self.future_passive_error_kw} if self.future_passive_error_kw else {}),
         }
 
@@ -595,6 +616,7 @@ class TotalEnergyResult:
     service_phase_status: Optional[str] = None
     service_phase_optimal: Optional[bool] = None
     service_phase_shortfall_incumbent_kwh: Optional[float] = None
+    service_phase_lower_bound_kwh: Optional[float] = None
     minimum_service_shortfall_kwh: Optional[float] = None
     realized_programme_shortfall_kwh: Optional[float] = None
     programme_shortfall_by_cycle_kwh: Mapping[str, float] = field(default_factory=dict)
@@ -626,6 +648,7 @@ class TotalEnergyResult:
             ),
             "service_phase_status": self.service_phase_status,
             "minimum_service_shortfall_kwh": self.minimum_service_shortfall_kwh,
+            "service_phase_lower_bound_kwh": self.service_phase_lower_bound_kwh,
             "realized_programme_shortfall_kwh": self.realized_programme_shortfall_kwh,
             "programme_shortfall_by_cycle_kwh": dict(self.programme_shortfall_by_cycle_kwh),
             "service_phase_optimal": self.service_phase_optimal,
@@ -682,6 +705,7 @@ class _EVVars:
     discharge_on: np.ndarray
     shortfall: Optional[int]
     charge_clipping: tuple[np.ndarray, ...]
+    charge_request_excess: Optional[np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -737,6 +761,11 @@ class _Layout:
                         if session.allow_charge_clipping
                         else ()
                     ),
+                    charge_request_excess=(
+                        block(session.duration)
+                        if session.allow_charge_clipping and session.min_charge_kw > 0
+                        else None
+                    ),
                 )
             )
         cycles = []
@@ -789,6 +818,7 @@ def _solve(
     *,
     relaxed: bool,
     options: SolveOptions,
+    service_only: bool = False,
 ) -> TotalEnergyResult:
     layout = _Layout.build(problem)
     horizon = problem.horizon
@@ -833,11 +863,15 @@ def _solve(
 
     # Per-building/time signed control-energy coefficients.  These are reused
     # by settlement and physical service constraints.
-    controls: dict[tuple[int, int], list[tuple[int, float, str]]] = {
+    controls: dict[tuple[int, int], list[tuple[int, float, Optional[str]]]] = {
         (building, time_step): []
         for building in range(len(problem.building_ids))
         for time_step in range(horizon)
     }
+
+    # Extra command energy required to cross an EV charger's deadband when
+    # battery capacity or taper clips the delivered power. Never bill this energy.
+    command_excess: dict[tuple[int, int], list[tuple[int, str]]] = {}
 
     for asset_index, (asset, variables) in enumerate(
         zip(problem.stationary_storage, layout.storage)
@@ -984,6 +1018,8 @@ def _solve(
         if not relaxed:
             integrality[variables.charge_on] = 1
             integrality[variables.discharge_on] = 1
+        if variables.charge_request_excess is not None:
+            upper_bounds[variables.charge_request_excess] = min_charge
         for clipping in variables.charge_clipping:
             upper_bounds[clipping] = 1.0
             if not relaxed:
@@ -1005,6 +1041,18 @@ def _solve(
                         -np.inf,
                         intercept,
                     )
+            if variables.charge_request_excess is not None:
+                excess = int(variables.charge_request_excess[offset])
+                # The smallest admissible request is max(delivery, charger minimum)
+                # when on. All import envelopes below are monotone in this excess.
+                add_row(
+                    [(variables.charge[offset], 1.0), (excess, 1.0),
+                     (variables.charge_on[offset], -min_charge)],
+                    0.0, np.inf,
+                )
+                command_excess.setdefault((building, time_step), []).append(
+                    (excess, session.phase_connection)
+                )
             if variables.charge_clipping:
                 clipping = [int(v[offset]) for v in variables.charge_clipping]
                 add_row(
@@ -1118,6 +1166,9 @@ def _solve(
                 variables.shortfall
             )
         building = building_index[cycle.building_id]
+        # SoftCPS allocates all programme loads with the site's default split
+        # in both its start preview and its battery/EV operating constraints.
+        connection = None if problem.metadata.get("softcps_programme_admission") else cycle.phase_connection
         for start, variable in zip(variables.starts, variables.variables):
             for offset, energy in enumerate(cycle.load_profile_kwh[: horizon - start]):
                 # A device remains occupied for its entire cycle, including
@@ -1126,11 +1177,16 @@ def _solve(
                     (cycle.building_id, cycle.action_name, start + offset), []
                 ).append(int(variable))
                 controls[(building, start + offset)].append(
-                    (variable, energy, cycle.phase_connection)
+                    (variable, energy, connection)
                 )
     for variables in deferrable_occupancy.values():
         if len(variables) > 1:
             add_row([(variable, 1.0) for variable in variables], -np.inf, 1.0)
+
+    if problem.metadata.get("softcps_programme_admission") and problem.deferrable_cycles:
+        from algorithms.oracles.programme_admission import add_programme_admission_rows
+
+        add_programme_admission_rows(problem, layout, upper_bounds, add_row)
 
     # Settlement import epigraph.
     if problem.settlement == "individual":
@@ -1156,6 +1212,17 @@ def _solve(
                 )
             add_row(entries, float(np.sum(problem.base_net_load_kwh[:, time_step])), np.inf)
 
+    def add_service_envelope(entries, excess, lower, upper):
+        if excess and np.isfinite(upper):
+            # SoftCPS allocates signed requests before EV battery clipping. The
+            # requested import is at least the realised import. For export the
+            # realised power is the more restrictive of these two envelopes.
+            if np.isfinite(lower):
+                add_row(entries, lower, np.inf)
+            add_row([*entries, *excess], -np.inf, upper)
+        elif np.isfinite(lower) or np.isfinite(upper):
+            add_row(entries, lower, upper)
+
     # Physical signed service envelopes, including base load and phase split.
     for building_id, service in service_by_building.items():
         building = building_index[building_id]
@@ -1166,18 +1233,25 @@ def _solve(
             ]
             base = float(problem.base_net_load_kwh[building, time_step])
             reserve = problem.future_passive_error_kw * problem.timestep_hours if time_step else 0.0
+            import_reserve = (problem.import_reserve_kw[time_step] * problem.timestep_hours
+                              if problem.import_reserve_kw else reserve)
+            export_reserve = (problem.export_reserve_kw[time_step] * problem.timestep_hours
+                              if problem.export_reserve_kw else reserve)
             lower = (
                 -np.inf
                 if service.total_export_kw is None
-                else -service.total_export_kw * problem.timestep_hours - base + reserve
+                else -service.total_export_kw * problem.timestep_hours - base + export_reserve
             )
+            import_limit = service.total_import_kw
+            if service.available_grid_power_kw:
+                available = service.available_grid_power_kw[time_step]
+                import_limit = available if import_limit is None else min(import_limit, available)
             upper = (
-                np.inf
-                if service.total_import_kw is None
-                else service.total_import_kw * problem.timestep_hours - base - reserve
+                np.inf if import_limit is None
+                else import_limit * problem.timestep_hours - base - import_reserve
             )
-            if np.isfinite(lower) or np.isfinite(upper):
-                add_row(entries, lower, upper)
+            extra = command_excess.get((building, time_step), ())
+            add_service_envelope(entries, [(column, 1.0) for column, _ in extra], lower, upper)
 
             for phase in _PHASES:
                 phase_entries = []
@@ -1186,21 +1260,23 @@ def _solve(
                     if fraction:
                         phase_entries.append((column, coefficient * fraction))
                 phase_base = base * base_fractions[phase]
-                phase_reserve = reserve * base_fractions[phase]
                 phase_export = service.phase_export_kw.get(phase)
                 phase_import = service.phase_import_kw.get(phase)
                 phase_lower = (
                     -np.inf
                     if phase_export is None
-                    else -phase_export * problem.timestep_hours - phase_base + phase_reserve
+                    else -phase_export * problem.timestep_hours - phase_base + export_reserve * base_fractions[phase]
                 )
                 phase_upper = (
                     np.inf
                     if phase_import is None
-                    else phase_import * problem.timestep_hours - phase_base - phase_reserve
+                    else phase_import * problem.timestep_hours - phase_base - import_reserve * base_fractions[phase]
                 )
-                if np.isfinite(phase_lower) or np.isfinite(phase_upper):
-                    add_row(phase_entries, phase_lower, phase_upper)
+                phase_excess = [
+                    (column, share) for column, connection in extra
+                    if (share := service.fractions(connection)[phase]) > 0
+                ]
+                add_service_envelope(phase_entries, phase_excess, phase_lower, phase_upper)
 
     matrix = coo_array(
         (
@@ -1266,7 +1342,8 @@ def _solve(
             or (lower is not None and math.isclose(value, lower, rel_tol=0.0, abs_tol=_TOLERANCE))
         )
 
-    if service_variables_by_building:
+    service_lower = None
+    if service_variables_by_building or service_only:
         service_objective = np.zeros(layout.size, dtype=np.float64)
         for indices in service_variables_by_building.values():
             service_objective[indices] = 1.0
@@ -1283,7 +1360,15 @@ def _solve(
         if service_has_solution:
             service_solution = np.asarray(service_solution, dtype=np.float64)
             service_phase_shortfall_incumbent = float(np.dot(service_objective, service_solution))
-        if service_has_solution and service_phase_optimal:
+        service_lower = _optional_finite(getattr(service_raw, "mip_dual_bound", None))
+        if service_phase_optimal and service_has_solution:
+            service_lower = service_phase_shortfall_incumbent
+        if service_only:
+            raw = service_raw
+            economic_phase = False
+            if service_phase_optimal and service_has_solution:
+                minimum_total_shortfall = service_phase_shortfall_incumbent
+        elif service_has_solution and service_phase_optimal:
             minimum_total_shortfall = service_phase_shortfall_incumbent
             lexicographic_shortfall_tolerance = float(options.lexicographic_shortfall_tolerance_kwh)
 
@@ -1360,7 +1445,7 @@ def _solve(
     gap = _optional_finite(getattr(raw, "mip_gap", None)) if economic_phase else None
     # LP termination is a primal/dual optimum. For an integer incumbent the
     # configured MIP gap can yield status zero with a strictly open bound.
-    converged = status_code == 0 and economic_phase and has_solution
+    converged = status_code == 0 and (economic_phase or service_only) and has_solution
     exact = converged and certified(raw)
     if exact and dual_bound is None:
         dual_bound = objective_value
@@ -1394,9 +1479,10 @@ def _solve(
         and minimum_ev_by_building.keys() == ev_shortfall_variables_by_building.keys()
         else None
     )
+    formulation = "minimum_site_service_milp" if service_only else "total_energy_milp"
     if not has_solution:
         return TotalEnergyResult(
-            formulation="total_energy_lp_relaxation" if relaxed else "total_energy_milp",
+            formulation="total_energy_lp_relaxation" if relaxed else formulation,
             solver=solver,
             cost_eur=None,
             grid_import_kwh=None,
@@ -1410,6 +1496,7 @@ def _solve(
             service_phase_status=service_phase_status,
             service_phase_optimal=service_phase_optimal,
             service_phase_shortfall_incumbent_kwh=(service_phase_shortfall_incumbent),
+            service_phase_lower_bound_kwh=service_lower,
         )
 
     solution = np.asarray(solution, dtype=np.float64)
@@ -1457,6 +1544,7 @@ def _solve(
             service_phase_status=service_phase_status,
             service_phase_optimal=service_phase_optimal,
             service_phase_shortfall_incumbent_kwh=(service_phase_shortfall_incumbent),
+            service_phase_lower_bound_kwh=service_lower,
         )
 
     semantic_values: dict[tuple[str, str], np.ndarray] = {}
@@ -1566,7 +1654,7 @@ def _solve(
         timestep_hours=problem.timestep_hours,
         series=complete_idle_series(series, problem.metadata.get("action_inventory", ()), horizon),
         metadata={
-            "formulation": "total_energy_milp",
+            "formulation": formulation,
             "settlement": problem.settlement,
             "minimum_service_shortfall_kwh": minimum_total_shortfall,
             "minimum_total_ev_shortfall_kwh": minimum_ev_shortfall,
@@ -1592,7 +1680,7 @@ def _solve(
         },
     )
     return TotalEnergyResult(
-        formulation="total_energy_milp",
+        formulation=formulation,
         solver=solver,
         cost_eur=official_cost,
         grid_import_kwh=tuple(tuple(float(value) for value in row) for row in grid),
@@ -1613,7 +1701,17 @@ def _solve(
         service_phase_status=service_phase_status,
         service_phase_optimal=service_phase_optimal,
         service_phase_shortfall_incumbent_kwh=(service_phase_shortfall_incumbent),
+        service_phase_lower_bound_kwh=service_lower,
     )
+
+
+def solve_minimum_service_schedule(
+    problem: TotalEnergyProblem, options: Optional[SolveOptions] = None
+) -> TotalEnergyResult:
+    """Minimise only unmet EV and mandatory programme energy for one site's horizon."""
+    if len(problem.building_ids) != 1:
+        raise ValueError("A service floor is solved for one site at a time")
+    return _solve(problem, relaxed=False, options=options or SolveOptions(), service_only=True)
 
 
 def solve_total_energy_relaxation(

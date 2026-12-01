@@ -10,6 +10,28 @@ from torch.nn import functional as F
 from algorithms.comparators.hybrid_networks import action_vector, mlp
 
 
+class UniformJointReplay:
+    """Store numerical transitions separately from the learner's neural modules."""
+
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.entries = []
+        self.next_index = 0
+
+    def __len__(self):
+        return len(self.entries)
+
+    def append(self, transition):
+        if len(self.entries) < self.capacity:
+            self.entries.append(transition)
+        else:
+            self.entries[self.next_index] = transition
+        self.next_index = (self.next_index + 1) % self.capacity
+
+    def sample(self, size):
+        return random.sample(self.entries, size)
+
+
 class OffPolicyLearner(nn.Module):
     def __init__(self, family, input_size, slots, sites, settings):
         super().__init__()
@@ -32,8 +54,7 @@ class OffPolicyLearner(nn.Module):
         self.critic_optimizers = [
             torch.optim.Adam(c.parameters(), lr=settings.critic_lr) for c in self.critics
         ]
-        self.replay = []
-        self.replay_cursor = 0
+        self.replay = UniformJointReplay(settings.replay_capacity)
         self.updates = 0
 
     def _policy(
@@ -81,17 +102,13 @@ class OffPolicyLearner(nn.Module):
         return torch.cat((state.flatten(1), actions.flatten(1)), dim=-1)
 
     def remember(self, transition):
-        if len(self.replay) < self.settings.replay_capacity:
-            self.replay.append(transition)
-        else:
-            self.replay[self.replay_cursor] = transition
-        self.replay_cursor = (self.replay_cursor + 1) % self.settings.replay_capacity
+        self.replay.append(transition)
 
     def train_step(self, gamma):
         settings = self.settings
         if len(self.replay) < settings.replay_batch_size:
             return
-        batch = random.sample(self.replay, settings.replay_batch_size)
+        batch = self.replay.sample(settings.replay_batch_size)
         rows, actions, rewards, masks_now, bounds_now, next_rows, masks, bounds, terminal = (
             torch.stack(items) for items in zip(*batch, strict=True)
         )

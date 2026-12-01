@@ -383,8 +383,13 @@ class MultiAgentReplayBuffer:
             return states, actions, rewards, next_states, done, actions
         raise ValueError("Unsupported replay transition format.")
 
-    def get_state(self):
-        """Return a serialisable snapshot of the replay buffer."""
+    def get_state(self, *, tensor_views=False):
+        """Copy for callers retaining snapshots; synchronous writers can borrow CPU tensors."""
+
+        def rows(array):
+            active = array[: self.size]
+            return torch.from_numpy(active) if tensor_views else active.copy()
+
         if self._states is None:
             return {
                 "format": "joint_transitions_compact_v2",
@@ -405,7 +410,6 @@ class MultiAgentReplayBuffer:
                 "dones": np.zeros((0, 1), dtype=np.float32),
             }
 
-        active = slice(0, self.size)
         return {
             "format": "joint_transitions_compact_v2",
             "position": self.position,
@@ -415,18 +419,18 @@ class MultiAgentReplayBuffer:
             "behavior_action_dims": list(self._behavior_action_dims),
             "next_behavior_action_dims": list(self._next_behavior_action_dims),
             "cloning_action_dims": list(self._cloning_action_dims),
-            "states": [array[active].copy() for array in self._states],
-            "actions": [array[active].copy() for array in self._actions],
-            "behavior_actions": [array[active].copy() for array in self._behavior_actions],
-            "next_behavior_actions": [array[active].copy() for array in self._next_behavior_actions],
+            "states": [rows(array) for array in self._states],
+            "actions": [rows(array) for array in self._actions],
+            "behavior_actions": [rows(array) for array in self._behavior_actions],
+            "next_behavior_actions": [rows(array) for array in self._next_behavior_actions],
             "cloning_actions": (
-                [array[active].copy() for array in self._cloning_actions]
+                [rows(array) for array in self._cloning_actions]
                 if self._cloning_actions is not None
                 else []
             ),
-            "next_states": [array[active].copy() for array in self._next_states],
-            "rewards": self._rewards[active].copy(),
-            "dones": self._dones[active].copy(),
+            "next_states": [rows(array) for array in self._next_states],
+            "rewards": rows(self._rewards),
+            "dones": rows(self._dones),
         }
 
     def set_state(self, state):
@@ -982,12 +986,16 @@ class RewardWeightedMultiAgentReplayBuffer(MultiAgentReplayBuffer):
         self._last_behavior_action_stratified_sample_count = len(sampled)
         return sampled
 
-    def get_state(self):
-        state = super().get_state()
+    def get_state(self, *, tensor_views=False):
+        state = super().get_state(tensor_views=tensor_views)
         state.update(
             {
                 "format": "joint_reward_weighted_transitions_v2",
-                "priorities": self._priorities[: len(self)].copy(),
+                "priorities": (
+                    torch.from_numpy(self._priorities[: len(self)])
+                    if tensor_views
+                    else self._priorities[: len(self)].copy()
+                ),
                 "priority_fraction": self.priority_fraction,
                 "priority_alpha": self.priority_alpha,
                 "priority_epsilon": self.priority_epsilon,

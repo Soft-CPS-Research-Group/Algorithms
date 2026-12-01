@@ -1,0 +1,79 @@
+{
+  "schema": "chapter7-stage1-sources-v1",
+  "stage1_manifest_sha256": "23fc95aa5e12094ec7152af10ce645d92b3c1dc46be26591ac7d9af8d908b7d3",
+  "stage1_sites": [
+    "PT-S0023",
+    "PT-S0035",
+    "PT-S0059",
+    "PT-S0084",
+    "PT-S0086",
+    "PT-S0090",
+    "PT-S0103",
+    "PT-S0109",
+    "PT-S0113",
+    "PT-S0117",
+    "PT-S0125",
+    "PT-S0153",
+    "PT-S0168",
+    "PT-S0175",
+    "PT-S0186",
+    "PT-S0199",
+    "PT-S0211",
+    "PT-S0229",
+    "PT-S0236",
+    "PT-S0244",
+    "PT-S0269",
+    "PT-S0270",
+    "PT-S0302",
+    "PT-S0335",
+    "PT-S0341",
+    "PT-S0343",
+    "PT-S0344",
+    "PT-S0350",
+    "PT-S0351",
+    "PT-S0392"
+  ],
+  "datasets": {
+    "c8ce02d200378251ebc8cb65b69bd31a794270f887a840304acc570dabd07d73": {
+      "calendar_origin": "2023-01-01",
+      "members": [
+        "PT-S0023",
+        "PT-S0035",
+        "PT-S0059",
+        "PT-S0084",
+        "PT-S0086",
+        "PT-S0090",
+        "PT-S0103",
+        "PT-S0109",
+        "PT-S0113",
+        "PT-S0117",
+        "PT-S0125",
+        "PT-S0153",
+        "PT-S0168",
+        "PT-S0175",
+        "PT-S0186",
+        "PT-S0199",
+        "PT-S0211",
+        "PT-S0229",
+        "PT-S0236",
+        "PT-S0244",
+        "PT-S0269",
+        "PT-S0270",
+        "PT-S0302",
+        "PT-S0335",
+        "PT-S0341",
+        "PT-S0343",
+        "PT-S0344",
+        "PT-S0350",
+        "PT-S0351",
+        "PT-S0392"
+      ]
+    },
+    "67f7d96da74a95bfb720b71dc57d280dc665572fb4fe69f69676392ccf488d79": {
+      "calendar_origin": "2023-01-01",
+      "members": [
+        "PT-S0335"
+      ]
+    }
+  }
+}

@@ -71,21 +71,63 @@ their research CLIs. Frozen/evaluation jobs must not request offline optimizatio
 
 ## Training with several simulators
 
-Each job currently owns one simulator. A community step contains the joint actions
-and rewards of its buildings. Launching several jobs creates independent learners.
+Use `training.simulators: N` with the fixed-layout `MADDPG` stage. The default
+is one. Each additional simulator runs in a CPU process with its own seed,
+exploration stream, observation history and n-step queue. One learner owns the
+actors, critics, optimizer and CPU replay. It sends at most one action per
+worker, steps the primary simulator and ingests the replies in simulator order.
+The actors and optimizer execute in the learner process on its selected device.
+Independent seeds can still select the same weather or tariff window.
 
-A first shared-learner implementation could use fixed-layout MADDPG with two
-CPU collectors. Each collector would own its simulator, random generator and
-episode state. Send complete community transitions through a bounded queue and
-record the collector, episode, step, layout and policy version. Keep updates per
-transition fixed when comparing throughput. Budget replay memory for both
-observations and next observations, plus the temporary copy at checkpoint time.
+`training.episodes` counts episodes per simulator. With fixed-length episodes,
+eight episodes on one simulator, four each on two and two each on four supply
+the same number of joint transitions. The update schedule follows this total.
+The final deterministic evaluation and its KPI exports run once, on the primary
+simulator. Compare the records in `results/result.json` under `training_collectors`
+for one and N. Each episode records the per-simulator counts, total transitions
+per second and the times spent waiting for workers and learning from their replies.
+The update-duration guard checks each completed learner update. For a stalled collection step, `tracking.stall_watchdog_enabled` and `tracking.stall_watchdog_timeout_seconds` enable the separate runtime watchdog. A worker whose episode lasts
+longer than the primary retains a separate step-duration budget for each remaining round.
+With `tracking.action_audit` configured, the primary writes to `results/action-audit/`
+and worker N to `results/action-audit/collector-N/`. The collector report lists the
+directories in seed order. Timing starts after reset and includes
+learning and periodic checkpoints. Account separately for process startup and
+the host memory used by each additional simulator.
 
-Transformer MATD3 would also need a separate action history and n-step queue per
-collector. For PPO and TI-MARL, collect each rollout under one policy version
-and compute returns separately for each collector, episode and member. Resuming
-a shared learner would require the collector states and queue alongside the
-learner checkpoint. Offline BC, IQL and CQL can already fit recorded datasets.
+This option uses the standard MADDPG stage and its dense replay. The Chapter 7
+recipe uses a different stage, `ThesisMADDPG`, whose typed observations, proposed
+actions and reward evidence run through its own one-simulator adapter.
+Multi-simulator MADDPG supports weight initialization. Exact continuation of
+all trajectories and external teacher or base policies need additional support.
+
+Other algorithms retain their usual runner. Extending PPO or TI-MARL would
+require rollout buffers tied to each policy version and returns computed per
+trajectory. Transformer MATD3 would need independent action histories.
+
+### Budgeting CPU memory for a checkpoint
+
+Run `algorithms-job --config job.yaml --dry-run` to see
+`stages[].replay_memory` for the configured encoder, action layout, frame stack
+and capacity. Each replay row represents one joint community decision. A
+full checkpoint writes occupied rows directly from the CPU replay. Collection
+and optimization wait for this synchronous write. A second simulator fills the
+same capacity faster when it produces additional transitions.
+
+`full_replay_bytes` estimates the dense replay arrays at capacity.
+`active_checkpoint_payload_bytes` counts occupied replay data written to disk.
+The checkpoint index records the actual occupancy and array budget at save time.
+A distinct cloning target adds one float per action. Allow separate RAM for the
+simulators, networks, optimizer, minibatches, serializer and OS file cache.
+Loading a full checkpoint also needs room for the incoming replay while the
+destination buffer is populated.
+
+For `ThesisMADDPG` and `ThesisMATD3`, dry-run reports a range for CPU replay
+tensor storage at the configured capacity, using the typed inventory of the
+mounted community. The lower estimate shares adjacent states in one uninterrupted
+trajectory ending in a terminal state that reuses its action masks and bounds.
+The upper estimate allows a separate successor at every boundary.
+Allow additional memory for Python entries and tensor headers. These checkpoints
+save networks and optimizers; their replay payload is zero.
 
 ## Verification before registration
 

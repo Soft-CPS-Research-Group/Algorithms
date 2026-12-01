@@ -58,6 +58,24 @@ def _limit_reading(power, limits):
     return result
 
 
+def _contract_issue(declaration, applied):
+    """Keep the physical ledger separate from the controller's published contract."""
+    for side in ("import", "export"):
+        key = side + "_kw"
+        total = declaration.get("grid_" + side)
+        if total is not None:
+            current, actual = total.get("max"), (applied.get("total") or {}).get(key)
+            if current is None:
+                return f"current site {side} rating was not published"
+            if actual is None or not math.isclose(current, actual, abs_tol=TOLERANCE_KW):
+                return f"applied site {side} rating differs from the published contract"
+        for phase, current in declaration.get("phase_" + side, {}).get("max", {}).items():
+            actual = ((applied.get("per_phase") or {}).get(phase) or {}).get(key)
+            if actual is None or not math.isclose(current, actual, abs_tol=TOLERANCE_KW):
+                return f"applied {phase} {side} rating differs from the published contract"
+    return None
+
+
 def _electrical_measurement(total, phases, limits, seconds):
     if not limits:
         raise ReservationUnavailable("Missing electrical service limits")
@@ -271,23 +289,27 @@ def _action_change(building, groups, first, second, hours):
 
 
 class RequestedActionAudit:
-    def __init__(self, controller, view, episode, deterministic):
+    def __init__(self, controller, view, episode, deterministic, *, folder=None):
         self.view = view
         self.view.on_episode_start(episode=episode, training=not deterministic)
         self.episode = episode
         self.layout = None
         self.periods = defaultdict(Counter)
-        self.independent = controller.config["pipeline"][0]["algorithm"] in {
+        algorithm = controller.config["pipeline"][0]["algorithm"]
+        self.independent = algorithm in {
             "MAT",
             "ThesisMAPPO",
             "PaddedMAPPO",
             "ThesisMADDPG",
             "ThesisMATD3",
         }
+        self.has_decision_frame = self.independent or algorithm == "ConstructorPriceRule"
         self.seconds = float(controller.env.seconds_per_time_step)
         self.live = {}
         stream = "evaluation" if deterministic else "training"
-        self.folder = Path(controller.config["runtime"]["job_dir"]) / "results" / "action-audit"
+        self.folder = folder or (
+            Path(controller.config["runtime"]["job_dir"]) / "results" / "action-audit"
+        )
         self.folder.mkdir(parents=True, exist_ok=True)
         self.path = self.folder / f"{stream}-{episode}.jsonl"
         self.first = True
@@ -373,7 +395,7 @@ class RequestedActionAudit:
         proposal = original() if callable(original) else raw
         if proposal is None:
             proposal = [None] * len(self.view.codec.building_names)
-        frame = getattr(controller.model, "frame", None) if self.independent else None
+        frame = getattr(controller.model, "frame", None) if self.has_decision_frame else None
         frame = frame if isinstance(frame, dict) else {}
         uncovered = set(frame.get("uncovered", ()))
         buildings = {b.name: b for b in controller.env.buildings}
@@ -382,6 +404,9 @@ class RequestedActionAudit:
             str(event.get("target_id"))
             for event in health.get("asset_availability", ())
             if event.get("availability") == "UNAVAILABLE"
+        }
+        interventions = {
+            b.agent_id: b.interventions for b in frame.get("bundles", ()) if b.interventions
         }
         checks = {}
         self.live = {}
@@ -410,6 +435,16 @@ class RequestedActionAudit:
                 tuple(building._ops_service._current_phase_names()),
             )
             checked = self._site(site, building, actions, limits)
+            declaration = (getattr(self.view.snapshot, "electrical_declarations", None) or {}).get(
+                site, {}
+            )
+            rating_issue = _contract_issue(declaration, limits)
+            if rating_issue:
+                checked["contract_rating_issue"] = rating_issue
+                checked["requested_exceedance_kwh"] = None
+                checked["electrical_reason"] = rating_issue
+                checked["continuation"] = "unknown"
+
             proposed = (
                 None
                 if original_row is None
@@ -441,6 +476,7 @@ class RequestedActionAudit:
                 "requested": actions,
                 "changed_by_controller": changed,
                 "reconciliation": reconciliation,
+                "controller_interventions": interventions.get(site, ()),
                 "clipped_by_wrapper": actions != before_clip,
                 "grid_outage": bool(building.power_outage),
                 "disturbed_assets": sorted(
@@ -491,7 +527,9 @@ class RequestedActionAudit:
             except ReservationUnavailable as exc:
                 applied = {"reason": str(exc), "exceedance_kwh": None}
             check["applied_electrical"] = applied
-            check["applied_exceedance_kwh"] = applied["exceedance_kwh"]
+            check["applied_exceedance_kwh"] = (
+                None if check.get("contract_rating_issue") else applied["exceedance_kwh"]
+            )
             check["correction"] = _corrections(
                 check, entries.get(site), building, step, self.seconds
             )

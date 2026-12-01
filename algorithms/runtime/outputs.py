@@ -129,6 +129,11 @@ def finalize_outputs(
         },
     }
 
+    if hasattr(wrapper, "collector_report"):
+        result_payload["training_collectors"] = {
+            **wrapper.collector_report,
+            "joint_training_transitions": wrapper.learning_step,
+        }
     result_path = path_info["result_path"]
     # Preserve completed training and KPI evidence if bundle production fails.
     atomic_json(result_path, result_payload)
@@ -241,6 +246,8 @@ def commit_completion(context, wrapper, result_payload):
     final_global_step_total = (
         completed_episodes * final_step_total if final_step_total > 0 else None
     )
+    if getattr(wrapper, "community_episode_source", None) is not None:
+        final_global_step_total = final_global_step
     atomic_json(path_info["result_path"], result_payload)
     if getattr(wrapper, "progress_tracker", None) is not None:
         wrapper.progress_tracker.update(

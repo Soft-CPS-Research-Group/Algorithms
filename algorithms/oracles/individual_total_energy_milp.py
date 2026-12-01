@@ -96,6 +96,8 @@ def split_individual_total_energy_problems(
                     item for item in problem.electrical_services if item.building_id == building_id
                 ),
                 future_passive_error_kw=problem.future_passive_error_kw,
+                import_reserve_kw=problem.import_reserve_kw,
+                export_reserve_kw=problem.export_reserve_kw,
                 metadata=metadata,
             )
         )

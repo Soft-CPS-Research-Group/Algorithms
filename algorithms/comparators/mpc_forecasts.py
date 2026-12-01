@@ -21,6 +21,7 @@ class SiteHistory:
     solar_kw: np.ndarray
     irradiance: np.ndarray
     first_day: date
+    first_slot: int = 0
 
     def forecast(self, issue, candidate, *, irradiance=None, arrivals=None):
         if not 0 <= issue < len(self.load_kw):
@@ -41,16 +42,16 @@ class SiteHistory:
         ):
             raise ValueError("The received solar irradiance forecast must cover all 96 intervals")
         loads, solar = np.empty(SLOTS), np.empty(SLOTS)
-        complete_before = issue // SLOTS
+        complete_before = (issue + self.first_slot) // SLOTS
         cache = {}
-        for lead, t in enumerate(range(issue, issue + SLOTS)):
+        for lead, t in enumerate(range(issue + self.first_slot, issue + self.first_slot + SLOTS)):
             day, quarter = divmod(t, SLOTS)
             kind = calendar_class(self.first_day + timedelta(days=day))
             if kind not in cache:
                 past = []
-                for prior in range(complete_before - 1, -1, -1):
+                for prior in range(complete_before - 1, 0 if self.first_slot else -1, -1):
                     if calendar_class(self.first_day + timedelta(days=prior)) == kind:
-                        past.append(prior * SLOTS)
+                        past.append(prior * SLOTS - self.first_slot)
                         if len(past) == 4:
                             break
                 if len(past) != 4:
@@ -71,7 +72,7 @@ class SiteHistory:
                 raise ValueError(
                     "The EV-augmented candidate requires a training-only arrivals model"
                 )
-            loads += arrivals.forecast(issue, self.first_day)
+            loads += arrivals.forecast(issue + self.first_slot, self.first_day)
         return loads, solar
 
 
@@ -79,23 +80,38 @@ class ExpectedArrivals:
     """Average charging started by new arrivals, indexed by day type, slot and age."""
 
     def __init__(self, *, first_day, training_days, sessions):
+        if any(type(t) is not int or t < 0 for t in training_days):
+            raise ValueError("Training days must be nonnegative integer day offsets")
         accepted = set(training_days)
         day_counts = np.zeros(3, dtype=int)
         for t in accepted:
-            day_counts[calendar_class(first_day + timedelta(days=t))] += 1
+            day = first_day + timedelta(days=t)
+            if day.year not in (2023, 2024) or (day.month in (2, 5, 8, 11) and day.day <= 15):
+                raise ValueError(
+                    f"{day} is outside the training partition (validation and guard days excluded)"
+                )
+            day_counts[calendar_class(day)] += 1
         if np.any(day_counts == 0):
             raise ValueError(
                 "Expected-arrival preparation requires each day type in the training partition"
             )
         load = np.zeros((3, SLOTS, SLOTS))
         for start, end, energy_kwh, max_kw in sessions:
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or start < 0
+                or end <= start
+                or not np.isfinite([energy_kwh, max_kw]).all()
+                or max_kw <= 0
+                or energy_kwh < 0
+            ):
+                raise ValueError("Invalid training EV arrival")
             day, slot = divmod(start, SLOTS)
             if day not in accepted or any(
                 t not in accepted for t in range(day, (end - 1) // SLOTS + 1)
             ):
                 continue
-            if end <= start or max_kw <= 0 or energy_kwh < 0:
-                raise ValueError("Invalid training EV arrival")
             kind = calendar_class(first_day + timedelta(days=day))
             for age in range(min(SLOTS, end - start)):
                 load[kind, slot, age] += min(max_kw, max(0.0, 4 * energy_kwh - age * max_kw))

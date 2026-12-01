@@ -10,6 +10,10 @@ class SiteUnavailable(ValueError):
     """This site cannot issue a justified command for the current interval."""
 
 
+class MissingMeasurement(SiteUnavailable):
+    """The published meter contains its missing value or a nonfinite value."""
+
+
 def current_declarations(
     schema: Mapping[str, Any], applied: Iterable[tuple[str, str]]
 ) -> dict[str, dict[str, Any]]:
@@ -132,6 +136,30 @@ def unavailable_devices(status: Mapping[str, Any]) -> set[str]:
     }
 
 
+def missing_pv_channel(row: Mapping[str, Any]) -> bool:
+    if not (
+        row.get("fault_mode") == "missing"
+        or row.get("availability") == "UNAVAILABLE"
+        or row.get("quality") == "INVALID"
+    ):
+        return False
+    fields = {
+        "pv": {
+            "generation_power_kw",
+            "generation_energy_kwh_step",
+            "generation_capacity_factor_ratio",
+        },
+        "building": {
+            "solar_generation",
+            "pv_power_kw",
+            "pv_energy_kwh_step",
+            "pv_surplus_power_kw",
+            "pv_surplus_energy_kwh_step",
+        },
+    }
+    return row.get("target_feature") in fields.get(row.get("target_type"), ())
+
+
 def local_fault(
     status: Mapping[str, Any], site: str, connected_evs: set[str], isolated: Collection[str] = ()
 ) -> str | None:
@@ -147,10 +175,12 @@ def local_fault(
             if channel == "asset_availability" and target in isolated:
                 continue
             # Community aggregates are outside the site controller's information set.
-            if channel in ("sensor_channels", "value_quality") and str(
-                record.get("target_feature") or ""
-            ).startswith("community_"):
-                continue
+            if channel in ("sensor_channels", "value_quality"):
+                if str(record.get("target_feature") or "").startswith("community_"):
+                    continue
+                # The site model explicitly bounds generation when its meter is missing.
+                if missing_pv_channel(record):
+                    continue
             if (
                 owner == site
                 or target == site
@@ -168,41 +198,37 @@ def local_fault(
 def measurement(value: Any, field: str, missing: float | None) -> float:
     value = float(value)
     if not math.isfinite(value) or value in (-9999.0, missing):
-        raise SiteUnavailable(f"missing current measurement {field}")
+        raise MissingMeasurement(f"missing current measurement {field}")
     return value
 
 
 def service_limits(
-    service: dict[str, Any] | None, read: Callable[[str], float | None], *, required: bool
-) -> dict[str, Any]:
-    """Recover rated kW from the signed power and its matching headroom."""
+    service: Mapping[str, Any] | None,
+    mounted: Mapping[str, Any],
+    read: Callable[[str], float | None],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Use the commissioned service model, superseded by the currently mounted ratings."""
+    from algorithms.comparators.observed_view import resolve_service_contract
+    from algorithms.runtime.simulator import published_service_contracts
+
     service = deepcopy(service or {})
-    limits = service.setdefault("limits", {})
-    total = limits.setdefault("total", {})
-    phases = limits.setdefault("per_phase", {})
-    for section in ("building", "L1", "L2", "L3"):
-        group = total if section == "building" else phases.setdefault(section, {})
-        prefix = "charging_building" if section == "building" else f"charging_phase_{section}"
-        power_key = (
-            "charging_total_service_power_kw" if section == "building" else f"{prefix}_power_kw"
+    commissioned = published_service_contracts(
+        [{"name": "site", "electrical_service": service}]
+    ).get("site", {})
+    variable = mounted.get("variable_import", commissioned.get("variable_import"))
+    current = read("available_grid_power") if variable else None
+    ratings, sources = resolve_service_contract(commissioned, mounted, current)
+    if sources.get("grid_import") == "unpublished_variable_import":
+        raise SiteUnavailable(
+            "variable import contract has no valid current available_grid_power in kW"
         )
-        for direction, suffix, sign in (("import_kw", "", 1), ("export_kw", "_export", -1)):
-            room_key = f"{prefix}{suffix}_headroom_kw"
-            room, power = read(room_key), read(power_key)
-            if room is None or power is None:
-                if group.get(direction) is not None or (required and section == "building"):
-                    raise SiteUnavailable(
-                        f"missing current service measurement {room_key} or {power_key}"
-                    )
-                continue
-            if room == 1e6:  # SoftCPS public unbounded-headroom sentinel.
-                if required and group.get(direction) is not None:
-                    raise SiteUnavailable(f"unconfirmed live limit for {room_key}")
-                continue
-            rated = room + sign * power
-            if rated < -1e-4:
-                raise SiteUnavailable(f"inconsistent signed power and headroom for {room_key}")
-            rating = max(0.0, rated)
-            declared = group.get(direction)
-            group[direction] = rating if declared is None else min(declared, rating)
-    return service
+    limits = {"total": {}, "per_phase": {}}
+    for direction in ("import", "export"):
+        key = direction + "_kw"
+        if total := ratings.get("grid_" + direction):
+            limits["total"][key] = total["max"]
+        for phase, value in ratings.get("phase_" + direction, {}).get("max", {}).items():
+            limits["per_phase"].setdefault(phase, {})[key] = value
+    service["limits"] = limits
+    service.pop("available_grid_power", None)  # Its future timetable is private.
+    return service, sources

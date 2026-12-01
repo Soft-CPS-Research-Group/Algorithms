@@ -32,17 +32,21 @@ def leaves(unit, path="root"):
             yield from leaves(child, f"{path}/{index}")
 
 
-def resume_signature(config):
+def resume_signature(config, *, input_identity=None):
     simulator = deepcopy(config["simulator"])
     for key in ("episodes", "deterministic_finish", "export"):
         simulator.pop(key, None)
     training = deepcopy(config.get("training", {}))
     training.pop("episodes", None)
+    if training.get("community_episodes") is None:
+        training.pop("community_episodes", None)
+    if training.get("simulators", 1) == 1:
+        training.pop("simulators", None)  # Match signatures from single-simulator checkpoints.
     payload = {
         "simulator": simulator,
         "training": training,
         "pipeline": config["pipeline"],
-        "inputs": config.get("runtime", {}).get("input_identity"),
+        "inputs": input_identity or config.get("runtime", {}).get("input_identity"),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -52,9 +56,15 @@ def capture_runtime(wrapper):
     boundary = bool(getattr(wrapper, "_at_episode_boundary", False))
     static = wrapper.config["simulator"].get("topology_mode", "static") == "static"
     checkpoint = wrapper.config.get("checkpointing", {})
-    complete = checkpoint.get("checkpoint_mode", "full") == "full" and all(
-        getattr(unit, "agent_name", type(unit).__name__) in EPISODE_RESUME_AGENTS
-        for _, unit in units
+    training = wrapper.config.get("training", {})
+    single = training.get("simulators", 1) == 1 and not training.get("community_episodes")
+    complete = (
+        single
+        and checkpoint.get("checkpoint_mode", "full") == "full"
+        and all(
+            getattr(unit, "agent_name", type(unit).__name__) in EPISODE_RESUME_AGENTS
+            for _, unit in units
+        )
     )
     tracker = getattr(wrapper.env.unwrapped, "episode_tracker", None)
     return {
@@ -107,7 +117,13 @@ def restore_runtime(wrapper, state):
     if state.get("runtime_versions") != versions:
         raise ValueError("Episode resume requires the same Python/NumPy/PyTorch/CUDA runtime")
     if state["signature"] != resume_signature(wrapper.config):
-        raise ValueError("Episode resume configuration or dataset identity differs from checkpoint")
+        previous_calendar = wrapper.config["runtime"].get("legacy_calendar_identity")
+        if not previous_calendar or state["signature"] != resume_signature(
+            wrapper.config, input_identity=previous_calendar
+        ):
+            raise ValueError(
+                "Episode resume configuration or dataset identity differs from checkpoint"
+            )
     tracker = getattr(wrapper.env.unwrapped, "episode_tracker", None)
     if state["next_episode"] >= wrapper.config["simulator"]["episodes"]:
         raise ValueError("Episode resume requires a remaining episode in the requested budget")

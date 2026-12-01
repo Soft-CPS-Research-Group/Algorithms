@@ -1,7 +1,31 @@
-"""One clipped PPO update over the stored mixed-action likelihoods."""
+"""Critic-first PPO on recorded physical intervals and sampled action choices."""
 
 import torch
-from torch.nn import functional as F
+
+from algorithms.comparators.hybrid_networks import sampled_choices
+
+
+def minibatches(count, size):
+    order = torch.randperm(count).tolist()
+    for start in range(0, count, size):
+        yield order[start : start + size]
+
+
+def return_scale(targets):
+    return torch.cat(targets).std(unbiased=False).clamp_min(1.0)
+
+
+def choice_objective(scores, old_scores, entropies, advantages, settings):
+    """Sum the clipped conditional objectives for one instant (chapter 6)."""
+    changes = scores - old_scores
+    ratios = changes.exp()
+    clipped = ratios.clamp(1 - settings.clip_eps, 1 + settings.clip_eps)
+    loss = (
+        -torch.minimum(ratios * advantages, clipped * advantages)
+        - settings.entropy_coeff * entropies
+    )
+    log_ratio = changes.detach()
+    return loss.sum(), (log_ratio.expm1() - log_ratio).sum().item()
 
 
 class OnPolicyLearner:
@@ -14,81 +38,95 @@ class OnPolicyLearner:
             value_modules.append(network.state)
         if hasattr(network, "central"):
             value_modules.append(network.central)
-        value_params = [p for module in value_modules for p in module.parameters()]
-        value_ids = {id(p) for p in value_params}
-        self.optimizer = torch.optim.Adam(
-            [
-                {
-                    "params": [p for p in network.parameters() if id(p) not in value_ids],
-                    "lr": settings.actor_lr,
-                },
-                {"params": value_params, "lr": settings.critic_lr},
-            ]
-        )
+        self.value_params = [p for module in value_modules for p in module.parameters()]
+        value_ids = {id(p) for p in self.value_params}
+        self.actor_params = [p for p in network.parameters() if id(p) not in value_ids]
+        self.actor_optimizer = torch.optim.Adam(self.actor_params, lr=settings.actor_lr)
+        self.critic_optimizer = torch.optim.Adam(self.value_params, lr=settings.critic_lr)
 
-    def train_step(self, gamma):
-        if not self.rollout:
-            return
-        settings = self.settings
+    def returns(self, gamma):
         samples = []
         trace = {}
         community_trace = 0.0
         for frame, reward, future, terminal, boundary in reversed(self.rollout):
+            baseline = frame["value"]
             if self.network.family == "PaddedMAPPO":
-                # The pooled critic has one community value, repeated across
-                # sites. A site leaving never terminates the community return.
-                baseline = frame["value"]
-                current = baseline[0] if len(baseline) else 0.0
+                # A departure does not end the common discounted return.
+                value = baseline[0] if baseline.numel() else 0.0
                 next_value = next(iter(future.values()), 0.0)
-                delta = reward + gamma * (not terminal) * next_value - current
+                delta = reward + gamma * (not terminal) * next_value - value
                 tail = 0.0 if boundary else community_trace
-                community_trace = delta + gamma * settings.gae_lambda * tail
-                if len(baseline):
-                    advantage = community_trace.expand_as(baseline)
-                    samples.append((frame, advantage, baseline + advantage))
-                continue
-            next_trace = {}
-            for i, site in enumerate(frame["sites"]):
-                old = frame["value"][i]
-                delta = reward + gamma * (not terminal) * future.get(site, 0.0) - old
-                next_trace[site] = delta + gamma * settings.gae_lambda * (
-                    trace.get(site, 0.0) if not boundary else 0.0
-                )
-            if next_trace:
-                advantage = torch.stack(list(next_trace.values()))
-                samples.append((frame, advantage, frame["value"] + advantage))
-            trace = next_trace
-        self.rollout.clear()
-        if not samples:
+                community_trace = delta + gamma * self.settings.gae_lambda * tail
+                target = baseline + community_trace
+            else:
+                next_trace = {}
+                for i, site in enumerate(frame["sites"]):
+                    delta = reward + gamma * (not terminal) * future.get(site, 0.0) - baseline[i]
+                    tail = 0.0 if boundary else trace.get(site, 0.0)
+                    next_trace[site] = delta + gamma * self.settings.gae_lambda * tail
+                trace = next_trace
+                target = baseline + torch.stack(list(trace.values()))
+            samples.append((frame, target))
+        return samples
+
+    def train_step(self, gamma):
+        if not self.rollout:
             return
-        all_adv = torch.cat([adv for _, adv, _ in samples])
-        mean, spread = all_adv.mean(), all_adv.std(unbiased=False).clamp_min(1e-8)
+        samples = self.returns(gamma)
+        self.rollout.clear()
+        targets = [target for _, target in samples if target.numel()]
+        if not targets:
+            return
+        settings = self.settings
+        scale = return_scale(targets)
         for _ in range(settings.ppo_epochs):
-            order = torch.randperm(len(samples)).tolist()
-            epoch_kl = 0.0
-            for offset in range(0, len(order), settings.minibatch_size):
-                self.optimizer.zero_grad()
-                indices = order[offset : offset + settings.minibatch_size]
-                for j in indices:
-                    frame, adv, target = samples[j]
+            for indices in minibatches(len(samples), settings.minibatch_size):
+                self.critic_optimizer.zero_grad()
+                for index in indices:
+                    frame, target = samples[index]
+                    if target.numel():
+                        values = self.network.values(frame["inputs"][0])
+                        ((values - target).square().sum() / len(indices)).backward()
+                torch.nn.utils.clip_grad_norm_(self.value_params, 0.5)
+                self.critic_optimizer.step()
+
+        with torch.no_grad():
+            advantages = [
+                (target - self.network.values(frame["inputs"][0])) / scale
+                if target.numel()
+                else target
+                for frame, target in samples
+            ]
+        for _ in range(settings.ppo_epochs):
+            for indices in minibatches(len(samples), settings.minibatch_size):
+                kl_sum, choice_count = 0.0, 0
+                self.actor_optimizer.zero_grad()
+                for index in indices:
+                    frame, target = samples[index]
+                    if not target.numel():
+                        continue
                     rows, masks, bounds = frame["inputs"]
-                    *_, log_prob, entropy = self.network.policy(
+                    active = sampled_choices(masks, bounds, frame["modes"])
+                    if not active.any():
+                        continue
+                    *_, scores, entropy = self.network.policy(
                         rows, masks, bounds, given=(frame["modes"], frame["unit"])
                     )
-                    values = self.network.values(rows)
-                    advantage = (adv - mean) / spread
-                    log_ratio = log_prob - frame["log_prob"]
-                    ratio = log_ratio.exp()
-                    epoch_kl += float((ratio.detach() - 1 - log_ratio.detach()).mean())
-                    clipped = ratio.clamp(1 - settings.clip_eps, 1 + settings.clip_eps)
-                    policy = -torch.minimum(ratio * advantage, clipped * advantage).mean()
-                    loss = (
-                        policy
-                        + 0.5 * F.mse_loss(values, target)
-                        - settings.entropy_coeff * entropy.mean()
+                    site_credit = advantages[index][:, None, None].expand_as(scores)
+                    loss, kl = choice_objective(
+                        scores[active],
+                        frame["log_prob"][active],
+                        entropy[active],
+                        site_credit[active],
+                        settings,
                     )
                     (loss / len(indices)).backward()
-                torch.nn.utils.clip_grad_norm_(self.network.parameters(), 0.5)
-                self.optimizer.step()
-            if epoch_kl / len(samples) > settings.target_kl:
-                break
+                    kl_sum += kl
+                    choice_count += int(active.sum())
+                if not choice_count:
+                    continue
+                if kl_sum / choice_count > settings.target_kl:
+                    self.actor_optimizer.zero_grad(set_to_none=True)
+                    return
+                torch.nn.utils.clip_grad_norm_(self.actor_params, 0.5)
+                self.actor_optimizer.step()
