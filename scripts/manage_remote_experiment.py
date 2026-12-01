@@ -862,6 +862,9 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("--replace", action="store_true")
     archive.set_defaults(func=cmd_archive)
 
+    from scripts.training_source_client import add_commands
+
+    add_commands(subparsers)
     return parser
 
 
