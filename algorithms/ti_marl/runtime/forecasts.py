@@ -510,6 +510,9 @@ def reservation_envelopes(snapshot, registry, error_kw):
         observed_pv = installed.get(site)
         if observed_pv:
             rated_pv = max(rated_pv or 0.0, math.fsum(observed_pv))
+        rated_load = spec.get("non_controllable_demand", {}).get("max")
+        if rated_load is not None and (not math.isfinite(rated_load) or rated_load < 0):
+            raise ValueError(f"{site}: invalid non-controllable demand limit")
         bounds = []
         for load, pv, lq, pq in zip(
             curve.values[1], curve.values[2], curve.quality[1], curve.quality[2]
@@ -518,7 +521,7 @@ def reservation_envelopes(snapshot, registry, error_kw):
             # become a calibrated lower bound on demand or future solar.
             load_calibrated = margin is not None and lq not in (MISSING, PERSISTENCE)
             pv_calibrated = margin is not None and pq not in (MISSING, PERSISTENCE)
-            if not export and not load_calibrated:
+            if not export and not load_calibrated and rated_load is None:
                 break
             if export and not pv_calibrated and rated_pv is None:
                 break
@@ -548,7 +551,7 @@ def reservation_envelopes(snapshot, registry, error_kw):
                         if share * upper <= rating:
                             background = float(rating)
             else:
-                load_hi = load + margin[0]
+                load_hi = load + margin[0] if load_calibrated else rated_load
                 background = load_hi if share is None else share * (load_hi - pv_lo)
             lead = len(bounds)
             if (

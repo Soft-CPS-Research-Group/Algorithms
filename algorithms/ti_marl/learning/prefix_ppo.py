@@ -172,12 +172,13 @@ class PrefixPPO:
                         }
                     )
             policy_loss, sampled, conditional_kl = 0.0, 0, 0.0
+            incentivised_updates = 0
             stopped = False
             for epoch in range(self.ppo_epochs):
                 epoch_loss, epoch_sampled = 0.0, 0
                 for batch in self._minibatches(len(steps)):
                     self.actor_optimizer.zero_grad(set_to_none=True)
-                    loss, count, conditional_kl = self._actor_minibatch(steps, fixed, batch)
+                    loss, count, conditional_kl, incentivised = self._actor_minibatch(steps, fixed, batch)
                     if not count:
                         continue
                     if self.target_kl is not None and conditional_kl > self.target_kl:
@@ -188,6 +189,7 @@ class PrefixPPO:
                         self.actor.parameters(), self.max_grad_norm, error_if_nonfinite=True
                     )
                     self.actor_optimizer.step()
+                    incentivised_updates += int(incentivised)
                     epoch_loss += loss / len(steps)
                     epoch_sampled += count
                 if epoch_sampled:
@@ -204,6 +206,7 @@ class PrefixPPO:
                 "kl_stopped": float(stopped),
                 "rollout_steps": float(len(steps)),
                 "return_scale": scale,
+                "incentivised_updates": float(incentivised_updates),
             }
             self.rollout.clear()
             return metrics
@@ -213,10 +216,13 @@ class PrefixPPO:
 
     def _actor_minibatch(self, steps, fixed, batch):
         policy_loss, sampled, kl = 0.0, 0, 0.0
+        incentivised = False
         for index in batch.tolist():
             step, credits = steps[index], fixed[index]
             terms, divergences = [], []
+            curves = getattr(step.snapshot, "incentives_by_site", {})
             for site, choices in self.actor.replay(step.snapshot, step.traces, include_kl=True).items():
+                incentivised |= bool(choices) and any(curves.get(site, ()))
                 for k, log_prob, entropy, divergence in choices:
                     old = step.traces[site].choices[k].old_log_prob
                     log_ratio = log_prob - old
@@ -234,7 +240,7 @@ class PrefixPPO:
                 policy_loss += float(loss.detach())
                 sampled += len(terms)
                 kl += float(torch.stack(divergences).sum())
-        return policy_loss, sampled, kl / sampled if sampled else 0.0
+        return policy_loss, sampled, kl / sampled if sampled else 0.0, incentivised
 
     def state_dict(self):
         return {

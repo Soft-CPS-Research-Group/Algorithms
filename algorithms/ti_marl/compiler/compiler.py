@@ -252,6 +252,7 @@ class TypedInterfaceCompiler:
         self._unconfirmed_outputs.clear()
         if new_environment:
             self._structure_key = None
+            self.adapter.observed_bindings.clear()
 
     def load_checkpoint_state(self, payload: Mapping[str, Any]) -> None:
         self.health_deriver.restore_state(payload.get("health", {}))

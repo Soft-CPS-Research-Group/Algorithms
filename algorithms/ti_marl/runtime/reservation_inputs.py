@@ -85,7 +85,7 @@ class PowerLimit:
             return self.current_kw
         index = int((t + offset) // 900)
         if self.require_forecast and index >= len(self.future_kw):
-            raise ReservationUnavailable(f"{self.key}: no certified generation bound for export")
+            raise ReservationUnavailable(f"{self.key}: no certified passive {self.direction} bound")
         return self.future_kw[index] if index < len(self.future_kw) else 0.0
 
 
@@ -496,7 +496,7 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
         limits.append(
             PowerLimit(
                 limit.constraint_id, coeff, direction, current, future, constant, scope,
-                require_forecast=direction == "export" and hasattr(snapshot, "reservation_envelopes"),
+                require_forecast=not constant and hasattr(snapshot, "reservation_envelopes"),
             )
         )
     return SiteInputs(units, tuple(limits), tuple(diagnostics))

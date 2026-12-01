@@ -26,7 +26,12 @@ from algorithms.comparators.rule_inputs import ChargerRule, RuleInputs
 from algorithms.configuration.comparators import GNNDTSettings
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.ti_marl.learning.operating_reward import operating_reward
-from algorithms.ti_marl.runtime.charging_view import CHARGER_FIELDS, EV_FIELDS, SITE_FIELDS
+from algorithms.ti_marl.runtime.charging_view import (
+    CHARGER_FIELDS,
+    EV_FIELDS,
+    SITE_FIELDS,
+    charger_capability_values,
+)
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
@@ -382,9 +387,7 @@ class GNNDT(ComparatorInterface):
             if group.group_type != "ev_session":
                 continue
             reading = dict(values.get(group.module_id, {}))
-            reading["rated_charge_kw"] = group.max_charge_power_kw
-            for phase, share in group.phase_weights:
-                reading[f"phase_{phase}_share"] = share
+            reading.update(charger_capability_values(group))
             charger = add(1, reading, CHARGER_FIELDS)
             charger_nodes[group.group_id] = charger
             edges.append((0, charger))

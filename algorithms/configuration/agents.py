@@ -1305,6 +1305,7 @@ class TIMARLHyperparameters(BaseModel):
 
     contract_version: Literal["ti_marl_v1"] = "ti_marl_v1"
     method_variant: TIMARLVariant = "legacy"
+    evaluation_order_seed: int = Field(default=0, ge=0)
     fixed_allocation_modes: dict[str, Literal["IDLE", "START", "CHARGE_EV"]] | None = None
     charger_only_local_rule: RuleBasedHyperparameters | None = None
     hierarchy: Optional[TIMARLHierarchyConfig] = None

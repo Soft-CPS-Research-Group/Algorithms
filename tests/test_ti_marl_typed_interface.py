@@ -243,6 +243,38 @@ def test_generator_uses_joining_sites_own_inventory_limits_and_bindings():
     assert bindings["agents"]["Building_9"]["actuators"]["charger_1"]["entity_id"] == "Building_9/wallbox"
 
 
+def test_generator_reuses_a_returning_charger_and_keeps_a_clones_wiring():
+    from scripts.generate_typed_interfaces import augment_dynamic_assets, generate_simulator_bindings
+
+    sites = ("Building_1", "Building_2")
+    source, receiving = sites
+    topology = {"mode": "three_phase"}
+    schema = {
+        "buildings": {
+            source: {
+                "electrical_service": topology,
+                "chargers": {"charger_1": {"attributes": {
+                    "phase_connection": "L2", "max_charging_power": 7.0,
+                }}},
+            },
+            receiving: {"electrical_service": topology},
+        },
+        "topology_events": [
+            {"operation": "remove_asset", "target_member_id": source, "target_asset_type": "charger", "target_asset_id": "charger_1"},
+            {"operation": "add_asset", "target_member_id": source, "target_asset_type": "charger", "target_asset_id": "charger_1"},
+            {"operation": "add_asset", "target_member_id": receiving, "target_asset_type": "charger",
+             "target_asset_id": "wallbox", "source_member_id": source, "source_asset_id": "charger_1"},
+        ],
+    }
+    specs, payload = entity_specs(sites), entity_payload(sites)
+    interfaces, _ = generate(specs, payload, schema)
+    additional = augment_dynamic_assets(interfaces, schema, specs)
+    bindings = generate_simulator_bindings(specs, payload, interfaces, additional, schema=schema)
+    assert set(bindings["agents"][source]["actuators"]) == {"battery_1", "charger_1", "deferrable_1"}
+    assert bindings["agents"][receiving]["actuators"]["charger_1"]["entity_id"] == f"{receiving}/wallbox"
+    assert interfaces[receiving]["actuators"]["charger_1"]["phase_weights"] == {"L1": 0.0, "L2": 1.0, "L3": 0.0}
+
+
 def test_public_yaml_contains_no_simulator_contract_section(tmp_path):
     path = _write(tmp_path / "Building_1.yaml", typed_interface_payload("Building_1"))
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))

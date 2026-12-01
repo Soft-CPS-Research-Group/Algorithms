@@ -379,7 +379,7 @@ def _reservation_profile(schema, site, kind):
     return profile
 
 
-def _phase_routing(schema, site, kind="background", entity_id=""):
+def _phase_routing(schema, site, kind="background", entity_id="", *, source_site=None, overrides=None):
     """Physical routing used by SoftCPS building_ops for base and equipment."""
     building = (schema or {}).get("buildings", {}).get(site, {})
     service = building.get("electrical_service", {})
@@ -389,20 +389,23 @@ def _phase_routing(schema, site, kind="background", entity_id=""):
         return {"L1": 1.0}
     if service["mode"] != "three_phase":
         return {}
+    source = (schema or {}).get("buildings", {}).get(source_site, building)
     phases = ("L1", "L2", "L3")
     if kind in {"background", "deferrable_appliance"}:
         connection = service.get("default_split", "balanced")
     elif kind == "storage":
         connection = (
-            building.get("electrical_storage", {}).get("attributes", {}).get("phase_connection")
+            source.get("electrical_storage", {}).get("attributes", {}).get("phase_connection")
         )
     elif kind == "charger":
         cid = entity_id.split("/", 1)[-1]
         connection = (
-            building.get("chargers", {}).get(cid, {}).get("attributes", {}).get("phase_connection")
+            source.get("chargers", {}).get(cid, {}).get("attributes", {}).get("phase_connection")
         )
     else:
         return {}
+    if kind in {"charger", "storage"} and overrides and "phase_connection" in overrides:
+        connection = overrides["phase_connection"]
     # On a three-phase service, the simulator resolves an unassigned charger
     # or storage to all_phases, even when unassigned background runs on L2.
     label = str(connection or "all_phases").lower().replace("-", "_")
@@ -685,6 +688,16 @@ def augment_dynamic_assets(
             continue
         entity_type, sensor_type, prefix = type_map[raw_type]
         interface = interfaces[agent_id]
+        if entity_type in {"storage", "pv"}:
+            asset_id = "electrical_storage" if entity_type == "storage" else "pv"
+        else:
+            asset_id = str(event["target_asset_id"])
+        target = f"{agent_id}/{asset_id}"
+        initial = specs["tables"].get(entity_type, {}).get("ids", ())
+        declared = _declared_asset_ids(schema.get("buildings", {}).get(agent_id, {}), agent_id, entity_type)
+        if target in initial or target in declared or target in future_bindings.values():
+            # A re-entry of an existing asset retains its one actuator and binding.
+            continue
         existing = [
             sensor_id
             for sensor_id, sensor in interface["sensors"].items()
@@ -727,13 +740,15 @@ def augment_dynamic_assets(
                 physical = _reservation_profile(schema, source_agent, entity_type)
                 if physical:
                     interface["actuators"][sensor_id]["reservation_profile"] = physical
-                routing = _phase_routing(schema, agent_id, entity_type, source_asset)
+                routing = _phase_routing(
+                    schema, agent_id, entity_type, source_asset,
+                    source_site=source_agent, overrides=event.get("overrides"),
+                )
                 if routing:
                     interface["actuators"][sensor_id]["phase_weights"] = routing
         if entity_type == "pv":
             interface["agent"]["role"] = "prosumer"
-        asset_id = str(event.get("target_asset_id") or sensor_id)
-        future_bindings[(agent_id, sensor_id)] = f"{agent_id}/{asset_id}"
+        future_bindings[(agent_id, sensor_id)] = target
     return future_bindings
 
 

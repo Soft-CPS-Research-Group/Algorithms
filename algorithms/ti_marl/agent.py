@@ -141,6 +141,7 @@ class TypedController(BaseAgent):
         if self.method_variant != "legacy" and self.method_variant not in credit_assignments:
             raise ValueError(f"Unknown TI-MARL method variant {self.method_variant!r}")
         self.thesis_method = self.method_variant != "legacy"
+        self.evaluation_order_seed = int(hyper.get("evaluation_order_seed", 0))
         self._comparison_settings: dict[str, Any] = {}
         self._charger_only_rule: RuleInputs | None = None
         if (
@@ -1594,7 +1595,7 @@ class TypedController(BaseAgent):
             self._charger_only_rule.rule.on_episode_start(episode=episode, training=training)
         if self.thesis_method:
             # Same recorded permutation in collection and bootstrap; zero in evaluation.
-            self.actor.order_seed = self.seed + int(episode) + 1 if training else 0
+            self.actor.order_seed = self.seed + int(episode) + 1 if training else self.evaluation_order_seed
             self.critic.order_seed = self.actor.order_seed
         self.compiler.reset_runtime_state()
         self._current_snapshot = None

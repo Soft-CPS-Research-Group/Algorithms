@@ -319,3 +319,12 @@ def test_fixed_allocation_policy_observes_only_the_binding_cap_per_slot(charging
     initial = replace(charging_site, constraints=(*charging_site.constraints, redundant))
     changed = replace(charging_site, constraints=(*charging_site.constraints, replace(redundant, upper_bound=15)))
     assert fixed_allocation_view(initial).constraints == fixed_allocation_view(changed).constraints
+
+
+def test_charger_policy_view_materialises_the_same_fixed_wiring_features(charging_site):
+    group = next(group for group in charging_site.action_groups if group.group_type == "ev_session")
+    group = replace(group, phase_weights=(("L1", 0.0), ("L2", 1.0), ("L3", 0.0)))
+    frame = replace(charging_site, action_groups=(group,))
+    parts = {p.observation_id: p.values[0] for p in charging_policy_view(frame).parts_for(SITE)}
+    assert parts["rated_charge_kw"] == group.max_charge_power_kw
+    assert [parts[f"phase_L{phase}_share"] for phase in (1, 2, 3)] == [0, 1, 0]

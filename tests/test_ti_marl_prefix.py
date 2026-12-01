@@ -124,6 +124,18 @@ def test_physical_discount_truncation_and_credit():
     assert not credit_for_stages("v2", values, 7.0).requires_grad
 
 
+def test_evaluation_order_seed_does_not_change_actor_weights(tmp_path):
+    config = agent_config(tmp_path)
+    config["algorithm"]["hyperparameters"].update(
+        method_variant="V5-Choice-Critic", evaluation_order_seed=2,
+    )
+    model = TIMARL(config)
+    weights = {name: value.detach().clone() for name, value in model.actor.state_dict().items()}
+    model.on_episode_start(episode=8, training=False)
+    assert model.actor.order_seed == model.critic.order_seed == 2
+    assert all(torch.equal(value, weights[name]) for name, value in model.actor.state_dict().items())
+
+
 def test_previous_v2_checkpoint_initialises_v5_weights(tmp_path):
     agent, snapshot = storage_site(tmp_path)
     path = agent.save_checkpoint(str(tmp_path / "old"), 0)

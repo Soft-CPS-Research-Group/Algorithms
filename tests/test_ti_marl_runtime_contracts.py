@@ -350,6 +350,30 @@ def test_simulator_binding_rejects_wrong_owner_or_missing_active_device(tmp_path
         compiler.compile(entity_payload(sites))
 
 
+def test_observed_bindings_allow_removal_only_in_the_current_environment(tmp_path):
+    sites = ("Building_1",)
+    interfaces = write_typed_interfaces(tmp_path / "interfaces", sites)
+    path = tmp_path / "bindings.yaml"
+    path.write_text(yaml.safe_dump({
+        "version": "ti_marl_simulator_bindings_v1",
+        "agents": {"Building_1": {"actuators": {
+            "battery_1": {"entity_type": "storage", "entity_id": "Building_1/electrical_storage"},
+        }}},
+    }))
+    compiler = TypedInterfaceCompiler(
+        contract_version="ti_marl_v1", typed_interfaces_dir=interfaces, simulator_bindings_path=path,
+    )
+    specs = entity_specs(sites)
+    compiler.attach_entity_specs(specs, seconds_per_time_step=900)
+    compiler.compile(entity_payload(sites))
+    absent = entity_payload(sites, time_step=1, topology_version=1)
+    absent["tables"]["storage"] = absent["tables"]["storage"][:0]
+    compiler.compile(absent)
+    compiler.reset_runtime_state(new_environment=True)
+    with pytest.raises(ValueError, match="absent"):
+        compiler.compile(absent)
+
+
 def test_runtime_unit_shape_and_duplicate_samples_fail_safely(tmp_path):
     compiler = _compiler(tmp_path)
     frame = compiler.adapter.to_frame(entity_payload())

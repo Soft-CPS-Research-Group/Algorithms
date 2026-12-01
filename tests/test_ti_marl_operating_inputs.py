@@ -164,6 +164,11 @@ def test_coordinator_checkpoint_switch_preserves_the_prepared_site_policy(tmp_pa
     with pytest.raises(RuntimeError, match="prepared site-policy"):
         coordinator.on_episode_start(episode=0, training=True)
     coordinator.load_checkpoint(path)
+    with pytest.raises(RuntimeError, match="prepared site-policy"):
+        coordinator.on_episode_start(episode=0, training=True)
+    prepared._latest_training_metrics["TI_MARL/train_incentivised_updates"] = 1.0
+    prepared._record_site_preparation()
+    coordinator.load_checkpoint(prepared.save_checkpoint(str(tmp_path / "prepared"), 1))
     with pytest.raises(RuntimeError, match="trained coordinator"):
         coordinator.on_episode_start(episode=0, training=False)
     coordinator.on_episode_start(episode=0, training=True)
@@ -294,6 +299,32 @@ def test_export_fallback_uses_rated_solar_at_missing_lead(tmp_path):
     )
     with pytest.raises(ReservationInfeasible):
         SiteReservation.plan(SiteInputs((car,), limits), allow_partial_forecast_horizon=False)
+
+
+def test_missing_passive_import_is_uncertified_without_a_declared_bound(tmp_path):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook, reservation_envelopes
+    from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs
+    from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    limits = (LocalConstraint("import", site, "charging_headroom_kw", upper_bound=7.0),)
+    missing = SiteOutlook(site, ((0.0, 0.0),) * 3, ((0, 0),) * 3)
+    frame = replace(
+        ForecastInputs(900).snapshot(base, {}, 0),
+        action_groups=(), constraints=limits, outlooks=(missing,),
+    )
+    declarations = {"grid_import": {"max": 7.0}}
+    registry = SimpleNamespace(for_agent=lambda _: SimpleNamespace(constraints=declarations))
+    frame = replace(frame, reservation_envelopes=reservation_envelopes(frame, registry, None))
+    limit = read_site_inputs(frame, site, 900, 0.05).limits[0]
+    with pytest.raises(ReservationUnavailable, match="passive import"):
+        limit.at(900)
+    declarations["non_controllable_demand"] = {"max": 8.0}
+    assert reservation_envelopes(frame, registry, None)["import"] == (-1.0, -1.0)
 
 
 def test_net_quarter_hour_counts_export_before_setting_peak():

@@ -30,7 +30,7 @@ class OperatingControl:
         super().__init__(config)
         hyper = config["algorithm"]["hyperparameters"]
         self.manager = None
-        self._site_policy_loaded = False
+        self._site_policy_prepared = False
         self._coordinator_policy_ready = False
         self.forecasts = None
         self.reservation_error = hyper.get("reservation_error_kw")
@@ -120,7 +120,7 @@ class OperatingControl:
 
     def on_episode_start(self, *, episode, training):
         if self.manager and self.manager.phase == "coordinator":
-            if not self._site_policy_loaded:
+            if not self._site_policy_prepared:
                 raise RuntimeError("The TI-MARL coordinator requires a prepared site-policy checkpoint")
             if not training and not self._coordinator_policy_ready:
                 raise RuntimeError("Learned coordinator evaluation requires a trained coordinator checkpoint")
@@ -139,7 +139,7 @@ class OperatingControl:
                 adaptive_reservation_error=self.adaptive_reservation_error,
             )
         if self.manager:
-            if self.manager.phase == "coordinator":
+            if self.manager.phase == "coordinator" and training:
                 self.actor.order_seed = self.critic.order_seed = 0
             self.manager.reset()
             self.bootstrap_manager = 0.0
@@ -437,9 +437,16 @@ class OperatingControl:
                 return super().observe_transition(
                     observations, actions, rewards, next_observations, terminated, truncated
                 )
-        return super().update(
+        result = super().update(
             observations, actions, rewards, next_observations, terminated, truncated, **kwargs
         )
+        self._record_site_preparation()
+        return result
+
+    def _record_site_preparation(self):
+        if (self.manager and self.manager.per_site and self.manager.phase == "local"
+                and self._latest_training_metrics.get("TI_MARL/train_incentivised_updates", 0) > 0):
+            self._site_policy_prepared = True
 
     def observe_transition(
         self, observations, actions, rewards, next_observations, terminated, truncated
@@ -459,6 +466,8 @@ class OperatingControl:
             episode=episode,
             training=training and not (self.manager and self.manager.phase == "coordinator"),
         )
+        if training:
+            self._record_site_preparation()
         if self.manager and training and self.manager.phase == "coordinator":
             metrics = self.manager.finish(self.bootstrap_manager)
             if metrics:
@@ -472,12 +481,13 @@ class OperatingControl:
             self.restore_rollout = False
         try:
             super().load_checkpoint(checkpoint_path)
-            self._site_policy_loaded = True
         finally:
             self.restore_rollout = restore
 
     def _extra_policy_state(self):
         reference = {"reference_sites": self.reference_sites}
+        if self._site_policy_prepared:
+            reference["site_policy_prepared_with_independent_curves"] = True
         if self.manager is None:
             return reference
         return {
@@ -516,6 +526,7 @@ class OperatingControl:
     def _restore_extra_policy_state(self, state):
         state = dict(state)
         restored_reference = state.pop("reference_sites", None)
+        self._site_policy_prepared = state.pop("site_policy_prepared_with_independent_curves", False) is True
         if self.reference_sites is None and self.restore_rollout:
             self.reference_sites = restored_reference
         if self.manager is None:
@@ -526,6 +537,8 @@ class OperatingControl:
             return
         if state.get("per_site", False) != self.manager.per_site:
             if state["training_phase"] == "local":
+                if self.manager.bound != state["max_adjustment_eur_kwh"]:
+                    raise ValueError("Incompatible community incentive curve in checkpoint")
                 return  # Reuse the prepared site actor and fit a different coordinator.
             raise ValueError("Checkpoint was trained with a different community coordinator")
         if (

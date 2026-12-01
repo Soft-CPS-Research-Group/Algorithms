@@ -4,6 +4,7 @@ from dataclasses import replace
 from math import isfinite
 
 from algorithms.ti_marl.contracts.enums import HealthState
+from algorithms.ti_marl.contracts.models import ObservationPart
 
 SITE_FIELDS = (
     "electricity_pricing",
@@ -40,6 +41,13 @@ EV_FIELDS = (
     "connected_ev_battery_capacity_kwh",
     "hours_until_departure",
 )
+
+
+def charger_capability_values(group):
+    return {
+        "rated_charge_kw": group.max_charge_power_kw,
+        **{f"phase_{phase}_share": share for phase, share in group.phase_weights},
+    }
 
 
 def visible_meter(part):
@@ -84,15 +92,33 @@ def charging_policy_view(snapshot):
         and part.values[0] > 0.5
     }
 
+    derived_fields = {"rated_charge_kw", "phase_L1_share", "phase_L2_share", "phase_L3_share"}
+
     def visible(part):
         if part.sensor_id == "self" or part.scope == "community":
             return part.observation_id in SITE_FIELDS
         key = part.owner_agent_id, part.sensor_id
         return key in charger_modules and (
-            part.observation_id in CHARGER_FIELDS
+            (part.observation_id in CHARGER_FIELDS and part.observation_id not in derived_fields)
             or (key in connected and part.observation_id in EV_FIELDS)
         )
 
+    sensor_types = {
+        (part.owner_agent_id, part.sensor_id): part.sensor_type
+        for part in snapshot.observation_parts
+    }
+    wiring = tuple(
+        ObservationPart(
+            part_id=f"{group.group_id}:{name}", owner_agent_id=group.owner_agent_id,
+            source_entity_id=group.adapter_target_entity_id or group.module_id,
+            semantic_type="ev_capability", feature_names=(name,), values=(value,),
+            health=HealthState.HEALTHY, sensor_id=group.module_id,
+            sensor_type=sensor_types.get((group.owner_agent_id, group.module_id), "bidirectional_ev_charger"),
+            channel_id="capability", observation_id=name,
+            unit="kW" if name == "rated_charge_kw" else "fraction",
+        )
+        for group in chargers for name, value in charger_capability_values(group).items()
+    )
     return replace(
         snapshot,
         action_groups=tuple(
@@ -101,7 +127,7 @@ def charging_policy_view(snapshot):
         ),
         agent_metadata=(),
         **({"outlooks": visible_outlooks(snapshot)} if hasattr(snapshot, "outlooks") else {}),
-        observation_parts=tuple(
+        observation_parts=wiring + tuple(
             visible_meter(part)
             for part in snapshot.observation_parts
             if part.policy_input and len(part.values) == 1 and visible(part)

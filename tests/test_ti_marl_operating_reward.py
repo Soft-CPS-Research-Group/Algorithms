@@ -82,6 +82,33 @@ def test_native_request_measures_passive_exceedance_with_unbound_neutral_slots()
     assert measure_requested_exceedance(env, snapshot, ("A",), (("unknown",),), [[1]]) is None
 
 
+def test_native_request_counts_charging_intent_before_equipment_deadband():
+    from types import SimpleNamespace
+
+    from algorithms.runtime.action_audit import measure_requested_exceedance
+
+    building = SimpleNamespace(
+        name="A", electrical_service_enabled=True, deferrable_appliances=[],
+        _electrical_service_limits={"total": {"import_kw": 3.5}},
+        _charger_lookup={"charger_1": SimpleNamespace(max_charging_power=10.0)},
+        _charger_phase_map={"charger_1": "L1"},
+        _ops_service=SimpleNamespace(
+            _estimate_non_controllable_base_power=lambda: (3.0, {"L1": 3.0}),
+            _charger_requested_power_kw=lambda charger, action: 0.0,
+            _split_power_by_connection=lambda power, phase: {phase: power},
+        ),
+    )
+    group = SimpleNamespace(
+        adapter_target_entity_id="A/charger_1", module_id="charger_1",
+        group_id="A:charger_1", group_type="ev_session", enabled=True,
+    )
+    env = SimpleNamespace(seconds_per_time_step=900, buildings=[building])
+    snapshot = SimpleNamespace(groups_for=lambda site: (group,))
+    assert measure_requested_exceedance(
+        env, snapshot, ("A",), (("electric_vehicle_storage_charger_1",),), [[0.1]],
+    ) == pytest.approx(0.125)
+
+
 def test_artificial_calendar_cut_does_not_charge_terminal_storage(monkeypatch):
     from types import SimpleNamespace
 
