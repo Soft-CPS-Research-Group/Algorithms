@@ -176,6 +176,11 @@ def _visible_outlook(curve):
         quality=tuple(tuple(code for _, code in row) for row in padded),
         policy_values=None,
         policy_quality=None,
+        # The matched panels use the same timing fields as PASPO and GNN-DT.
+        delivery_timings=(),
+        delivery_source_ids=(),
+        physical_min_kw=(),
+        physical_max_kw=(),
     )
 
 

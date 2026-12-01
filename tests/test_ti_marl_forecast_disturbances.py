@@ -15,9 +15,19 @@ from algorithms.ti_marl.compiler import TypedInterfaceCompiler
 from algorithms.ti_marl.contracts.enums import HealthState, QualityState
 from algorithms.ti_marl.operational import OperatingControl
 from algorithms.ti_marl.policy.forecast_encoder import ForecastEncoder
-from algorithms.ti_marl.runtime.forecasts import ESTIMATED, HORIZON, MISSING, ForecastInputs, IssuedForecastArchive
-from tests.ti_marl_fixtures import entity_payload, entity_specs, typed_interface_payload, write_typed_interfaces
-
+from algorithms.ti_marl.runtime.forecasts import (
+    ESTIMATED,
+    HORIZON,
+    MISSING,
+    ForecastInputs,
+    IssuedForecastArchive,
+)
+from tests.ti_marl_fixtures import (
+    entity_payload,
+    entity_specs,
+    typed_interface_payload,
+    write_typed_interfaces,
+)
 
 SITES = ("Building_1", "Building_2")
 PV_POINT = "forecast_pv_next_1h_kw"
@@ -125,7 +135,7 @@ def scenario(tmp_path, events, records, *, enabled=True, causal=True, causes=Non
 
 def test_archived_and_native_fallback_bias_reaches_the_policy_once(tmp_path):
     archive_rows = [
-        record(SITES[0]), record(SITES[1]),
+        record(SITES[0], pv_hole=8), record(SITES[1]),
         record(SITES[0], step=13, receipt=14, pv=21.0, pv_hole=5),
     ]
     at, archive, _ = scenario(tmp_path, [event("bias", value=2.0, end=14)], archive_rows)
@@ -282,3 +292,41 @@ def test_building_price_event_applies_to_its_archived_tariff_only(tmp_path):
     )
     _, frame = at(12)
     assert [curve.policy_values[0][4] for curve in frame.outlooks] == pytest.approx([0.225, 0.2])
+
+
+def test_future_issue_preserves_current_published_tariff_and_disturbs_it_once(tmp_path):
+    base = [{**record(site), "published_price": [True] * HORIZON} for site in SITES]
+    future = {
+        **record(SITES[0], step=12), "valid_from_seconds": (12 + 48) * 900,
+        "price_eur_per_kwh": [0.35] * HORIZON, "interval_seconds": 3600, "published_price": [True] * HORIZON,
+        "non_shiftable_kw": [None] * HORIZON,
+    }
+    at, _, _ = scenario(
+        tmp_path, [event("bias", target_type="district", target_id="*", feature=PRICE_POINT, value=0.025)],
+        [*base, future],
+    )
+    _, frame = at(12, native_price=0.6)
+    from algorithms.ti_marl.runtime.forecasts import PUBLISHED
+
+    for row in frame.outlooks:
+        assert row.policy_values[0][4] == row.values[0][4] == pytest.approx(0.225)
+        assert row.policy_quality[0][4] == PUBLISHED
+    first, second = frame.outlooks
+    assert (first.policy_values[0][48], second.policy_values[0][48]) == (0.35, 0.2)
+    assert first.policy_values[1][48] == 4.0
+    def timing(channel, slot):
+        return first.delivery_timings[first.delivery_source_ids[channel][slot] - 1]
+    assert timing(0, 4) == timing(1, 48) == (START * 900, START * 900, 900)
+    assert timing(0, 48) == (12 * 900, 12 * 900, 3600)
+
+
+def test_missing_only_issued_slot_withholds_its_source_clocks(tmp_path):
+    single = {**record(SITES[0]), "valid_from_seconds": 16 * 900,
+              "price_eur_per_kwh": [], "non_shiftable_kw": [], "solar_kw": [10.0]}
+    at, _, _ = scenario(tmp_path, [event("missing")], [single])
+    _, frame = at(12)
+    row = frame.outlooks[0]
+    assert row.policy_quality[2][4] == MISSING
+    assert row.received_at_seconds is None and row.issued_at_seconds is None
+    assert row.delivery_timings == ()
+    assert not np.any(row.delivery_source_ids)

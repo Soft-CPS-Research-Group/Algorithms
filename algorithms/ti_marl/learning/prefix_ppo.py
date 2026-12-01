@@ -253,6 +253,8 @@ class PrefixPPO:
         if restore_optimizers:
             self.actor_optimizer.load_state_dict(state["actor_optimizer"])
             self.critic_optimizer.load_state_dict(state["critic_optimizer"])
+            self.actor.forecasts.restore_optimizer_columns(self.actor_optimizer)
+            self.critic.forecasts.restore_optimizer_columns(self.critic_optimizer)
         if restore_rollout:
             self.rollout.load_state_dict(state["rollout"])
         else:

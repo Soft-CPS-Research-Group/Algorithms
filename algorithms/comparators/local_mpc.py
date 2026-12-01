@@ -40,6 +40,7 @@ from algorithms.oracles.total_energy_milp import (
     TotalEnergyProblem,
 )
 from algorithms.ti_marl.runtime.forecasts import IssuedForecastArchive
+from algorithms.ti_marl.runtime.issued_forecasts import JoinedForecast
 
 ObservationRows = list[npt.NDArray[np.float64]]
 EntityIndices = dict[str, tuple[dict[str, int], dict[str, int]]]
@@ -402,7 +403,10 @@ class SiteMPC(MILPPolicy):
         running: RunningCycles = {}
 
         def received(channel: str, current: float, scale: float) -> list[float]:
-            if forecast["interval_seconds"] != 900:
+            if forecast["interval_seconds"] != 900 or (
+                isinstance(forecast, JoinedForecast)
+                and any(period != 900 for _, _, period in forecast.timings)
+            ):
                 raise ValueError("LocalMPC requires forecasts on the 15-minute grid")
             values = [current]
             for t in range(now + 1, end):

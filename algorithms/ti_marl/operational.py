@@ -42,7 +42,8 @@ class OperatingControl:
         self.metered_export_reserve = hyper.get("metered_export_reserve", False)
         archive_path = hyper.get("issued_forecasts_path")
         self._default_archive_path = archive_path
-        self.archive = IssuedForecastArchive(archive_path) if archive_path else None
+        self._recent_archives = {}
+        self.archive = self._episode_archive(archive_path)
         default_reward = "thesis_common_reward_v1" if self.thesis_method else "environment"
         self.reward_profile = hyper.get("operating_reward", default_reward)
         self.reference_sites = hyper.get("reference_sites")
@@ -78,6 +79,22 @@ class OperatingControl:
             ).transition_info
             self.requires_deterministic_transition_observation = True
 
+    def _episode_archive(self, path):
+        if not path:
+            return None
+        key = Path(path).resolve()
+        archive = self._recent_archives.pop(key, None)
+        if archive is None:
+            archive = IssuedForecastArchive(key)
+        else:
+            archive.refresh()
+        # Retain two offset indexes for successive or alternating inputs
+        # without retaining every dataset of a large calendar.
+        if len(self._recent_archives) == 2:
+            del self._recent_archives[next(iter(self._recent_archives))]
+        self._recent_archives[key] = archive
+        return archive
+
     def _initialise_calendar(self, path):
         self.calendar = None
         if self.manager and path and Path(path).is_file() and Path(path).suffix == ".json":
@@ -106,7 +123,7 @@ class OperatingControl:
             self._reference_sites_checked = False
             self.reference_sites = self.config["algorithm"]["hyperparameters"].get("reference_sites")
             path = episode["issued_forecasts_path"] or self._default_archive_path
-            self.archive = IssuedForecastArchive(path) if path else None
+            self.archive = self._episode_archive(path)
             self._initialise_calendar(episode["dataset_path"])
             self.compiler.reset_runtime_state(new_environment=True)
         seconds = float(metadata["seconds_per_time_step"])
@@ -155,15 +172,7 @@ class OperatingControl:
         dataset_step = start + snapshot.time_step
         now = dataset_step * self.forecasts.step_seconds
         meta = payload.get("meta", {})
-        records = self.archive.at(now) if self.archive else {}
-        for site, record in meta.get("ti_marl_forecasts", {}).items():
-            if record.get("site") != site:
-                raise ValueError(f"Forecast delivery does not identify its assigned site {site}")
-            if record["received_at_seconds"] <= now and (
-                site not in records
-                or record["issued_at_seconds"] >= records[site]["issued_at_seconds"]
-            ):
-                records[site] = record
+        records = self.forecasts.live.at(now, self.archive, meta.get("ti_marl_forecasts", {}))
         # The exogenous demand is for t. SoftCPS tags the PV meter with the
         # endogenous time step, usually t-1. Exclude reset-time or untagged PV
         # from residuals: no completed physical interval is certified there.
