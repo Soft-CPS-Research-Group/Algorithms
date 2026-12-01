@@ -201,8 +201,16 @@ def gateway(monkeypatch):
                 rec = state["bundles"].get(path.rsplit("/", 1)[1])
                 return send(200, rec[0]) if rec else send(404, {})
             if path.endswith("/provenance"):
-                job = state["jobs"][path.split("/")[2]]
-                return send(200, {"input": job["input"], "execution": state["verification"]})
+                job_id = path.split("/")[2]
+                job = state["jobs"][job_id]
+                return send(
+                    200,
+                    {
+                        "job_id": state.get("returned_job", job_id),
+                        "input": job["input"],
+                        "execution": state["verification"],
+                    },
+                )
             req = json.loads(raw)
             k = req["idempotency_key"]
             if k in state["keys"]:
@@ -214,6 +222,7 @@ def gateway(monkeypatch):
                 assert req["target_host"] == "union-inesctec"
                 assert "submitted_by" not in req
                 frozen = {
+                    "workspace_id": "lab",
                     "source_bundle_id": source,
                     "source_sha256": source[7:],
                     "image_ref": "repo@sha256:" + "3" * 64,
@@ -310,6 +319,12 @@ def test_cli_submit_retry_replay_and_worker_attestation(checkout, tmp_path, gate
         "image_ref": gateway["jobs"][a]["input"]["image_ref"],
     }
     assert ok(*verify)["verification"] == "confirmed"
+    gateway["returned_job"] = again
+    assert manager.main(verify) == 2
+    del gateway["returned_job"]
+    gateway["jobs"][a]["input"]["workspace_id"] = "another-workspace"
+    assert manager.main(verify) == 2
+    gateway["jobs"][a]["input"]["workspace_id"] = "lab"
     gateway["verification"]["verified_source_sha256"] = "0" * 64
     assert manager.main(verify) == 2
     gateway["unsupported"] = True
@@ -399,3 +414,88 @@ def test_lost_submission_response_reuses_original_key(
     assert manager.main(args) == 0
     assert json.loads(capsys.readouterr().out)["job_id"] == "job-1"
     assert len(gateway["jobs"]) == 1
+
+
+def test_remote_gateway_requires_https(monkeypatch, capsys):
+    monkeypatch.setenv("ENERGAIZE_URL", "http://training.example.invalid")
+    assert manager.main(["source-provenance", "--workspace", "lab", "--job-id", "trial"]) == 2
+    assert "Use HTTPS" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "simulator",
+    [
+        {},
+        {"dataset_name": "core"},
+        {"dataset_path": "/data/datasets/core/schema.json"},
+        {"dataset_name": "core", "dataset_path": None},
+        {"dataset_name": "core", "dataset_path": ""},
+    ],
+)
+def test_incomplete_dataset_rejected_before_upload(simulator, checkout, tmp_path, gateway):
+    archive = tmp_path / "source.zip"
+    bundle.package(checkout, [], archive)
+    payload = tmp_path / "trial.json"
+    payload.write_text(
+        json.dumps(
+            {
+                "target_host": "union-inesctec",
+                "image_tag": "published",
+                "config": {"simulator": simulator},
+            }
+        )
+    )
+    assert (
+        manager.main(
+            [
+                "source-submit",
+                "--workspace",
+                "lab",
+                "--payload",
+                str(payload),
+                "--bundle",
+                str(archive),
+                "--idempotency-key",
+                "dataset-test",
+                "--confirm-submit",
+            ]
+        )
+        == 2
+    )
+    assert gateway["calls"] == []
+
+
+@pytest.mark.parametrize("permitted", [True, False])
+def test_interactive_training_role(monkeypatch, permitted):
+    from types import SimpleNamespace
+    from scripts import training_source_client as client
+
+    monkeypatch.delenv("ENERGAIZE_SESSION", raising=False)
+    monkeypatch.setenv("ENERGAIZE_EMAIL", "operator@example.invalid")
+    monkeypatch.setattr(client.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(client.getpass, "getpass", lambda prompt: "fixture")
+    calls = []
+
+    def identity(session, method, url, **kwargs):
+        assert not session.trust_env
+        route = url.rsplit("/", 1)[-1]
+        calls.append((method, route))
+        if route == "me":
+            return {
+                "role": "prosumer",
+                "roles": ["prosumer", "training_manager"] if permitted else ["prosumer"],
+            }
+        if route == "role":
+            assert kwargs["json"] == {"role": "training_manager"}
+            return {"role": "training_manager"}
+        return {}
+
+    monkeypatch.setattr(client, "request", identity)
+    ctx = client.workspace(SimpleNamespace(gateway="http://127.0.0.1:8080", workspace="lab"))
+    if permitted:
+        with ctx:
+            assert calls == [("POST", "login"), ("GET", "me"), ("POST", "role")]
+    else:
+        with pytest.raises(ValueError, match="no training_manager role"), ctx:
+            pytest.fail("A user without the role must not enter the workspace")
+        assert calls == [("POST", "login"), ("GET", "me")]

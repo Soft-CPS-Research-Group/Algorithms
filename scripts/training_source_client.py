@@ -82,7 +82,10 @@ def check_launch_contract(session, base):
 
 @contextmanager
 def workspace(args):
-    import requests
+    try:
+        import requests
+    except ModuleNotFoundError as exc:
+        raise ValueError("Install the platform client with pip install '.[platform]'") from exc
 
     gateway = (args.gateway or os.getenv("ENERGAIZE_URL", "")).rstrip("/")
     origin = urlsplit(gateway)
@@ -95,8 +98,12 @@ def workspace(args):
         or origin.path
     ):
         raise ValueError("Set ENERGAIZE_URL to the configured gateway origin")
+    if origin.scheme == "http" and origin.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("Use HTTPS for a remote gateway or a loopback tunnel")
     base = f"{gateway}/ai-training-api/api/training/workspaces/{segment(args.workspace)}"
     with requests.Session() as session:
+        if origin.scheme == "http":
+            session.trust_env = False
         cookie = os.getenv("ENERGAIZE_SESSION")
         if cookie:
             session.cookies.set("energaize_session", cookie)
@@ -107,12 +114,22 @@ def workspace(args):
                     "Use the operator session in ENERGAIZE_SESSION, or ENERGAIZE_EMAIL with an interactive password prompt"
                 )
             password = getpass.getpass("AI Training password: ")
+            identity = gateway + "/community-api/api/identity"
             request(
                 session,
                 "POST",
-                gateway + "/community-api/api/identity/login",
+                identity + "/login",
                 json={"email": email, "password": password, "remember": False},
             )
+            account = request(session, "GET", identity + "/me")
+            if account.get("role") != "training_manager":
+                if "training_manager" not in account.get("roles", []):
+                    raise ValueError("This account has no training_manager role")
+                account = request(
+                    session, "POST", identity + "/role", json={"role": "training_manager"}
+                )
+                if account.get("role") != "training_manager":
+                    raise ValueError("Could not activate the training_manager role")
         yield session, base
 
 
@@ -158,16 +175,16 @@ def local_submission(payload):
         if not isinstance(cfg, dict) or not isinstance(cfg.get("simulator"), dict):
             raise ValueError("Expected a prepared inline Algorithms config")
         path = cfg["simulator"].get("dataset_path")
-        if path:
-            name = cfg["simulator"].get("dataset_name")
-            if (
-                not isinstance(name, str)
-                or name in (".", "..", "")
-                or "/" in name
-                or "\\" in name
-                or path != f"/data/datasets/{name}/schema.json"
-            ):
-                raise ValueError("Inline config must reference the registered workspace dataset")
+        name = cfg["simulator"].get("dataset_name")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or name in (".", "..")
+            or "/" in name
+            or "\\" in name
+            or path != f"/data/datasets/{name}/schema.json"
+        ):
+            raise ValueError("Inline config must reference the registered workspace dataset")
     return data
 
 
@@ -227,7 +244,13 @@ def replay(args):
 def provenance(args):
     with workspace(args) as (session, base):
         response = request(session, "GET", base + "/jobs/" + segment(args.job_id) + "/provenance")
-    inputs = response.get("input") or {}
+    inputs = response.get("input")
+    if (
+        response.get("job_id") != args.job_id
+        or not isinstance(inputs, dict)
+        or inputs.get("workspace_id") != args.workspace
+    ):
+        raise ValueError("The provenance belongs to a different job or workspace")
     identifier = source_id(inputs.get("source_bundle_id"))
     sha = identifier[7:]
     image = inputs.get("image_ref")
