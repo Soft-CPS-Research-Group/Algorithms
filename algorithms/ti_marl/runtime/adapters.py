@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import re
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -29,6 +29,7 @@ from algorithms.ti_marl.runtime.contracts import (
     TypedRuntimeFrame,
 )
 from algorithms.ti_marl.runtime.bindings import SimulatorBindingMap
+from algorithms.ti_marl.runtime.forecasts import causal_native_forecast
 
 
 _NATIVE_DERIVED_FORECAST = re.compile(
@@ -141,7 +142,11 @@ class SimulatorAdapter:
             )
         active_agents = technological_agents
         self._validate_runtime_bindings(active_agents, entities)
-        evidence = self._health_evidence(status, timestamp_seconds)
+        disturbances = meta.get("algorithms_forecast_disturbances", {})
+        hidden_forecast_events = {
+            event["event_id"] for event in disturbances.get("events", ()) if event["mode"] != "missing"
+        }
+        evidence = self._health_evidence(status, timestamp_seconds, hidden_forecast_events)
         evidence_by_target: Dict[str, list[TypedHealthEvidence]] = {}
         communication_evidence = []
         for item in evidence:
@@ -192,13 +197,9 @@ class SimulatorAdapter:
 
     def _noncausal_forecasts(self, config):
         config = config if isinstance(config, Mapping) else {}
-        causal_price = config.get("price_source") in {
-            "publication_aware_day_ahead_market_input", "daily_persistence",
-        }
-        causal_power = config.get("load_pv_method") == "daily_persistence"
         return {
             field for field, signal in self._native_forecast_fields.items()
-            if not (causal_price if signal == "price" else causal_power)
+            if not causal_native_forecast(signal, config)
         }
 
     def _validate_runtime_bindings(self, sites, entities):
@@ -510,6 +511,7 @@ class SimulatorAdapter:
         self,
         status: Mapping[str, Any],
         timestamp_seconds: float,
+        hidden_events: Collection[str] = (),
     ) -> Tuple[TypedHealthEvidence, ...]:
         domains = {
             "asset_connections": EventDomain.ASSET_CONNECTION,
@@ -523,6 +525,7 @@ class SimulatorAdapter:
             str(row.get("event_id")): dict(row)
             for row in status.get("active_events", []) or []
             if isinstance(row, Mapping) and row.get("event_id") is not None
+            and str(row["event_id"]) not in hidden_events
         }
         result = []
         consumed_event_ids = set()
@@ -534,6 +537,9 @@ class SimulatorAdapter:
                 target_feature = str(row.get("target_feature") or row.get("relation") or "*")
                 event_ids = tuple(sorted(str(item) for item in row.get("event_ids", []) or []))
                 raw_id = str(row.get("event_id") or (event_ids[0] if event_ids else f"{collection}:{index}"))
+                if raw_id in hidden_events:
+                    continue
+                event_ids = tuple(item for item in event_ids if item not in hidden_events)
                 active = events.get(raw_id, {})
                 consumed_event_ids.update(event_ids)
                 if raw_id in events:

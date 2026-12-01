@@ -21,6 +21,7 @@ class SimulatorAdapter:
 
     def __init__(self, env: Any):
         self.env = env
+        self._forecast_causes = None
 
     def reset(self, **kwargs: Any) -> tuple[Any, Mapping[str, Any]]:
         value = self.env.reset(**kwargs)
@@ -56,10 +57,17 @@ class SimulatorAdapter:
         if not isinstance(observations, Mapping):
             return observations
         meta = observations.get("meta", {})
-        step = meta.get("time_step")
-        if meta.get("spec_version") != "entity_v1" or "endogenous_time_step" not in meta or step is None:
+        if meta.get("spec_version") != "entity_v1":
             return observations
-        buildings = getattr(getattr(self.env, "unwrapped", self.env), "buildings", ())
+        env = getattr(self.env, "unwrapped", self.env)
+        disturbance = self._forecast_disturbances(env, meta)
+        if disturbance is not None:
+            meta = {**meta, "algorithms_forecast_disturbances": disturbance}
+            observations = {**observations, "meta": meta}
+        step = meta.get("time_step")
+        if "endogenous_time_step" not in meta or step is None:
+            return observations
+        buildings = getattr(env, "buildings", ())
         signed_kw = {}
         for building in buildings:
             if not getattr(building, "electrical_service_enabled", False) or getattr(building, "time_step", None) != step:
@@ -83,6 +91,74 @@ class SimulatorAdapter:
             }
         evidence = {"time_step": step, "signed_kw": signed_kw}
         return {**observations, "meta": {**meta, "algorithms_decision_background": evidence}}
+
+    def _forecast_disturbances(self, env, meta):
+        service = getattr(env, "_robustness_service", None)
+        if not getattr(service, "enabled", False) or not service._module_enabled("forecast"):
+            return None
+        step = service._global_time_step()
+        fields = ("event_id", "target_type", "target_id", "target_feature", "mode", "value", "std",
+                  "min_value", "max_value")
+        events = [
+            {key: getattr(event, key) for key in fields}
+            for event in service._active_events(step) if event.module == "forecast"
+        ]
+        if not events:
+            return None
+        if self._forecast_causes is None:
+            self._forecast_causes = self._read_forecast_causes(env, service.events_file)
+        for event in events:
+            event["cause_id"] = self._forecast_causes.get(event["event_id"])
+        tables = env.entity_specs["tables"]
+        districts = tables.get("district", {}).get("ids", ())
+        config = meta.get("forecast_config", {})
+        return {
+            "time_step": step, "seed": service.random_seed,
+            "district_id": str(districts[0]) if districts else "district_0",
+            "price_horizon_steps": config.get("price_horizon_steps", (1, 2, 3)),
+            "building_price_forecast": any(
+                name.startswith(("electricity_pricing_predicted_", "forecast_price_next_"))
+                for name in tables.get("building", {}).get("features", ())
+            ),
+            "native_baselines": self._forecast_baselines(env, meta, tables),
+            "events": events,
+        }
+
+    @staticmethod
+    def _read_forecast_causes(env, events_file):
+        # SoftCPS 2.2 retains the feature events but drops the optional common
+        # cause identifier when parsing the dataset.
+        if not events_file:
+            return {}
+        import pandas as pd
+
+        path = Path(events_file).expanduser()
+        if not path.is_absolute():
+            path = Path(getattr(env, "root_directory", "") or "") / path
+        columns = ["event_id", "cause_id"]
+        if path.suffix.lower() in {".parquet", ".pq"}:
+            table = pd.read_parquet(path)
+        else:
+            table = pd.read_csv(path, keep_default_na=False, usecols=lambda name: name in columns)
+        if "cause_id" not in table:
+            return {}
+        return {
+            str(event).strip(): str(cause).strip()
+            for event, cause in table[columns].itertuples(index=False, name=None)
+            if pd.notna(cause) and str(cause).strip()
+        }
+
+    @staticmethod
+    def _forecast_baselines(env, meta, tables):
+        from algorithms.ti_marl.runtime.forecast_disturbances import native_baselines
+
+        # SoftCPS returns copies of these same-step observation buffers, then
+        # applies events to the copies. Read only the causal forecast columns
+        # needed for replay of the selected outlook.
+        entity_service = getattr(env, "_entity_service", None)
+        if entity_service is None or meta.get("time_step") != getattr(env, "time_step", None):
+            return {}
+        return native_baselines(entity_service, tables, meta.get("forecast_config", {}))
 
     def _with_connected_sessions(self, observations):
         """Attach current SoftCPS session identities for the typed service ledger."""

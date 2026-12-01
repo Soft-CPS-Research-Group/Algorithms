@@ -177,6 +177,7 @@ class ObservationPart:
     normalisation: str = "signed_log1p"
     quality: QualityState = QualityState.NOMINAL
     fault_modes: Tuple[str, ...] = ()
+    source_feature: Optional[str] = None
 
 
 @dataclass(frozen=True)

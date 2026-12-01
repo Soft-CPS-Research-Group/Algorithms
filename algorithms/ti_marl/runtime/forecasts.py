@@ -25,6 +25,12 @@ MISSING, ESTIMATED, PUBLISHED, PERSISTENCE = 0, 1, 2, 3
 _NATIVE_POINT = re.compile(r"forecast_(price|pv)_next_(\d+)(m|h)(?:_kw)?$")
 
 
+def causal_native_forecast(signal, config):
+    if signal == "price":
+        return config.get("price_source") in {"publication_aware_day_ahead_market_input", "daily_persistence"}
+    return config.get("load_pv_method") == "daily_persistence"
+
+
 @dataclass(frozen=True)
 class SiteOutlook:
     site: str
@@ -166,6 +172,8 @@ class ForecastInputs:
     def __init__(
         self, step_seconds: float, *, metered_export_reserve=False, adaptive_reservation_error=None
     ):
+        from algorithms.ti_marl.runtime.forecast_disturbances import ForecastDisturbances
+
         if not math.isfinite(step_seconds) or step_seconds <= 0:
             raise ValueError("step_seconds must be positive")
         self.step_seconds = step_seconds
@@ -184,8 +192,9 @@ class ForecastInputs:
         self.historical_export_feedback = {}
         self.programme_feedback = defaultdict(ProgrammeMeterEnvelope)
         self.last_timestamp = None
+        self.disturbances = ForecastDisturbances()
 
-    def _causal_points(self, site, obs, history, block, now, new_instant):
+    def _causal_points(self, site, obs, origins, history, block, now, new_instant):
         size = HORIZON + int(now % BLOCK_SECONDS != 0)
         current_bin = history.setdefault(block, {})
         load = obs.get("non_shiftable_load")
@@ -206,22 +215,27 @@ class ForecastInputs:
             if historical and slot < HORIZON:
                 values[1, slot] = historical[0] / historical[1]
                 quality[1, slot] = ESTIMATED
+        native = {}
         for name, point in obs.items():
             location = forecast_source_slot(name, now)
             if location is not None and 0 <= location[1] < size:
                 channel, slot = location
                 values[channel, slot] = point
                 quality[channel, slot] = ESTIMATED
-        return values, quality
+                native[channel, slot] = origins[name]
+        return values, quality, native
 
     def snapshot(
-        self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0
+        self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0,
+        forecast_disturbances=None,
     ) -> OperatingSnapshot:
         block = math.floor(now / BLOCK_SECONDS)
         if self.last_timestamp is not None and now < self.last_timestamp:
             raise ValueError("Forecast clock went backwards within an episode")
         new_instant = now != self.last_timestamp
         self.last_timestamp = now
+        disturbances = forecast_disturbances or {}
+        self.disturbances.begin(disturbances)
         # A sub-quarter-hour decision sees two partial delivery blocks at the
         # edges of its rolling day. Keep both of them for the physical solver.
         for history in (self.history, self.policy_history):
@@ -231,24 +245,30 @@ class ForecastInputs:
         for site in base.agent_ids:
             sources = forecast_source_parts(base, site, policy_only=False)
             observed, admitted = {}, {}
+            origins = {}
             for part in sources:
                 if part.valid and len(part.values) == 1 and math.isfinite(part.values[0]):
                     observed[part.observation_id] = float(part.values[0])
+                    origin = (
+                        "district" if part.scope == "community" else "building",
+                        part.source_entity_id, part.source_feature or part.observation_id,
+                    )
+                    origins[part.observation_id] = origin
                     if part.policy_input:
                         admitted[part.observation_id] = float(part.values[0])
-            values, quality = self._causal_points(
-                site, observed, self.history, block, now, new_instant,
+            values, quality, native = self._causal_points(
+                site, observed, origins, self.history, block, now, new_instant,
             )
-            policy_values, policy_quality = self._causal_points(
-                site, admitted, self.policy_history, block, now, new_instant,
+            policy_values, policy_quality, policy_native = self._causal_points(
+                site, admitted, origins, self.policy_history, block, now, new_instant,
             )
             record = issued.get(site)
             issue = receipt = error = None
             if record is not None:
                 if record.get("site", site) != site:
                     raise ValueError(f"Forecast delivery for {site} identifies a different site")
-                self._overlay(record, now, block, values, quality)
-                self._overlay(record, now, block, policy_values, policy_quality)
+                self._overlay(record, now, block, values, quality, native)
+                self._overlay(record, now, block, policy_values, policy_quality, policy_native)
                 if float(record["received_at_seconds"]) <= now:
                     issue = float(record["issued_at_seconds"])
                     receipt = float(record["received_at_seconds"])
@@ -262,6 +282,14 @@ class ForecastInputs:
                             and stop <= issue
                         ):
                             raise ValueError("Invalid or non-causal reservation calibration")
+            if disturbances:
+                self.disturbances.apply(
+                    disturbances, site, now, self.step_seconds, (values, quality), native, policy=False,
+                )
+                self.disturbances.apply(
+                    disturbances, site, now, self.step_seconds, (policy_values, policy_quality),
+                    policy_native, policy=True,
+                )
             if error_kw is not None:
                 if self.export_feedback is not None and error is not None:
                     error = tuple(max(error_kw, e) for e in error)
@@ -305,6 +333,7 @@ class ForecastInputs:
             if self.export_feedback is not None and now == block * BLOCK_SECONDS:
                 paired = self.export_feedback[site]
                 eligible = self._paired_slots(record, now, paired.LEADS)
+                eligible &= (quality[1, paired.LEADS] != MISSING) & (quality[2, paired.LEADS] != MISSING)
                 if (
                     record is not None
                     and "programme_meter_envelope" in record
@@ -407,7 +436,7 @@ class ForecastInputs:
         )
 
     @staticmethod
-    def _overlay(record, now, block, values, quality):
+    def _overlay(record, now, block, values, quality, native):
         """Times are in seconds on the episode's declared physical clock."""
         if not isinstance(record, Mapping):
             raise ValueError("Expected a forecast record for each supplied site")
@@ -440,6 +469,7 @@ class ForecastInputs:
                 if not math.isfinite(number) or (channel and number < 0):
                     raise ValueError(f"Invalid forecast for {key}")
                 values[channel, slot] = number
+                native.pop((channel, slot), None)
                 firm = channel == 0 and index < len(published) and published[index] is True
                 quality[channel, slot] = PUBLISHED if firm else ESTIMATED
 
@@ -571,6 +601,9 @@ def reservation_envelopes(snapshot, registry, error_kw):
         for load, pv, lq, pq in zip(
             curve.values[1], curve.values[2], curve.quality[1], curve.quality[2]
         ):
+            # A corrupted forecast may be negative. It cannot certify negative
+            # passive demand or PV when calculating electrical headroom.
+            load, pv = max(0.0, load), max(0.0, pv)
             # Flat extrapolations are useful policy inputs but cannot silently
             # become a calibrated lower bound on demand or future solar.
             load_calibrated = margin is not None and lq not in (MISSING, PERSISTENCE)

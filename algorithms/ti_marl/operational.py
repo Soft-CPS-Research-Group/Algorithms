@@ -149,9 +149,11 @@ class OperatingControl:
         if isinstance(snapshot, OperatingSnapshot):
             return snapshot
         start = (info or {}).get("episode_start_time_step", 0)
-        now = (start + snapshot.time_step) * self.forecasts.step_seconds
+        dataset_step = start + snapshot.time_step
+        now = dataset_step * self.forecasts.step_seconds
+        meta = payload.get("meta", {})
         records = self.archive.at(now) if self.archive else {}
-        for site, record in payload.get("meta", {}).get("ti_marl_forecasts", {}).items():
+        for site, record in meta.get("ti_marl_forecasts", {}).items():
             if record.get("site") != site:
                 raise ValueError(f"Forecast delivery does not identify its assigned site {site}")
             if record["received_at_seconds"] <= now and (
@@ -162,13 +164,16 @@ class OperatingControl:
         # The exogenous demand is for t. SoftCPS tags the PV meter with the
         # endogenous time step, usually t-1. Exclude reset-time or untagged PV
         # from residuals: no completed physical interval is certified there.
-        meta = payload.get("meta", {})
         decision_step, metered_step = meta.get("time_step"), meta.get("endogenous_time_step")
+        forecast_disturbances = meta.get("algorithms_forecast_disturbances")
+        if forecast_disturbances is not None and forecast_disturbances.get("time_step") != dataset_step:
+            raise ValueError("Forecast disturbances do not match the dataset step")
         pv_lag_steps = None
         if decision_step is not None and metered_step is not None and decision_step > 0:
             pv_lag_steps = decision_step - metered_step
         enriched = self.forecasts.snapshot(
-            snapshot, records, now, error_kw=self.reservation_error, pv_lag_steps=pv_lag_steps
+            snapshot, records, now, error_kw=self.reservation_error, pv_lag_steps=pv_lag_steps,
+            forecast_disturbances=forecast_disturbances,
         )
         bounds = reservation_envelopes(
             enriched, self.compiler.interface_registry, self.reservation_error

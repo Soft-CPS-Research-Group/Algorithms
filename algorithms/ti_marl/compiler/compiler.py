@@ -662,6 +662,7 @@ class TypedInterfaceCompiler:
                     normalisation=definition.normalisation,
                     quality=quality,
                     fault_modes=tuple(sorted(modes)),
+                    source_feature=sample.source_feature if sample is not None else None,
                 )
             )
         return tuple(sorted(parts, key=lambda item: item.part_id)), path_health
