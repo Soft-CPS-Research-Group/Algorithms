@@ -31,13 +31,14 @@ from tests.ti_marl_fixtures import entity_payload, entity_specs, write_typed_int
         "mappo-lagrangian",
         "gnn-dt",
         "gnn-dt-mid-episode",
+        "local-rbc-mid-episode",
+        "mappo-lagrangian-mid-episode",
         "paspo",
     ],
 )
 def test_entity_delivery_round_trip(tmp_path, recipe):
-    mid_episode = recipe == "gnn-dt-mid-episode"
-    if mid_episode:
-        recipe = "gnn-dt"
+    mid_episode = recipe.endswith("-mid-episode")
+    recipe = recipe.removesuffix("-mid-episode")
     ev_controller = recipe in ("paspo", "gnn-dt")
     sites = ["Building_1" if ev_controller else "Building_2"]
     if recipe in ("mat", "community-rbc", "local-rbc"):
@@ -119,6 +120,17 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
     unit = import_symbol(spec.implementation)(cfg)
     if recipe == "gnn-dt":
         unit.ready, unit.return_range = True, (0.0, 2.0)
+        if mid_episode:
+            import torch
+
+            # Give the fixture a reproducible sensitivity to the last load forecast slot.
+            with torch.no_grad():
+                for linear in (*unit.network.states, unit.network.output):
+                    linear.weight.zero_()
+                    linear.bias.zero_()
+                unit.network.states[0].weight[0, -576 + (96 + 95) * 2] = 1.0
+                unit.network.states[1].weight[0, 0] = 1.0
+                unit.network.output.bias[0] = 4.0
     unit.agent_name, unit.capabilities = name, spec.capabilities
     labels = ["electrical_storage"]
     specs = entity_specs(sites)
@@ -144,13 +156,22 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
     unit.on_episode_start(episode=0, training=False)
     begin_capture(unit, cfg)
     frames, outputs = [], []
+    previous_payload = None
     for step in range(3 if mid_episode else 2):
         if mid_episode and step == 1:
             begin_capture(unit, cfg)
+            if recipe == "local-rbc":
+                unit.compiler._mismatch_counts = {(site, "battery_1"): 1 for site in sites}
+                unit.rule._last_passive_kw = {site: float(i + 1) for i, site in enumerate(sites)}
             frames.clear()
             outputs.clear()
         set_capture_step(unit, step)
         payload = entity_payload(sites, time_step=step)
+        if mid_episode:
+            load_column = specs["tables"]["building"]["features"].index("non_shiftable_load")
+            payload["tables"]["building"][:, load_column] = [
+                1.0 + 2 * step + i for i in range(len(sites))
+            ]
         payload["tables"]["storage"] = np.column_stack(
             (payload["tables"]["storage"], [10.0] * len(sites), [0.0] * len(sites))
         )
@@ -179,7 +200,12 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
             for node, (_, rating) in keys.items():
                 assert graph.actions[node].item() == pytest.approx(2.1 / rating)
         rows = [[12.0, 0.2 + step + i / 10] for i in range(len(sites))]
+        if mid_episode and step == 1 and recipe == "mappo-lagrangian":
+            unit.set_entity_transition_context(
+                observation_payload=previous_payload, next_observation_payload=payload, info={}
+            )
         unit.set_entity_observation_context(observation_payload=payload, info={})
+        previous_payload = payload
         outputs.append(decide(unit, rows, True)[-1])
         if recipe == "gnn-dt":
             assert unit.current[sites[0]][1], "the network must control an active EV"
@@ -247,6 +273,33 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
         assert execution["site_verification"]["samples"] == len(frames)
         assert not (delivery / "interfaces" / (sites[0] + ".yaml")).exists()
         assert "community_net_power_kw" not in execution["entity_tables"]["district"]["features"]
+    if mid_episode:
+        from algorithms.export.entity_delivery import EntityDelivery
+        from algorithms.ti_marl.runtime.forecasts import ESTIMATED
+
+        loaded = EntityDelivery(delivery)
+        assert set(loaded.policy.unit.forecasts.history[0]) == set(loaded.policy.names)
+        if recipe == "local-rbc":
+            assert loaded.policy.unit.compiler.checkpoint_state()["mismatch_counts"] == {
+                (sites[-1], "battery_1"): 1
+            }
+            assert loaded.policy.unit.rule._last_passive_kw == {sites[-1]: float(len(sites))}
+        if hasattr(unit.settings, "reference_sites"):
+            assert loaded.policy.unit.initial_population == unit.initial_population
+        first_commands = loaded.predict(frames[0])
+        curve = loaded.policy.unit.snapshot.outlooks[-1]
+        previous_kw = 4.0 * len(sites)
+        assert curve.quality[1][95] == ESTIMATED
+        assert curve.values[1][95] == previous_kw
+        assert curve.values[1][0] == previous_kw + 8.0
+        if recipe == "gnn-dt":
+            graph = loaded.policy.unit.current[sites[-1]][0]
+            outlook = graph.features[0, -576:].reshape(3, 96, 2)
+            assert outlook[1, 95, 0].item() == pytest.approx(np.arcsinh(previous_kw))
+            without_load_history = EntityDelivery(delivery)
+            without_load_history.policy.unit.forecasts.history.clear()
+            cold_commands = without_load_history.predict(frames[0])
+            assert first_commands[0]["value"] != pytest.approx(cold_commands[0]["value"])
     commands = replay(delivery, frames)
     assert np.allclose([[c["value"] for c in row] for row in commands], outputs)
     if len(sites) > 1 and recipe != "local-rbc":

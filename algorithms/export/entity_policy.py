@@ -165,6 +165,8 @@ def export(unit, directory, native, seed):
         "inventories": encode(inventories),
         "checkpoint": checkpoint,
     }
+    if not mpc:
+        data["context_history"] = unit._export_context_history
     if unit.agent_name == "GNNDT":
         data["gnn_history"] = unit._export_gnn_history
     atomic_json(directory / "entity-policy.json", data)
@@ -229,6 +231,12 @@ class EntityPolicy:
         self.unit.eval()
         self.unit.on_episode_start(episode=0, training=False)
         self.names = attach["metadata"]["building_names"]
+        if "context_history" in data:
+            from algorithms.export.entity_history import restore
+
+            restore(self.unit, data["context_history"], self.names)
+        elif self.initial_step:
+            raise ValueError("Missing causal meter history for a mid-episode export")
         if name == "GNNDT":
             if "gnn_history" in data:
                 self.unit.restore_serving_history(data["gnn_history"], self.names)

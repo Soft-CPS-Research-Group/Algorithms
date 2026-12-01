@@ -103,9 +103,7 @@ class HybridComparator(ComparatorInterface):
 
     def set_entity_transition_context(self, *, observation_payload, next_observation_payload, info):
         self.info = info or {}
-        self.next_snapshot = self._prepare_outlook(
-            self.compiler.compile(next_observation_payload), next_observation_payload, self.info
-        )
+        self.next_snapshot = self._compile_outlook(next_observation_payload, self.info)
 
     def _rank(self, site, kind, key):
         if not self.training_episode:

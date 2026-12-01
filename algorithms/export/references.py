@@ -18,7 +18,7 @@ def set_capture_step(unit, step):
 def begin_capture(unit, config):
     unit._export_reference_limit = int((config.get("bundle") or {}).get("verification_samples", 32))
     unit._export_references = []
-    for key in ("_export_initial_state", "_export_state_error"):
+    for key in ("_export_initial_state", "_export_state_error", "_export_context_history"):
         if hasattr(unit, key):
             delattr(unit, key)
     for name in ("stages", "agents"):

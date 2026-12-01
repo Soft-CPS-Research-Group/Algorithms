@@ -79,7 +79,15 @@ class ComparatorView:
         self.reservation_error = settings.reservation_error_kw
         self.metered_export_reserve = settings.metered_export_reserve
 
-    _prepare_outlook = OperatingControl._prepare_outlook
+    def _compile_outlook(self, payload, info):
+        # A transition can prepare the successor before the decision hook runs.
+        if getattr(self, "_export_references", None) == []:
+            from algorithms.export.entity_history import capture
+
+            self._export_context_history = capture(self)
+        return OperatingControl._prepare_outlook(
+            self, self.compiler.compile(payload), payload, info
+        )
 
     def attach_environment(self, *, metadata, action_names, action_space, **kwargs):
         self._attachment = {
@@ -138,8 +146,7 @@ class ComparatorView:
         ):
             self.snapshot = candidate
         else:
-            snapshot = self.compiler.compile(observation_payload)
-            self.snapshot = self._prepare_outlook(snapshot, observation_payload, info)
+            self.snapshot = self._compile_outlook(observation_payload, info)
         if self.initial_population is None:
             population = len(self.snapshot.agent_ids)
             expected = getattr(self.settings, "reference_sites", None)

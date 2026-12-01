@@ -71,7 +71,7 @@ def site_rows(kind, ids, site):
     return [i for i, value in enumerate(ids) if value.startswith(site + "/")]
 
 
-def project_policy(package, data, site, index):
+def project_policy(package, data, site, index, reference):
     """Publish only this installation. Roaming vehicles are bound by ID on each decision."""
     attach = decode(data["attachment"])
     original_specs = attach["metadata"]["entity_specs"]
@@ -135,6 +135,30 @@ def project_policy(package, data, site, index):
         if "agents" in bindings:
             bindings["agents"] = select(bindings["agents"], site)
         atomic_json(package / "bindings.json", bindings)
+    if "context_history" in data:
+        history = data["context_history"]
+        history["sites"] = select(history["sites"], site)
+        compiler = decode(history["compiler"])
+        ev_ids = project_frame(reference, original_specs, site)["payload"]["meta"]["local_ev_ids"]
+        local_health = {}
+        for subject, value in compiler["health"].items():
+            _, kind, target, feature = subject.split(":", 3)
+            row = {"target_type": kind, "target_id": target, "target_feature": feature}
+            if scoped_status({"health": [row]}, site, ev_ids)["health"]:
+                local_health[subject] = value
+        history["compiler"] = encode(
+            {
+                "health": local_health,
+                "mismatch_counts": {
+                    k: v for k, v in compiler["mismatch_counts"].items() if k[0] == site
+                },
+                "unconfirmed_outputs": {
+                    k: v
+                    for k, v in compiler["unconfirmed_outputs"].items()
+                    if k.startswith(site + ":")
+                },
+            }
+        )
     data.update(attachment=encode(local_attach), inventories=encode(inventories))
     atomic_json(package / "entity-policy.json", data)
     return local_attach, original_specs, raw_indices

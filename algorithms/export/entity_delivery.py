@@ -70,8 +70,15 @@ def prepare_entity(root, destination, source, building, site, device, equipment,
             shutil.copyfile(confined_path(root, path), target)
 
         data = read_json(package / "entity-policy.json")
+        node = next(n for n in source["execution"]["nodes"] if n["id"] == item["node_id"])
+        samples = read_json(confined_path(root, node["references"]))["samples"]
+        if not samples:
+            raise ValueError("An entity delivery needs final-evaluation references")
+        reference = decode(samples[0]["entity_frame"])
         if local:
-            attach, original_specs, raw_indices = project_policy(package, data, building, index)
+            attach, original_specs, raw_indices = project_policy(
+                package, data, building, index, reference
+            )
         else:
             attach = decode(data["attachment"])
         files = {
@@ -125,11 +132,6 @@ def prepare_entity(root, destination, source, building, site, device, equipment,
             },
         }
         specs = attach["metadata"]["entity_specs"]
-        node = next(n for n in source["execution"]["nodes"] if n["id"] == item["node_id"])
-        samples = read_json(confined_path(root, node["references"]))["samples"]
-        if not samples:
-            raise ValueError("An entity delivery needs final-evaluation references")
-        reference = decode(samples[0]["entity_frame"])
         payload = reference["payload"]
         execution = manifest["execution"]
         execution["entity_relations"] = list(payload["edges"])
