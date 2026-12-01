@@ -14,12 +14,15 @@ import numpy as np
 
 from algorithms.configuration.agents import TIMARLHierarchyConfig, timarl_reward_penalties
 from algorithms.ti_marl.contracts.models import ActionDecision
-from algorithms.ti_marl.learning.community_signal import CommunitySignal
+from algorithms.ti_marl.learning.community_signal import CommunitySignal, CoordinatorContext
 from algorithms.ti_marl.runtime.forecasts import (
     BLOCK_SECONDS,
+    HORIZON,
     ForecastInputs,
     IssuedForecastArchive,
     OperatingSnapshot,
+    SiteOutlook,
+    policy_forecast_series,
     reservation_envelopes,
 )
 
@@ -203,18 +206,34 @@ class OperatingControl:
         snapshot = replace(snapshot, measured_peak_kw=peak.peak if day == peak.day else 0.0)
         visible = self._coordinator_snapshot(snapshot)
         curves = self.manager.curves_for(visible, training)
-        return replace(snapshot, incentives_by_site=curves)
+        return replace(snapshot, incentive=(), incentives_by_site=curves)
 
     def _coordinator_snapshot(self, snapshot):
         sharing = self.forecast_sharing_sites
         sites = tuple(
             site for site in snapshot.agent_ids
-            if (sharing is None or site in sharing)
-            and any(part.scope == "community" and part.valid for part in snapshot.parts_for(site))
+            if any(
+                part.scope == "community" and part.valid and part.policy_input
+                and part.use not in {"trace_only", "excluded"}
+                for part in snapshot.parts_for(site)
+            )
         )
-        return replace(
-            snapshot, agent_ids=sites, outlooks=tuple(row for row in snapshot.outlooks if row.site in sites)
-        )
+        by_site = {row.site: row for row in snapshot.outlooks}
+        empty_values, empty_quality = (0.0,) * HORIZON, (0,) * HORIZON
+        outlooks = []
+        for site in sites:
+            row = by_site.get(site)
+            if row is None:
+                values, quality = (empty_values,) * 3, (empty_quality,) * 3
+            else:
+                values, quality = policy_forecast_series(row)
+                values = tuple(channel[:HORIZON] for channel in values)
+                quality = tuple(channel[:HORIZON] for channel in quality)
+                if sharing is not None and site not in sharing:
+                    values = (values[0], empty_values, empty_values)
+                    quality = (quality[0], empty_quality, empty_quality)
+            outlooks.append(SiteOutlook(site, values, quality))
+        return CoordinatorContext(sites, tuple(outlooks), snapshot.clock_seconds, snapshot.measured_peak_kw)
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
         super().set_entity_observation_context(observation_payload=observation_payload, info=info)

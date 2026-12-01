@@ -10,7 +10,15 @@ import torch
 from torch import nn
 from torch.distributions import Normal
 
-from algorithms.ti_marl.runtime.forecasts import BLOCK_SECONDS, HORIZON, policy_forecast_series
+from algorithms.ti_marl.runtime.forecasts import BLOCK_SECONDS, HORIZON, SiteOutlook, policy_forecast_series
+
+
+@dataclass(frozen=True)
+class CoordinatorContext:
+    agent_ids: tuple[str, ...]
+    outlooks: tuple[SiteOutlook, ...]
+    clock_seconds: float
+    measured_peak_kw: float | None
 
 
 class ImportPeak:
@@ -179,7 +187,7 @@ class CommunitySignal(nn.Module):
             return dict.fromkeys(sites, self.curve_for(snapshot, training))
         block = math.floor(snapshot.clock_seconds / BLOCK_SECONDS)
         if block == self.block:
-            return self.site_curves
+            return {site: self.site_curves[site] for site in sites if site in self.site_curves}
         shape = (len(sites), HORIZON) if self.per_site else (HORIZON,)
         if self.phase == "local" and training:
             raw = self.rng.normal(size=shape)

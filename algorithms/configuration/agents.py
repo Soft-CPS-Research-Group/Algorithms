@@ -1285,7 +1285,10 @@ class TIMARLHierarchyConfig(BaseModel):
     peak_weight_per_kw: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     learning_rate: float = Field(default=3.0e-4, gt=0, allow_inf_nan=False)
     curve_knots: int = Field(default=8, ge=2, le=96)
-    forecast_sharing_sites: Optional[List[str]] = None
+    forecast_sharing_sites: Optional[List[str]] = Field(
+        default=None,
+        description="Sites that may share demand and PV forecasts with the community coordinator.",
+    )
     ppo_epochs: int = Field(default=4, ge=1)
     clip_eps: float = Field(default=0.2, gt=0, lt=1)
 

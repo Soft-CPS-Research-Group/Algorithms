@@ -168,7 +168,8 @@ def test_per_site_coordinator_keeps_site_identity_and_replays_its_distribution(t
 
 def test_coordinator_receives_only_forecasts_from_permitted_live_links(tmp_path):
     _, base = compile_snapshot(tmp_path, buildings=("Building_1", "Building_2"))
-    frame = ForecastInputs(900).snapshot(base, {}, 0)
+    forecast = {site: issued(site, received_at_seconds=0, solar_kw=[7.0] * HORIZON) for site in base.agent_ids}
+    frame = ForecastInputs(900).snapshot(base, forecast, 0)
     first, second = frame.agent_ids
     community_parts = tuple(
         replace(part, valid=part.owner_agent_id == first) if part.scope == "community" else part
@@ -180,9 +181,49 @@ def test_coordinator_receives_only_forecasts_from_permitted_live_links(tmp_path)
     visible = controller._coordinator_snapshot(frame)
     assert visible.agent_ids == (first,)
     assert tuple(row.site for row in visible.outlooks) == (first,)
+    assert visible.outlooks[0].values[2][4] == 7.0
     controller.forecast_sharing_sites = [second]
-    assert not controller._coordinator_snapshot(frame).outlooks
+    withheld = controller._coordinator_snapshot(frame)
+    assert withheld.agent_ids == (first,)
+    assert tuple(row.site for row in withheld.outlooks) == (first,)
+    assert not hasattr(withheld, "observation_parts")
+    one = site_forecast_inputs(withheld, (first,)).reshape(1, 6, HORIZON)
+    assert np.count_nonzero(one[:, (1, 2, 4, 5)]) == 0
+    assert np.count_nonzero(one[:, 3]) > 0  # The common tariff remains available.
+    assert frame.outlooks[0].policy_values[2][4] == 7.0  # The local actor keeps its own outlook.
     assert len(frame.outlooks) == 2
+    diagnostics_only = replace(frame, observation_parts=tuple(
+        replace(part, valid=True, use="trace_only") if part.scope == "community" else part
+        for part in frame.observation_parts
+    ))
+    assert controller._coordinator_snapshot(diagnostics_only).agent_ids == ()
+
+
+@pytest.mark.parametrize("kind", ["learned_per_site", "learned_common"])
+def test_coordinator_withdraws_held_curves_after_link_loss(tmp_path, kind):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1", "Building_2"))
+    frame = ForecastInputs(900).snapshot(base, {}, 0)
+    first, second = frame.agent_ids
+    config = agent_config(tmp_path / "controller")
+    config["algorithm"]["hyperparameters"].update(
+        method_variant="V5-Choice-Critic",
+        hierarchy={"signal": kind, "forecast_sharing_sites": []},
+    )
+    controller = TIMARL(config)
+    linked = replace(frame, incentive=(0.1,) * HORIZON)
+    first_signal = controller._signal_snapshot(linked, training=True)
+    assert set(first_signal.incentives_by_site) == {first, second}
+    assert len(controller.manager.decisions) == 0
+    disconnected = replace(linked, clock_seconds=60, observation_parts=tuple(
+        replace(part, valid=False) if part.owner_agent_id == second and part.scope == "community" else part
+        for part in linked.observation_parts
+    ))
+    next_signal = controller._signal_snapshot(disconnected, training=True)
+    assert next_signal.incentives_by_site == {first: first_signal.incentives_by_site[first]}
+    assert next_signal.incentive == ()  # No common signal to fall back to for the disconnected site.
+    assert not controller.manager.decisions
+    returned = controller._signal_snapshot(replace(linked, clock_seconds=900), training=True)
+    assert set(returned.incentives_by_site) == {first, second}
 
 
 def test_coordinator_checkpoint_switch_preserves_the_prepared_site_policy(tmp_path):
