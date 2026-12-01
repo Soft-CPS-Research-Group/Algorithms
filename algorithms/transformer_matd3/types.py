@@ -22,6 +22,7 @@ BuildingLayoutSignature: TypeAlias = Tuple[
     Tuple[SegmentSignature, ...],
     Tuple[str, ...],
     Tuple[TypeWidth, ...],
+    Tuple[Tuple[int, ...], ...],
 ]
 LayoutSignature: TypeAlias = Tuple[BuildingLayoutSignature, ...]
 ArrayTuple: TypeAlias = Tuple[np.ndarray, ...]
@@ -44,6 +45,7 @@ class ReplayTransition:
     behavior_actions: Optional[ArrayTuple] = None
     next_behavior_actions: Optional[ArrayTuple] = None
     cloning_actions: Optional[ArrayTuple] = None
+    bootstrap_discount: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -62,3 +64,4 @@ class ReplayBatch:
     behavior_actions: Optional[ArrayTuple] = None
     next_behavior_actions: Optional[ArrayTuple] = None
     cloning_actions: Optional[ArrayTuple] = None
+    bootstrap_discount: Optional[np.ndarray] = None

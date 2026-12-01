@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import random
 from abc import ABC, abstractmethod
-from collections import deque
-from dataclasses import dataclass, field
-from typing import Any, Deque, Dict, List, NamedTuple, Optional, Tuple
+from dataclasses import dataclass
+from operator import index
+from typing import Any, Dict, List, NamedTuple, Optional
 
-import numpy as np
 import torch
 
 
@@ -174,6 +173,38 @@ class PaddedStorageStrategy(ReplayBufferStrategy):
         }
 
 
+class _ExperienceRing:
+    """Bounded FIFO with constant-time indexing in oldest-to-newest order."""
+
+    def __init__(self, capacity: int) -> None:
+        self.maxlen = index(capacity)
+        if self.maxlen < 0:
+            raise ValueError("capacity must be non-negative")
+        self._rows: List[TransformerExperience] = []
+        self._oldest = 0
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def __getitem__(self, position: int) -> TransformerExperience:
+        position = index(position)
+        size = len(self)
+        if not -size <= position < size:
+            raise IndexError(position)
+        return self._rows[(self._oldest + position) % size]
+
+    def append(self, experience: TransformerExperience) -> None:
+        if len(self._rows) < self.maxlen:
+            self._rows.append(experience)
+        elif self.maxlen:
+            self._rows[self._oldest] = experience
+            self._oldest = (self._oldest + 1) % self.maxlen
+
+    def clear(self) -> None:
+        self._rows.clear()
+        self._oldest = 0
+
+
 class TransformerReplayBuffer:
     """Replay buffer for Transformer-based agents.
 
@@ -192,7 +223,7 @@ class TransformerReplayBuffer:
     ) -> None:
         self.config = config
         self.strategy = strategy or PaddedStorageStrategy()
-        self.buffer: Deque[TransformerExperience] = deque(maxlen=config.capacity)
+        self.buffer = _ExperienceRing(config.capacity)
 
     def push(
         self,
@@ -304,7 +335,8 @@ class TransformerReplayBuffer:
                 f"Not enough samples in buffer: {len(self.buffer)} < {batch_size}"
             )
 
-        experiences = random.sample(list(self.buffer), batch_size)
+        positions = random.sample(range(len(self.buffer)), batch_size)
+        experiences = [self.buffer[position] for position in positions]
         return self.strategy.collate_batch(experiences, self.config, device)
 
     def __len__(self) -> int:

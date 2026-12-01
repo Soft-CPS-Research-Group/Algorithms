@@ -12,6 +12,7 @@ Key features:
 
 from __future__ import annotations
 
+from copy import deepcopy
 import random
 import time
 from pathlib import Path
@@ -32,10 +33,7 @@ from algorithms.utils.transformer_networks import (
     TransformerConfig,
     TransformerCritic,
 )
-from algorithms.utils.transformer_replay_buffer import (
-    TransformerReplayBuffer,
-    TransformerReplayBufferConfig,
-)
+from algorithms.utils.replay_buffer import MultiAgentReplayBuffer
 
 
 class TransformerMADDPG(BaseAgent):
@@ -103,10 +101,18 @@ class TransformerMADDPG(BaseAgent):
             "checkpoint_artifact", "latest_checkpoint.pth"
         )
         self.reset_replay_buffer = checkpoint_cfg.get("reset_replay_buffer", False)
+        replay_setting = checkpoint_cfg.get("restore_replay_buffer")
+        self.restore_replay_buffer = (
+            not self.reset_replay_buffer if replay_setting is None else bool(replay_setting)
+        )
         self.freeze_pretrained_layers = checkpoint_cfg.get(
             "freeze_pretrained_layers", False
         )
         self.fine_tune = checkpoint_cfg.get("fine_tune", False)
+        optimizer_setting = checkpoint_cfg.get("restore_optimizers")
+        self.restore_optimizers = (
+            not self.fine_tune if optimizer_setting is None else bool(optimizer_setting)
+        )
 
         # MLflow logging interval
         try:
@@ -133,11 +139,12 @@ class TransformerMADDPG(BaseAgent):
         self.critic_target: Optional[TransformerCritic] = None
         self.actor_optimizer: Optional[torch.optim.Optimizer] = None
         self.critic_optimizer: Optional[torch.optim.Optimizer] = None
-        self.replay_buffer: Optional[TransformerReplayBuffer] = None
+        self.replay_buffer: Optional[MultiAgentReplayBuffer] = None
 
         # Topology info from environment
         self.observation_names: Optional[List[List[str]]] = None
         self.action_names: Optional[List[List[str]]] = None
+        self.building_names: Optional[List[str]] = None
         self.action_space: Optional[List[Any]] = None
         self.observation_space: Optional[List[Any]] = None
         self.num_agents: int = 0
@@ -165,21 +172,39 @@ class TransformerMADDPG(BaseAgent):
             observation_space: Per-agent observation spaces.
             metadata: Optional additional metadata.
         """
+        dimensions = [int(space.shape[0]) for space in action_space]
+        if not dimensions or len(set(dimensions)) != 1 or dimensions[0] < 1:
+            raise ValueError("TransformerMADDPG requires equal, nonzero action dimensions; use AgentTransformerMATD3 for heterogeneous assets")
+        observation_names = [list(names) for names in observation_names]
+        action_names = [list(names) for names in action_names]
+        if len(dimensions) != len(observation_names) or len(action_names) != len(dimensions):
+            raise ValueError("TransformerMADDPG needs one observation and action layout per building")
+        building_names = (metadata or {}).get("building_names")
+        building_names = list(building_names) if building_names else None
+        if self._initialized:
+            different_members = (
+                building_names is not None
+                and self.building_names is not None
+                and building_names != self.building_names
+            )
+            if (
+                observation_names != self.observation_names
+                or action_names != self.action_names
+                or dimensions[0] != self.action_dimension
+                or different_members
+            ):
+                raise ValueError("TransformerMADDPG requires a fixed building, observation and action order")
+            if self.building_names is None:
+                self.building_names = building_names
+            return
+
+        self.building_names = building_names
         self.observation_names = observation_names
         self.action_names = action_names
         self.action_space = action_space
         self.observation_space = observation_space
         self.num_agents = len(observation_names)
-
-        dimensions = [int(space.shape[0]) for space in action_space]
-        if not dimensions or len(set(dimensions)) != 1 or dimensions[0] < 1:
-            raise ValueError("TransformerMADDPG requires equal, nonzero action dimensions; use AgentTransformerMATD3 for heterogeneous assets")
-
-        # Derive action dimension from first agent's action space
-        if action_space and hasattr(action_space[0], "shape"):
-            self.action_dimension = action_space[0].shape[0]
-        else:
-            self.action_dimension = 1
+        self.action_dimension = dimensions[0]
 
         logger.info(
             "Attaching environment: {} agents, action_dim={}",
@@ -254,27 +279,13 @@ class TransformerMADDPG(BaseAgent):
         """Create replay buffer."""
         cfg = self._buffer_cfg
 
-        # Calculate max_ca and max_sro to fit within max_tokens
-        # Reserve space: max_ca + max_sro + 1 (NFC) <= max_tokens
-        max_tokens = self.transformer_config.max_tokens
-        max_ca = cfg.get("max_ca") or min(self.num_agents * 2, max_tokens // 2)
-        max_sro = cfg.get("max_sro") or max(1, (max_tokens - max_ca - 1) // 2)
-
-        self.replay_buffer = TransformerReplayBuffer(
-            TransformerReplayBufferConfig(
-                capacity=cfg.get("capacity", 100000),
-                batch_size=cfg.get("batch_size", 256),
-                max_ca=max_ca,
-                max_sro=max_sro,
-                d_model=self.transformer_config.d_model,
-                action_dim=self.action_dimension,
-            )
-        )
         self.batch_size = cfg.get("batch_size", 256)
-        logger.debug(
-            "Replay buffer initialized with capacity {}, max_ca={}, max_sro={}",
-            cfg.get("capacity", 100000), max_ca, max_sro
+        self.replay_buffer = MultiAgentReplayBuffer(
+            capacity=cfg.get("capacity", 100000),
+            num_agents=self.num_agents,
+            batch_size=self.batch_size,
         )
+        self.tokenizer_target = deepcopy(self.tokenizer).requires_grad_(False)
 
     def _initialize_optimizers(self) -> None:
         """Create optimizers for actor and critic."""
@@ -361,46 +372,9 @@ class TransformerMADDPG(BaseAgent):
         if not self._initialized:
             return
 
-        done = bool(terminated or truncated)
-
-        # Tokenize current and next observations
-        with torch.no_grad():
-            ca_tokens, sro_tokens, nfc_token, ca_mask, sro_mask = self.tokenizer.tokenize(
-                observations, device=self.device
-            )
-            next_ca_tokens, next_sro_tokens, next_nfc_token, next_ca_mask, next_sro_mask = self.tokenizer.tokenize(
-                next_observations, device=self.device
-            )
-
-            # Convert actions to tensor
-            actions_tensor = torch.tensor(
-                np.array(actions), dtype=torch.float32, device=self.device
-            ).unsqueeze(0)  # [1, N_ca, action_dim]
-
-            # Mean reward across agents for single scalar
-            reward_tensor = torch.tensor(
-                [[np.mean(rewards)]], dtype=torch.float32, device=self.device
-            )
-            done_tensor = torch.tensor(
-                [[float(done)]], dtype=torch.float32, device=self.device
-            )
-
-        # Store experience
-        self.replay_buffer.push(
-            ca_tokens=ca_tokens,
-            sro_tokens=sro_tokens,
-            nfc_token=nfc_token,
-            ca_mask=ca_mask,
-            sro_mask=sro_mask,
-            actions=actions_tensor,
-            rewards=reward_tensor,
-            next_ca_tokens=next_ca_tokens,
-            next_sro_tokens=next_sro_tokens,
-            next_nfc_token=next_nfc_token,
-            next_ca_mask=next_ca_mask,
-            next_sro_mask=next_sro_mask,
-            done=done_tensor,
-        )
+        # Keep the original features so sampled transitions can train the
+        # projections and use the matching target encoder for bootstrapping.
+        self.replay_buffer.push(observations, actions, rewards, next_observations, terminated)
 
         # Check if we should update
         if len(self.replay_buffer) < self.batch_size:
@@ -417,7 +391,15 @@ class TransformerMADDPG(BaseAgent):
 
         # Sample batch and update networks
         update_start = time.time()
-        batch = self.replay_buffer.sample(device=self.device)
+        states, action_rows, reward_rows, successors, dones = self.replay_buffer.sample()
+        names = ("ca_tokens", "sro_tokens", "nfc_token", "ca_mask", "sro_mask")
+        batch = dict(zip(names, self.tokenizer.tokenize_agent_batches(states)))
+        with torch.no_grad():
+            future = self.tokenizer_target.tokenize_agent_batches(successors)
+        batch.update({f"next_{name}": tensor for name, tensor in zip(names, future)})
+        batch["actions"] = torch.stack(action_rows, dim=1).to(self.device)
+        batch["rewards"] = torch.stack(reward_rows).mean(dim=0).to(self.device)
+        batch["dones"] = dones[0].to(self.device)
 
         # Critic update
         critic_loss = self._update_critic(batch)
@@ -429,6 +411,7 @@ class TransformerMADDPG(BaseAgent):
         if update_target_step:
             self._soft_update(self.actor, self.actor_target, self.tau)
             self._soft_update(self.critic, self.critic_target, self.tau)
+            self._soft_update(self.tokenizer, self.tokenizer_target, self.tau)
 
         # Logging
         should_log = global_learning_step % self.mlflow_step_sample_interval == 0
@@ -481,9 +464,9 @@ class TransformerMADDPG(BaseAgent):
 
         # Current Q-value
         q_pred = self.critic(
-            batch["ca_tokens"],
-            batch["sro_tokens"],
-            batch["nfc_token"],
+            batch["ca_tokens"].detach(),
+            batch["sro_tokens"].detach(),
+            batch["nfc_token"].detach(),
             batch["actions"],
             batch["ca_mask"],
             batch["sro_mask"],
@@ -586,6 +569,10 @@ class TransformerMADDPG(BaseAgent):
             "actor_optimizer_state_dict": self.actor_optimizer.state_dict(),
             "critic_optimizer_state_dict": self.critic_optimizer.state_dict(),
             "tokenizer_state_dict": self.tokenizer.state_dict(),
+            "tokenizer_target_state_dict": self.tokenizer_target.state_dict(),
+            "observation_names": self.observation_names,
+            "action_names": self.action_names,
+            "building_names": self.building_names,
             "transformer_config": {
                 "d_model": self.transformer_config.d_model,
                 "nhead": self.transformer_config.nhead,
@@ -598,7 +585,7 @@ class TransformerMADDPG(BaseAgent):
         }
 
         if hasattr(self.replay_buffer, "get_state"):
-            checkpoint["replay_buffer"] = self.replay_buffer.get_state()
+            checkpoint["replay_buffer"] = self.replay_buffer.get_state(tensor_views=True)
 
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
@@ -620,7 +607,18 @@ class TransformerMADDPG(BaseAgent):
         if not checkpoint_file.exists():
             raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
-        checkpoint = torch.load(checkpoint_file, map_location=self.device)
+        checkpoint = torch.load(checkpoint_file, map_location="cpu", weights_only=False)
+        for key in ("observation_names", "action_names"):
+            if key in checkpoint and checkpoint[key] != getattr(self, key):
+                raise ValueError(f"TransformerMADDPG checkpoint has incompatible {key}")
+        if checkpoint.get("building_names") is not None and checkpoint["building_names"] != self.building_names:
+            raise ValueError("TransformerMADDPG checkpoint has incompatible building_names")
+        replay = checkpoint.get("replay_buffer")
+        if replay and "experiences" in replay:
+            training = not self.frozen and self.config.get("job", {}).get("profile") != "evaluate"
+            if replay["experiences"] and training and self.restore_replay_buffer:
+                raise ValueError("Legacy replay stores fixed embeddings; set reset_replay_buffer to train from these weights")
+            replay = None
 
         # Load network states
         self.actor.load_state_dict(checkpoint["actor_state_dict"])
@@ -631,15 +629,18 @@ class TransformerMADDPG(BaseAgent):
         # Load tokenizer
         if "tokenizer_state_dict" in checkpoint:
             self.tokenizer.load_state_dict(checkpoint["tokenizer_state_dict"])
+            self.tokenizer_target.load_state_dict(
+                checkpoint.get("tokenizer_target_state_dict", checkpoint["tokenizer_state_dict"])
+            )
 
         # Load optimizers (unless fine-tuning)
-        if not self.fine_tune:
+        if self.restore_optimizers:
             self.actor_optimizer.load_state_dict(checkpoint["actor_optimizer_state_dict"])
             self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer_state_dict"])
 
         # Load replay buffer
-        if "replay_buffer" in checkpoint and not self.reset_replay_buffer:
-            self.replay_buffer.set_state(checkpoint["replay_buffer"])
+        if replay and self.restore_replay_buffer:
+            self.replay_buffer.set_state(replay)
 
         # Freeze layers if configured
         if self.freeze_pretrained_layers:

@@ -188,6 +188,22 @@ class TestInitialization:
         agent = TransformerMADDPG(base_config)
         assert not agent._initialized
 
+    def test_entity_episode_reset_preserves_policy_and_replay(self, base_config):
+        agent = TransformerMADDPG(base_config)
+        layout = dict(
+            observation_names=make_observation_names(2), action_names=make_action_names(2, 2),
+            action_space=make_mock_action_space(2, 2), observation_space=make_mock_observation_space(2, 9),
+            metadata={"building_names": ["A", "B"]},
+        )
+        agent.attach_environment(**layout)
+        actor, replay = agent.actor, agent.replay_buffer
+        agent.attach_environment(**layout)
+        assert agent.actor is actor and agent.replay_buffer is replay
+        layout["metadata"] = {"building_names": ["B", "A"]}
+        with pytest.raises(ValueError, match="fixed building"):
+            agent.attach_environment(**layout)
+        assert agent.actor is actor and agent.replay_buffer is replay
+
     def test_attach_environment(self, base_config: Dict[str, Any]) -> None:
         """attach_environment should initialize all components."""
         agent = TransformerMADDPG(base_config)
@@ -487,3 +503,20 @@ class TestIntegration:
 
         # Should have accumulated experiences
         assert len(agent_with_env.replay_buffer) == num_steps
+
+
+def test_replay_trains_tokenizer_and_bootstraps_time_limits(base_config):
+    base_config["algorithm"]["replay_buffer"]["batch_size"] = 1
+    agent = TransformerMADDPG(base_config)
+    agent.attach_environment(
+        observation_names=make_observation_names(2), action_names=make_action_names(2, 2),
+        action_space=make_mock_action_space(2, 2), observation_space=make_mock_observation_space(2, 9),
+    )
+    before = [p.detach().clone() for p in agent.tokenizer.parameters()]
+    target_before = [p.detach().clone() for p in agent.tokenizer_target.parameters()]
+    agent.update(make_observations(2, 9), [[0.1, 0.3]] * 2, [1.0, 0.5],
+                 make_observations(2, 9), False, True, update_target_step=False,
+                 global_learning_step=1, update_step=True, initial_exploration_done=True)
+    assert any(not torch.equal(p, old) for p, old in zip(agent.tokenizer.parameters(), before))
+    assert all(torch.equal(p, old) for p, old in zip(agent.tokenizer_target.parameters(), target_before))
+    assert not agent.replay_buffer.sample()[-1].any()

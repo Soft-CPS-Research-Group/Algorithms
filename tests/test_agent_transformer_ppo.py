@@ -831,3 +831,40 @@ def test_synthetic_sample_routes_features_by_table() -> None:
     assert "generation" in feats["pv"]
     assert "state" in feats["charger"]
     assert {"soc", "departure"} <= set(feats["ev"])
+
+
+def test_checkpoint_binds_observation_order_and_migrates_archived_order(tmp_path):
+    import json
+
+    source, _, _, _ = _make_agent(n_buildings=1)
+    path = source.save_checkpoint(str(tmp_path), 1)
+    saved = torch.load(path, weights_only=False)
+    entry = saved["agents"][0]
+    names = entry["observation_names"]
+    entry["observation_names"] = tuple(reversed(names))
+    torch.save(saved, path)
+    with pytest.raises(ValueError, match="ordered observations"):
+        source.load_checkpoint(path)
+    saved["checkpoint_format_version"] = 4
+    del entry["observation_names"], entry["token_layout"]
+    torch.save(saved, path)
+    with pytest.raises(ValueError, match="original per-building feature order"):
+        source.load_checkpoint(path)
+    Path(path + ".observations.json").write_text(json.dumps({entry["building_id"]: names}))
+    source.load_checkpoint(path)
+    entry["building_id"] = "other"
+    torch.save(saved, path)
+    with pytest.raises(ValueError, match="building identity"):
+        source.load_checkpoint(path)
+
+
+def test_reordered_buildings_cannot_replace_the_evaluated_policy():
+    agent, names, actions, _ = _make_agent(n_buildings=2)
+    original = list(agent._per_building)
+    agent.on_episode_start(episode=1, training=False)
+    with pytest.raises(ValueError, match="building identity"):
+        agent.attach_environment(
+            observation_names=names, action_names=actions, action_space=[None, None],
+            observation_space=[None, None], metadata={"building_names": ["Building_2", "Building_1"]},
+        )
+    assert all(state is saved for state, saved in zip(agent._per_building, original))

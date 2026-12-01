@@ -228,9 +228,14 @@ order of buildings changes unless the algorithm defines an explicit remapping.
 - Action values are passed back through the adapter without changing building
   or asset row ownership.
 - Compatibility signatures are algorithm-specific. Current BC signatures
-  include ordered segments and CA action names. Current TPPO checkpoint layout
-  signatures use sorted observation names and validate action names and bounds
-  separately.
+  include ordered segments and CA action names. TPPO checkpoints bind building IDs,
+  the ordered observations, token layout, actions and bounds. For TPPO checkpoints
+  written before format 5, provide the original training observation order in
+  `<checkpoint>.observations.json` as a JSON object mapping building IDs to name arrays.
+  MATD3 partitions replay by physical feature positions. Format 6 checkpoints can
+  initialise frozen policies and trainable weights on the matching semantic schema.
+  To train from a populated format 6 checkpoint, set
+  `checkpointing.reset_replay_buffer: true` to discard rows with unknown bindings.
 - Feature-schema changes are not silently adapted.
 - An exported graph must declare its input feature width and layout metadata.
   Layout indices are topology-specific; a deployment target must select a model
