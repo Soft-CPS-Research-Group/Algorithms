@@ -71,6 +71,37 @@ def test_joint_replay_uses_recorded_order_and_physical_density(tmp_path, variant
     assert torch.allclose(values[0], agent.critic(snapshot)["Building_1"])
 
 
+@pytest.mark.parametrize("credit", [1.0, -1.0], ids=["positive", "negative"])
+def test_v5_prefix_credit_moves_probability_of_recorded_choice(tmp_path, monkeypatch, credit):
+    agent, snapshot = storage_site(tmp_path, variant="V5-Choice-Critic")
+    (site,) = snapshot.agent_ids
+    with torch.no_grad():
+        decision = agent.actor(snapshot)
+        assert decision.diagnostics[site]["verified"]
+        trace = decision.traces[site]
+        choice = trace.choices[0]
+        assert choice.stage == "mode" and choice.sampled and choice.mode in choice.allowed
+        index, before, _ = agent.actor.replay(snapshot, decision.traces)[site][0]
+        assert index == 0
+        assert before.item() == pytest.approx(choice.old_log_prob, abs=1e-6)
+
+    def prefix_values(frame, traces):
+        # A trainable common baseline leaves exactly one nonzero prefix difference.
+        baseline = agent.critic.value_head[-1].bias
+        after_choice = (baseline + credit).expand(len(traces[site].choices))
+        return {site: torch.cat((baseline, after_choice))}
+
+    monkeypatch.setattr(agent.critic, "prefix_values", prefix_values)
+    agent.learner.entropy_coeff = 0.0
+    agent.learner.rollout.add(PrefixStep(snapshot, decision.traces, 0.0, {}, {}, True, False, 900.0))
+    metrics = agent.learner.update()
+    assert metrics["sampled_choices"] == sum(c.sampled for c in trace.choices)
+    with torch.no_grad():
+        index, after, _ = agent.actor.replay(snapshot, decision.traces)[site][0]
+    assert index == 0
+    assert credit * (after.item() - before.item()) > 1e-6
+
+
 def test_prefix_train_checkpoint_and_inapplicable_stage(tmp_path):
     agent, snapshot = storage_site(tmp_path)
     with torch.no_grad():
