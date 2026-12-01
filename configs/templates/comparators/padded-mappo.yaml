@@ -1,4 +1,4 @@
-# Development recipe. Set the eligible episode calendar and campaign budget before training or evaluation.
+# Use scripts/prepare_comparator_calendar.py to set the sampled communities and exact training budget.
 schema_version: algorithms.config.v1
 metadata:
   experiment_name: Chapter 7 comparators

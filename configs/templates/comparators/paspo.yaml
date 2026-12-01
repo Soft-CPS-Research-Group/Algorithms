@@ -12,21 +12,21 @@ tracking:
     issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
   mlflow_enabled: false
 simulator:
-  dataset_name: core_30
-  dataset_path: ./datasets/rec_pt_2023_core_30_v2/evaluation/core_30_normal.json
+  dataset_name: pt_sites_v1
+  dataset_path: ./datasets/pt_sites_v1/schema.json
   interface: entity
   topology_mode: static
   central_agent: false
   random_seed: 22
   building_ids:
-  - Member_025
+  - PT-S0335
   reward_function: RewardFunction
   community_market:
     enabled: true
     local_price_ratio_to_grid_import: 0.8
     grid_export_price: 0
-  simulation_start_time_step: 0
-  simulation_end_time_step: 672
+  simulation_start_time_step: 43200
+  simulation_end_time_step: 43872
   episode_time_steps: 673
   export:
     profile: final
@@ -45,16 +45,20 @@ pipeline:
 - algorithm: PASPO
   count: 1
   hyperparameters:
+    archive_sources_path: ./configs/templates/comparators/stage1-preparation-sources.json
     typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
     simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
     issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+    coordinator_condition: neutral
     fixed_modes:
-      Member_025:battery_1: IDLE
-      Member_025:charger_1: IDLE
-      Member_025:charger_2: CHARGE_EV
-      Member_025:charger_3: CHARGE_EV
-      Member_025:charger_4: IDLE
+      PT-S0335:battery_1: IDLE
+      PT-S0335:charger_1: CHARGE_EV
+      PT-S0335:charger_2: CHARGE_EV
+      PT-S0335:deferrable_1: IDLE
     sample_domain_budget_seconds: 60
+    # Example includes 672 BAU preparation intervals plus 672 online transitions.
+    short_budget_transitions: 1344
+    deterministic_statistic: mode
     phase: train
     samples_path: ./datasets/thesis-controller-inputs/paspo-bau-domains.json
 outputs:

@@ -233,6 +233,7 @@ def update_measured_problem(
             "terminal_storage_soc": terminal_storage_soc,
             "terminal_ev_policy": "announced_user_target",
             "measured_state": True,
+            "carried_running_programmes": sorted(running_actions),
             "stationary_model": "measured initial energy, declared physics profile, fixed terminal SOC reserve",
             "numerical_service_margin_kwh": (1e-4 if margin else 0.0),
             "community_observations_used": problem.settlement == "community",

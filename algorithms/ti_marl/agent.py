@@ -112,7 +112,12 @@ class TypedController(BaseAgent):
             algorithm_name="TIMARL",
         )
 
-        self.compiler = TypedInterfaceCompiler(
+        compiler_class = TypedInterfaceCompiler
+        if hyper.get("method_variant") == "v0":
+            from algorithms.comparators.operating_compiler import ComparatorCompiler
+
+            compiler_class = ComparatorCompiler
+        self.compiler = compiler_class(
             contract_version=str(hyper.get("contract_version", "ti_marl_v1")),
             typed_interfaces_dir=str(hyper.get("typed_interfaces_dir", "")),
             interface_polling=bool(hyper.get("interface_polling", False)),
@@ -124,6 +129,7 @@ class TypedController(BaseAgent):
             hyper.get("allow_checkpoint_compiler_migration", False)
         )
         self.method_variant = str(hyper.get("method_variant", "legacy"))
+        self.requires_public_service_contracts = self.method_variant == "v0"
         if self.method_variant not in {"legacy", "v0", "v1", "v1c", "v2"}:
             raise ValueError(f"Unknown TI-MARL method variant {self.method_variant!r}")
         self.thesis_method = self.method_variant != "legacy"
@@ -205,7 +211,10 @@ class TypedController(BaseAgent):
             self.compiler.type_registry,
             d_model=d_model,
             relation_layers=relation_layers,
-            **({"centralised": self.critic_kind == "set"} if self.thesis_method else {}),
+            **(
+                {"centralised": self.critic_kind == "set", "operating_bounds": self.method_variant == "v0"}
+                if self.thesis_method else {}
+            ),
         ).to(self.device)
         self.group_critic = (
             TypedGroupCritic(
@@ -706,7 +715,8 @@ class TypedController(BaseAgent):
         observation_payload: Mapping[str, Any],
         info: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        del info
+        if self.method_variant == "v0":
+            self.compiler.episode_start_time_step = (info or {}).get("episode_start_time_step", 0)
         meta = observation_payload.get("meta", {})
         if not (
             self._current_snapshot is not None
@@ -1425,6 +1435,7 @@ class TypedController(BaseAgent):
                 "actor_group_context": self.actor_group_context_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
+                **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
             },
             "actor": self.actor.state_dict(),
@@ -1494,6 +1505,7 @@ class TypedController(BaseAgent):
             "actor_group_context": self.actor_group_context_kind,
             "policy_credit_assignment": self.policy_credit_assignment,
             **({"method_variant": self.method_variant} if self.thesis_method else {}),
+            **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
             **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
         }
         architecture.setdefault("actor_group_context", "local")
@@ -1575,6 +1587,7 @@ class TypedController(BaseAgent):
                     "critic": self.critic_kind,
                     "policy_credit_assignment": self.policy_credit_assignment,
                     **({"method_variant": self.method_variant} if self.thesis_method else {}),
+                    **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
                     **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
                 },
                 "actor": self.actor.state_dict(),
@@ -1601,6 +1614,7 @@ class TypedController(BaseAgent):
                 "actor_group_context": self.actor_group_context_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
+                **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
                 "behavior_cloning_warm_start": self.behavior_cloning is not None,
                 "typed_interfaces": self.compiler.resolved_typed_interface(),
@@ -1643,6 +1657,7 @@ class TypedController(BaseAgent):
                 "critic": self.critic_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
+                **({"observed_view": "chapter7_v3"} if self.method_variant == "v0" else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
             },
             "compatibility_signature": asdict(self.compiler.compatibility_signature),

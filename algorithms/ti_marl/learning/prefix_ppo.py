@@ -61,6 +61,8 @@ class PrefixPPO:
         self.variant = actor.variant
         self.gamma_reference = float(hyper.get("gamma", 0.99))
         self.timebase = float(hyper.get("discount_timebase_seconds") or 3600.0)
+        self.minibatch_steps = int(hyper.get("minibatch_steps", 32))
+        self.target_kl = hyper.get("target_kl", 0.03) if self.variant == "v0" else None
         self.ppo_epochs = int(hyper.get("ppo_epochs", 4))
         self.clip_eps = float(hyper.get("clip_eps", 0.2))
         self.entropy_coeff = float(hyper.get("entropy_coeff", 0.01))
@@ -80,6 +82,12 @@ class PrefixPPO:
         self.gamma = self.gamma_reference ** (seconds / self.timebase)
         # This branch uses bootstrapped Monte Carlo returns.
         self.gae_lambda = 1.0
+
+    def _minibatches(self, count):
+        if self.variant == "v0":
+            return torch.randperm(count).split(self.minibatch_steps)
+        # Joint TI-MARL variants retain the original chronological full-rollout update.
+        return (torch.arange(count),)
 
     def ready(self):
         return len(self.rollout) >= self.rollout_steps
@@ -103,24 +111,32 @@ class PrefixPPO:
         self.actor.encoder.begin_replay_preparation_cache()
         self.critic.encoder.begin_replay_preparation_cache()
         try:
-            for epoch in range(self.ppo_epochs):
-                self.critic_optimizer.zero_grad(set_to_none=True)
+            for _ in range(self.ppo_epochs):
                 value_loss = 0.0
-                for step, target in zip(steps, targets):
-                    values = self.critic.prefix_values(step.snapshot, step.traces)
-                    terms = [
-                        (v - target[site]).square().mean()
-                        for site, v in values.items()
-                        if not step.traces[site].supervised
-                    ]
-                    if terms:
-                        loss = torch.stack(terms).sum() / site_count
-                        loss.backward()
-                        value_loss += float(loss.detach())
-                torch.nn.utils.clip_grad_norm_(
-                    self.critic.parameters(), self.max_grad_norm, error_if_nonfinite=True
-                )
-                self.critic_optimizer.step()
+                for batch in self._minibatches(len(steps)):
+                    self.critic_optimizer.zero_grad(set_to_none=True)
+                    has_loss = False
+                    for index in batch.tolist():
+                        step, target = steps[index], targets[index]
+                        values = self.critic.prefix_values(step.snapshot, step.traces)
+                        terms = [
+                            (value - target[site]).square().mean()
+                            for site, value in values.items()
+                            if not step.traces[site].supervised
+                        ]
+                        if terms:
+                            loss = torch.stack(terms).sum()
+                            denominator = len(batch) if self.variant == "v0" else site_count
+                            (loss / denominator).backward()
+                            value_loss += float(loss.detach()) / (
+                                len(steps) if self.variant == "v0" else site_count
+                            )
+                            has_loss = True
+                    if has_loss:
+                        torch.nn.utils.clip_grad_norm_(
+                            self.critic.parameters(), self.max_grad_norm, error_if_nonfinite=True
+                        )
+                        self.critic_optimizer.step()
 
             with torch.no_grad():
                 fixed = []
@@ -132,38 +148,37 @@ class PrefixPPO:
                             for site, v in values.items()
                         }
                     )
+            policy_loss, sampled, conditional_kl = 0.0, 0, 0.0
+            stopped = False
             for epoch in range(self.ppo_epochs):
-                self.actor_optimizer.zero_grad(set_to_none=True)
-                policy_loss, sampled = 0.0, 0
-                for step, credits in zip(steps, fixed):
-                    scores = self.actor.replay(step.snapshot, step.traces)
-                    terms = []
-                    for site, choices in scores.items():
-                        for k, log_prob, entropy in choices:
-                            old = step.traces[site].choices[k].old_log_prob
-                            ratio = (log_prob - old).exp()
-                            clipped = ratio.clamp(1 - self.clip_eps, 1 + self.clip_eps)
-                            advantage = credits[site][k]
-                            terms.append(
-                                -torch.minimum(ratio * advantage, clipped * advantage)
-                                - self.entropy_coeff * entropy
-                            )
-                    if terms:
-                        loss = torch.stack(terms).sum() / len(steps)
-                        loss.backward()
-                        policy_loss += float(loss.detach())
-                        sampled += len(terms)
-                if sampled:
+                epoch_loss, epoch_sampled = 0.0, 0
+                for batch in self._minibatches(len(steps)):
+                    self.actor_optimizer.zero_grad(set_to_none=True)
+                    loss, count, conditional_kl = self._actor_minibatch(steps, fixed, batch)
+                    if not count:
+                        continue
+                    if self.target_kl is not None and conditional_kl > self.target_kl:
+                        self.actor_optimizer.zero_grad(set_to_none=True)
+                        stopped = True
+                        break
                     torch.nn.utils.clip_grad_norm_(
                         self.actor.parameters(), self.max_grad_norm, error_if_nonfinite=True
                     )
                     self.actor_optimizer.step()
+                    epoch_loss += loss / len(steps)
+                    epoch_sampled += count
+                if epoch_sampled:
+                    policy_loss, sampled = epoch_loss, epoch_sampled
                 if progress_callback:
                     progress_callback({"phase": "prefix_ppo", "epoch": epoch + 1})
+                if stopped:
+                    break
             metrics = {
                 "actor_loss": policy_loss,
                 "critic_loss": value_loss,
                 "sampled_choices": float(sampled),
+                "conditional_kl": conditional_kl,
+                "kl_stopped": float(stopped),
                 "rollout_steps": float(len(steps)),
                 "return_scale": scale,
             }
@@ -172,6 +187,33 @@ class PrefixPPO:
         finally:
             self.actor.encoder.end_replay_preparation_cache()
             self.critic.encoder.end_replay_preparation_cache()
+
+    def _actor_minibatch(self, steps, fixed, batch):
+        policy_loss, sampled, kl = 0.0, 0, 0.0
+        for index in batch.tolist():
+            step, credits = steps[index], fixed[index]
+            terms, divergences = [], []
+            for site, choices in self.actor.replay(step.snapshot, step.traces).items():
+                for k, log_prob, entropy in choices:
+                    old = step.traces[site].choices[k].old_log_prob
+                    log_ratio = log_prob - old
+                    ratio = log_ratio.exp()
+                    clipped = ratio.clamp(1 - self.clip_eps, 1 + self.clip_eps)
+                    advantage = credits[site][k]
+                    terms.append(
+                        -torch.minimum(ratio * advantage, clipped * advantage)
+                        - self.entropy_coeff * entropy
+                    )
+                    if self.target_kl is not None:
+                        divergences.append(log_ratio.detach().expm1() - log_ratio.detach())
+            if terms:
+                loss = torch.stack(terms).sum()
+                (loss / len(batch)).backward()
+                policy_loss += float(loss.detach())
+                sampled += len(terms)
+                if divergences:
+                    kl += float(torch.stack(divergences).sum())
+        return policy_loss, sampled, kl / sampled if sampled else 0.0
 
     def state_dict(self):
         return {

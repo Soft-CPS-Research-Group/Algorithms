@@ -12,6 +12,15 @@ def episode_plan(config):
         return {"training": 0, "evaluation": 1, "source": "evaluate_profile"}
     if profile == "smoke":
         return {"training": 1, "evaluation": 1, "source": "smoke_profile"}
+    if isinstance(training.get("community_episodes"), list):
+        length = len(training["community_episodes"])
+        if training.get("episodes") is not None and training["episodes"] != length:
+            raise ValueError("training.episodes must match the community_episodes calendar length")
+        return {
+            "training": length,
+            "evaluation": int(evaluation.get("episodes", 1)),
+            "source": "explicit",
+        }
     if training.get("episodes") is not None:
         return {
             "training": int(training["episodes"]),

@@ -19,6 +19,17 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import pandas as pd
 
+from algorithms.comparators.mpc_data import (
+    INTERVAL,
+    admitted_sites,
+    apply_pv_nameplates,
+    calendar_origin,
+)
+from algorithms.oracles.citylearn_total_energy import _dataset_root
+from algorithms.runtime.forecast_publication import disturbed
+from algorithms.runtime.forecast_tariff_points import TariffPoints, tariff_events
+from scripts.received_predictor import import_release, observed_meters, public_vector
+
 if __package__:
     from .ti_marl_weather_pv import HISTORY, SOLAR_LEADS, WEATHER_COLUMNS, WeatherPV
 else:  # Also support invoking this file directly.
@@ -178,6 +189,10 @@ def prepare(
     weather_fit_end: int | None = None,
     passive_export_history: bool = False,
     programme_meter_history: bool = False,
+    history_schema: Path | None = None,
+    frozen_calibration: Path | None = None,
+    published_release: Path | None = None,
+    development_meters: Path | None = None,
 ):
     schema = json.loads(schema_path.read_text())
     if schema["seconds_per_time_step"] != 900:
@@ -185,6 +200,42 @@ def prepare(
     total = int(schema["simulation_end_time_step"]) + 1
     if first < 0 or last < first or last >= total:
         raise ValueError("The requested issue range is outside the dataset")
+    root = _dataset_root(schema_path, schema)
+    if published_release is not None:
+        if any(
+            (
+                calibration_end is not None,
+                meter_fit_end is not None,
+                weather_fit_end is not None,
+                passive_export_history,
+                programme_meter_history,
+                history_schema,
+                frozen_calibration,
+                development_meters,
+            )
+        ):
+            raise ValueError(
+                "Released Predictor deliveries already contain the issued curves and frozen calibration"
+            )
+        return import_release(
+            published_release, output, schema_path, schema, root, "reference", first, last
+        )
+    if disturbed(schema) and development_meters is None:
+        raise ValueError(
+            "Disturbed scenario: supply --published-release or --development-meters with site-received observations"
+        )
+    if development_meters and any(
+        (
+            calibration_end is not None,
+            meter_fit_end is not None,
+            weather_fit_end is not None,
+            passive_export_history,
+            programme_meter_history,
+        )
+    ):
+        raise ValueError(
+            "Observed development meters support previous-day persistence and frozen external calibration"
+        )
     if calibration_end is not None and not 96 < calibration_end <= first:
         raise ValueError("Calibration needs prior-day residuals strictly before the first forecast")
     if meter_fit_end is not None:
@@ -197,26 +248,67 @@ def prepare(
             raise ValueError("Next-quarter fitting requires 23 prior days before the first issue")
         if calibration_end is not None and calibration_end <= weather_fit_end + 1:
             raise ValueError("Next-quarter calibration needs completed observations after fitting")
-    root = (schema_path.parent / schema.get("root_directory", ".")).resolve()
+    if frozen_calibration and calibration_end is not None:
+        raise ValueError("Choose frozen per-site calibration or a local calibration window")
+    origin = calendar_origin(schema, root) if history_schema or frozen_calibration else None
+    prepared = json.loads(frozen_calibration.read_text()) if frozen_calibration else {}
+    historical_end = 0
+    if history_schema:
+        prior = json.loads(history_schema.read_text())
+        if disturbed(prior):
+            raise ValueError(
+                "Disturbed warm-up meters require an already captured Predictor publication"
+            )
+        previous_root = _dataset_root(history_schema, prior)
+        delta = origin - calendar_origin(prior, previous_root)
+        if prior["seconds_per_time_step"] != 900 or delta % INTERVAL or delta < 96 * INTERVAL:
+            raise ValueError(
+                "Archive warm-up needs at least 96 previous intervals on the same UTC grid"
+            )
+        historical_end = delta // INTERVAL
+    previous_meters = {}
     first_prediction = max(weather_fit_end or 0, meter_fit_end or 0)
     sites, tariffs, weather_files = {}, {}, {}
     export_reference = {}
     programme_reference = {}
-    for site, building in schema["buildings"].items():
-        if not building.get("include", True):
-            continue
-        pv = building.get("pv") or {}
-        if pv and pv.get("attributes", {}).get("generation_mode") != "absolute":
-            raise ValueError(f"{site} requires absolute PV generation in kWh per native step")
-        source = pd.read_parquet(
-            root / building["energy_simulation"], columns=["non_shiftable_load", "solar_generation"]
+    district_events = tariff_events(schema, root) if disturbed(schema) else []
+    native_tariffs = {}
+    horizons = (schema.get("derived_forecasts") or {}).get("price_horizon_steps", [4, 24, 96])
+    if horizons != [4, 24, 96]:
+        raise ValueError("The reference tariff feed needs issued prices at 1, 6 and 24 hours")
+    site_models = admitted_sites(schema)
+    if disturbed(schema) and len({b["pricing"] for b in site_models.values()}) != 1:
+        raise ValueError(
+            "Disturbed development requires one shared native district tariff or a received release"
         )
-        # Fit in the precision of the native Core-30 meter readings.
+    for site, building in site_models.items():
+        pv = building.get("pv") or {}
         meter_dtype = float if meter_fit_end is None else np.float32
-        physical = source.iloc[: last + 1].to_numpy(dtype=meter_dtype) * 4  # kWh per quarter -> kW
-        if not pv:
-            physical[:, 1] = 0
-        if not np.isfinite(physical).all() or (physical < 0).any():
+        if development_meters:
+            physical = observed_meters(development_meters, site, 0, last + 1)
+        else:
+            source = pd.read_parquet(
+                root / building["energy_simulation"],
+                columns=["non_shiftable_load", "solar_generation"],
+            )
+            physical = source.iloc[: last + 1].to_numpy(dtype=meter_dtype) * 4
+            apply_pv_nameplates(physical, schema, site, 0)
+        if history_schema:
+            previous_building = prior["buildings"][site]
+            past = pd.read_parquet(
+                previous_root / previous_building["energy_simulation"],
+                columns=["non_shiftable_load", "solar_generation"],
+            )
+            if len(past) < historical_end:
+                raise ValueError(f"{site}: warm-up meters do not reach the scenario origin")
+            previous = (
+                past.iloc[historical_end - 96 : historical_end].to_numpy(dtype=meter_dtype) * 4
+            )
+            apply_pv_nameplates(previous, prior, site, historical_end - 96)
+            if not np.isfinite(previous).all() or (previous < 0).any():
+                raise ValueError(f"Invalid warm-up meters for {site}")
+            previous_meters[site] = previous
+        if not development_meters and (not np.isfinite(physical).all() or (physical < 0).any()):
             raise ValueError(f"Invalid physical profile for {site}")
         if passive_export_history:
             export_reference[site] = historical_passive_export(physical)
@@ -227,9 +319,28 @@ def prepare(
             and not building.get("electrical_storage")
         ):
             programme_reference[site] = programme_meter_limits(physical, calibration_end)
-        tariff_name = building["pricing"]
+        tariff_name = (
+            building["pricing"],
+            prior["buildings"][site]["pricing"] if history_schema else None,
+        )
         if tariff_name not in tariffs:
-            tariffs[tariff_name] = pd.read_parquet(root / tariff_name)
+            current_tariff = pd.read_parquet(root / tariff_name[0])
+            prices = current_tariff
+            if history_schema:
+                earlier = pd.read_parquet(previous_root / tariff_name[1])
+                if len(earlier) < historical_end:
+                    raise ValueError(f"{site}: published tariffs do not reach the scenario origin")
+                prices = pd.concat(
+                    [earlier.iloc[historical_end - 96 : historical_end], current_tariff],
+                    ignore_index=True,
+                )
+            tariffs[tariff_name] = prices
+            if disturbed(schema):
+                before = TariffPoints(prior, prices.iloc[:96], []) if history_schema else None
+                native_tariffs[tariff_name] = (
+                    TariffPoints(schema, current_tariff, district_events),
+                    before,
+                )
         model = MeterForecaster.fit(physical, meter_fit_end) if meter_fit_end is not None else None
         next_values = None
         if weather_fit_end is not None:
@@ -263,37 +374,67 @@ def prepare(
                 residuals = physical[issues + 1] - model.predict(physical, issues, 1)
             # Keep errors separate so load and PV bounds cannot cross zero.
             error = (1.1 * np.abs(residuals).max(axis=0)).tolist()
-        sites[site] = physical, tariff_name, error, model, next_values
+        cutoff = calibration_end * 900 if error is not None else None
+        if frozen_calibration:
+            record = prepared.get(site, {})
+            error = record.get("calibration_error_kw")
+            stamp = (
+                pd.Timestamp(record["calibration_end_utc"])
+                if "calibration_end_utc" in record
+                else None
+            )
+            if (
+                stamp is None
+                or pd.isna(stamp)
+                or stamp.tz is None
+                or stamp > origin + first * INTERVAL
+                or np.shape(error) != (2,)
+                or not np.isfinite(error).all()
+                or min(error) < 0
+            ):
+                raise ValueError(
+                    f"{site}: need two frozen nonnegative margins and a causal calibration_end_utc"
+                )
+            cutoff = (stamp - origin).total_seconds()
+        sites[site] = physical, tariff_name, error, cutoff, model, next_values
     with new_archive(output) as destination:
         for issue in range(first, last + 1):
             targets = issue + np.arange(96)
             # At cold start even the prior-day reading may be unavailable.
             history = np.where(targets >= 96, targets - 96, issue)
             prices = {}
+            prefix = 96 if history_schema else 0
             for name, frame in tariffs.items():
+                if name in native_tariffs:
+                    native, before = native_tariffs[name]
+                    prices[name] = native.development_curve(issue, before)
+                    continue
                 series = []
                 for target in targets:
                     price = None
                     if target == issue:
-                        price = float(frame["electricity_pricing"].iat[issue])
-                    elif target < total:
+                        price = float(frame["electricity_pricing"].iat[prefix + issue])
+                    else:
                         for column, horizon in enumerate((4, 24, 96), start=1):
                             published_step = int(target - horizon)
-                            if 0 <= published_step <= issue:
+                            if -prefix <= published_step <= issue:
                                 price = float(
                                     frame[f"electricity_pricing_predicted_{column}"].iat[
-                                        published_step
+                                        prefix + published_step
                                     ]
                                 )
                                 break
                     series.append(price if price is not None and np.isfinite(price) else None)
                 prices[name] = series
-            for site, (physical, tariff_name, error, model, next_values) in sites.items():
+            for site, (physical, tariff_name, error, cutoff, model, next_values) in sites.items():
                 forecast = (
                     physical[history]
                     if model is None
                     else model.predict(physical, issue, targets - issue)
                 )
+                if history_schema and model is None and issue < 96:
+                    earlier = targets < 96
+                    forecast[earlier] = previous_meters[site][targets[earlier]]
                 if next_values is not None:
                     short = next_values[issue - first_prediction]
                     forecast[1] = short[:2]
@@ -307,8 +448,8 @@ def prepare(
                     "valid_from_seconds": issue * 900,
                     "interval_seconds": 900,
                     "price_eur_per_kwh": prices[tariff_name],
-                    "non_shiftable_kw": forecast[:, 0].tolist(),
-                    "solar_kw": forecast[:, 1].tolist(),
+                    "non_shiftable_kw": public_vector(forecast[:, 0]),
+                    "solar_kw": public_vector(forecast[:, 1]),
                 }
                 if passive_export_history:
                     upper = export_reference[site][issue + 1 : issue + SOLAR_LEADS + 1]
@@ -322,9 +463,7 @@ def prepare(
                         programme_reference[site], calibration_end, issue
                     )
                 if error is not None:
-                    record.update(
-                        calibration_error_kw=error, calibration_end_seconds=calibration_end * 900
-                    )
+                    record.update(calibration_error_kw=error, calibration_end_seconds=cutoff)
                 destination.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
 
 
@@ -360,6 +499,26 @@ if __name__ == "__main__":
         action="store_true",
         help="Include prevalidated passive flow estimates for appliance-only sites.",
     )
+    parser.add_argument(
+        "--history-schema",
+        type=Path,
+        help="Preceding meter and issued-tariff release on the same UTC grid",
+    )
+    parser.add_argument(
+        "--frozen-calibration",
+        type=Path,
+        help="Per-site JSON with calibration_error_kw and timezone-aware calibration_end_utc",
+    )
+    parser.add_argument(
+        "--published-release",
+        type=Path,
+        help="Delivered Predictor JSONL with its supplier's .publication.json manifest",
+    )
+    parser.add_argument(
+        "--development-meters",
+        type=Path,
+        help="Parquet of site-received meter history, including missing readings",
+    )
     options = parser.parse_args()
     prepare(
         options.schema,
@@ -371,4 +530,8 @@ if __name__ == "__main__":
         weather_fit_end=options.weather_fit_end,
         passive_export_history=options.passive_export_history,
         programme_meter_history=options.programme_meter_history,
+        history_schema=options.history_schema,
+        frozen_calibration=options.frozen_calibration,
+        published_release=options.published_release,
+        development_meters=options.development_meters,
     )

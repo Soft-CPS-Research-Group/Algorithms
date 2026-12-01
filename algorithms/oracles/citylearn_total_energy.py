@@ -693,11 +693,16 @@ def build_citylearn_total_energy_problem(
                     default_source=schema_initial_source,
                     episode_start=start,
                 )
-                # A run that remains connected in the final dataset row is
-                # right-censored: ``global_end == len(frame)`` reflects EOF,
-                # not an observed departure.  Do not manufacture a terminal
-                # departure constraint from that row.
-                dataset_right_censored = global_end == len(frame)
+                # EOF alone is not a departure. A known final-row countdown
+                # also identifies the departure at the end of the last interval.
+                dataset_right_censored = False
+                if global_end == len(frame):
+                    from citylearn.internal.kpi import CityLearnKPIService
+
+                    countdown = frame.iloc[-1].get("electric_vehicle_departure_time")
+                    dataset_right_censored = not (
+                        pd.notna(countdown) and 0 <= countdown <= 1 + CityLearnKPIService.EV_DEPARTURE_EPS
+                    )
                 right_truncated = global_end > end or (global_end == end and dataset_right_censored)
                 session_id = (
                     f"{building_id}::{charger_id}::session_{ordinal:04d}::"

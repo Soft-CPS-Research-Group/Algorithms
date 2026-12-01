@@ -171,6 +171,8 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         """
         config = config or {}
         self.simulator = SimulatorAdapter(env)
+        self.community_episode_source = None
+        self.community_episode = None
         self.config = config
         simulator_cfg = config.get("simulator", {})
         interface_mode = (
@@ -482,13 +484,50 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             self.encoders = self.set_encoders()
 
     def _initialize_entity_agent_state(self, env: CityLearnEnv) -> None:
+        self._bind_entity_environment(env, topology_mode=self._entity_topology_mode)
+        initial_observations, _ = self.simulator.reset()
+        self._apply_entity_layout(initial_observations, force_attach=False)
+        # The bootstrap reset discovers metadata without consuming an episode.
+        reset_index = getattr(self.episode_tracker, "reset_episode_index", None)
+        if callable(reset_index):
+            reset_index()
+        self.reset()
+
+    def select_community_episode(self, episode: int, *, training: bool) -> None:
+        current = self.community_episode
+        if current is not None and (current.index, current.training) == (episode, training):
+            return
+        opened = self.community_episode_source.open(episode, training=training)
+        previous = self.simulator
+        self.community_episode = opened
+        self.simulator = opened.adapter
+        try:
+            self._bind_entity_environment(
+                opened.adapter.env, topology_mode=opened.metadata["topology_mode"]
+            )
+            self._configured_render_enabled = bool(getattr(self.env, "render_enabled", False))
+        except BaseException:
+            previous.close_after_error()
+            raise
+        previous.close()
+
+    def _bind_entity_environment(self, env: CityLearnEnv, *, topology_mode: str) -> None:
         self.env = env
+        self._entity_topology_mode = topology_mode
+        self._entity_dynamic_mode = self._entity_topology_mode == "dynamic"
         self.observation_names = []
         self.action_names = []
         self.observation_space = []
         self.action_space = []
         self.episode_time_steps = int(getattr(self.env.unwrapped, "time_steps", 0) or 0)
         self.building_metadata = (self.env.unwrapped.get_metadata() or {}).get("buildings", [])
+        self._entity_topology_version = None
+        self._entity_profile_adapters.clear()
+        self._encoded_observation_cache_key = self._profiled_observation_cache_key = None
+        self._encoded_observation_cache_value = None
+        self._profiled_observation_cache_value = {}
+        self._action_bounds_cache = None
+        self._pending_model_environment_attach = False
 
         Environment.__init__(
             self,
@@ -519,25 +558,6 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             clip=self._entity_encoding_clip,
             encoding_profile=self._entity_encoding_profile,
         )
-
-        initial_observations, _ = self.simulator.reset()
-        self._apply_entity_layout(initial_observations, force_attach=False)
-        # Entity mode needs one real reset to discover the initial payload and
-        # compile its layout.  That reset is bootstrap work, not a configured
-        # training/evaluation episode.  CityLearn advances EpisodeTracker on
-        # every reset, so leaving the index untouched silently shifts explicit
-        # episode windows by one (and changes episode-derived EV randomness).
-        # Restore the tracker before the learning loop to give entity mode the
-        # same episode semantics as the flat wrapper, which does not consume a
-        # reset while it is constructed.
-        reset_episode_index = getattr(
-            getattr(self.env.unwrapped, "episode_tracker", None),
-            "reset_episode_index",
-            None,
-        )
-        if callable(reset_episode_index):
-            reset_episode_index()
-        self.reset()
 
     def _apply_entity_layout(
         self,
@@ -764,6 +784,27 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                 for item in (self.building_metadata or [])
             ],
         }
+        if (self.config.get("experiment_protocol") or {}).get("phase") == "confirmation":
+            from algorithms.runtime.forecast_publication import confirmed_reference_path
+
+            metadata["confirmation_forecasts_path"] = confirmed_reference_path(self.config)
+        from algorithms.runtime.resume import leaves
+
+        if metadata["entity_specs"] is not None and any(
+            getattr(unit, "requires_public_service_contracts", False) for _, unit in leaves(model)
+        ):
+            from algorithms.runtime.simulator import published_service_contracts
+
+            buildings = self.building_metadata or ()
+            if metadata["topology_mode"] == "dynamic":
+                # A commissioning change may update a site's declared connection.
+                buildings = (self.env.unwrapped.get_metadata() or {}).get("buildings", ())
+            metadata["entity_specs"] = {
+                **metadata["entity_specs"],
+                "published_service_contracts": published_service_contracts(buildings),
+            }
+        if getattr(self, "community_episode", None) is not None:
+            metadata["community_episode"] = self.community_episode.metadata
 
         if metadata["topology_mode"] == "dynamic":
             # Only changes already applied by the simulator are observable.
@@ -1068,6 +1109,9 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             "training": bool(training),
             "export_enabled": bool(export_enabled),
         }
+        if getattr(self, "community_episode", None) is not None:
+            record.update(self.community_episode.metadata)
+            record["initial_sites"] = self._resolve_building_names()
         self._episode_execution_history.append(record)
         logger.info(
             "event=episode_window episode={episode} tracker_episode={tracker_episode} "
@@ -1085,6 +1129,23 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         """Run the common loop with this simulator/agent adapter."""
         from algorithms.runtime.loop import run_episodes
 
+        stages = self.config.get("pipeline") or []
+        if (
+            not deterministic
+            and self.config.get("job", {}).get("profile") != "evaluate"
+            and len(stages) == 1
+            and stages[0]["algorithm"] == "MADDPG"
+            and stages[0].get("count", 1) == 1
+            and not stages[0].get("frozen", False)
+        ):
+            from algorithms.runtime.maddpg_collectors import MADDPGCollectors
+
+            count = self.config.get("training", {}).get("simulators", 1)
+            with MADDPGCollectors(self, count) as collectors:
+                self.collector_report = collectors.report
+                return run_episodes(
+                    self, episodes, deterministic, deterministic_finish, collector=collectors
+                )
         return run_episodes(self, episodes, deterministic, deterministic_finish)
 
     def _timed_entity_info(self, info):

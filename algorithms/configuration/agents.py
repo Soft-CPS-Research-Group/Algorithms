@@ -1309,6 +1309,7 @@ class TIMARLHyperparameters(BaseModel):
     value_coeff: float = Field(default=0.5, ge=0)
     max_grad_norm: float = Field(default=0.5, gt=0)
     target_kl: Optional[float] = Field(default=0.03, gt=0)
+    minibatch_steps: int = Field(default=32, ge=1)
     rollout_steps: int = Field(default=256, ge=1)
     normalize_value_targets: bool = True
     value_target_scale_floor: float = Field(default=1.0, gt=0)

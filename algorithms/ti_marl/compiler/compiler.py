@@ -1178,6 +1178,9 @@ class TypedInterfaceCompiler:
             **extra,
         }
 
+    def _constraint_declaration(self, agent_id):
+        return self.interface_registry.for_agent(agent_id).constraints
+
     def _constraints(
         self,
         frame: TypedRuntimeFrame,
@@ -1187,9 +1190,9 @@ class TypedInterfaceCompiler:
     ) -> Tuple[LocalConstraint, ...]:
         constraints = []
         for agent_id in frame.active_agent_ids:
-            interface = self.interface_registry.for_agent(agent_id)
+            declaration = self._constraint_declaration(agent_id)
             member_ids = tuple(group.group_id for group in groups if group.owner_agent_id == agent_id)
-            for constraint_id, declared in interface.constraints.items():
+            for constraint_id, declared in declaration.items():
                 if declared.get("members"):
                     keys = tuple(f"{agent_id}:{member}" for member in declared["members"])
                     active_members = tuple(key for key in keys if key in member_ids)
@@ -1204,7 +1207,7 @@ class TypedInterfaceCompiler:
                             )
                         )
             phase_weights = self._group_phase_weights(
-                parts, agent_id, groups, interface.constraints.get("background_phase_weights")
+                parts, agent_id, groups, declaration.get("background_phase_weights")
             )
             current_charge_power = self._current_direction_power(
                 parts,
@@ -1220,13 +1223,13 @@ class TypedInterfaceCompiler:
             )
             charge_headroom = self._headroom(parts, agent_id, export=False)
             export_headroom = self._headroom(parts, agent_id, export=True)
-            configured_grid = interface.constraints.get("grid_import", {})
+            configured_grid = declaration.get("grid_import", {})
             configured_max = (
                 float(configured_grid.get("max"))
                 if isinstance(configured_grid, Mapping) and configured_grid.get("max") is not None
                 else None
             )
-            configured_export = interface.constraints.get("grid_export", {})
+            configured_export = declaration.get("grid_export", {})
             configured_export_max = (
                 float(configured_export.get("max"))
                 if isinstance(configured_export, Mapping)
@@ -1288,7 +1291,7 @@ class TypedInterfaceCompiler:
                             constraint_id=f"{agent_id}:charging_phase_{phase}_headroom_kw",
                             owner_agent_id=agent_id,
                             constraint_type="charging_phase_headroom_kw",
-                            nameplate_kw=interface.constraints.get("phase_import", {}).get("max", {}).get(phase),
+                            nameplate_kw=declaration.get("phase_import", {}).get("max", {}).get(phase),
                             upper_bound=upper_bound,
                             member_group_ids=tuple(item[0] for item in coefficients),
                             member_group_coefficients=coefficients,
@@ -1314,7 +1317,7 @@ class TypedInterfaceCompiler:
                             constraint_id=f"{agent_id}:export_phase_{phase}_headroom_kw",
                             owner_agent_id=agent_id,
                             constraint_type="export_phase_headroom_kw",
-                            nameplate_kw=interface.constraints.get("phase_export", {}).get("max", {}).get(phase),
+                            nameplate_kw=declaration.get("phase_export", {}).get("max", {}).get(phase),
                             upper_bound=upper_bound,
                             member_group_ids=tuple(item[0] for item in coefficients),
                             member_group_coefficients=coefficients,

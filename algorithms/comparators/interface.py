@@ -5,12 +5,18 @@ from pathlib import Path
 from shutil import copyfile
 
 from algorithms.agents.base_agent import BaseAgent
-from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
+from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.ti_marl.operational import OperatingControl
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
-from algorithms.ti_marl.runtime.forecasts import ForecastInputs, IssuedForecastArchive
+from algorithms.ti_marl.runtime.forecasts import ForecastInputs, attach_issued_forecasts
 from algorithms.ti_marl.runtime.reservation import SiteReservation, group_order_for
-from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor, _profiles
+from algorithms.ti_marl.runtime.reservation_inputs import (
+    Equipment,
+    PowerMode,
+    _parts_by_sensor,
+    _profiles,
+)
+from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
 
 
 def policy_meter_values(snapshot, site):
@@ -37,12 +43,23 @@ class IndividualDomain:
         obs = _parts_by_sensor(snapshot, site)
         self.group_order = group_order_for(snapshot, site, seed)
         self.dt = seconds
-        self.units = {
-            g.group_id: _profiles(g, obs.get(g.module_id, {}), seconds, tolerance, [])
-            for g in snapshot.groups_for(site)
-        }
+        self.units = {}
+        unavailable = {}
+        for group in snapshot.groups_for(site):
+            try:
+                unit = _profiles(group, obs.get(group.module_id, {}), seconds, tolerance, [])
+            except ReservationUnavailable as exc:
+                # A missing equipment reading precludes a new discretionary command.
+                # Physical output and running jobs remain the simulator's responsibility.
+                unit = Equipment(group.group_id, (PowerMode("IDLE", 0, 0.0, 0.0, 0.0),))
+                unavailable[group.group_id] = str(exc)
+            self.units[group.group_id] = unit
         self.modes = {key: {m.name: m for m in unit.modes} for key, unit in self.units.items()}
-        self.diagnostics = {"verified": False, "reconciled": False}
+        self.diagnostics = {
+            "verified": False,
+            "reconciled": False,
+            "unavailable_inputs": unavailable,
+        }
 
     def equipment_modes(self, key):
         options = []
@@ -62,17 +79,19 @@ class IndividualDomain:
 class ComparatorView:
     """Decision-time observations and reservations shared by actors and the passive audit."""
 
+    requires_public_service_contracts = True
+
     def __init__(self, settings):
         self.settings = settings
         self._attachment = None
-        self.compiler = TypedInterfaceCompiler(
+        self.compiler = ComparatorCompiler(
             contract_version="ti_marl_v1",
             typed_interfaces_dir=settings.typed_interfaces_dir,
             simulator_bindings_path=settings.simulator_bindings_path,
         )
         self.codec = CityLearnTypedActionCodec()
-        path = settings.issued_forecasts_path
-        self.archive = IssuedForecastArchive(path) if path else None
+        self.archive = None  # The first attachment selects the correct community feed.
+        self.archive_only = False
         self.forecasts = None
         self.snapshot = None
         self.initial_population = None
@@ -90,6 +109,9 @@ class ComparatorView:
         }
         if metadata.get("interface") != "entity":
             raise ValueError("The comparator requires the CityLearn entity interface")
+        self.archive, self.archive_only = attach_issued_forecasts(
+            self.archive, self.settings.issued_forecasts_path, metadata
+        )
         seconds = float(metadata["seconds_per_time_step"])
         self.compiler.attach_entity_specs(metadata["entity_specs"], seconds_per_time_step=seconds)
         self.codec.attach(
@@ -99,7 +121,7 @@ class ComparatorView:
         )
         if self.forecasts is None or self.forecasts.step_seconds != seconds:
             self.forecasts = ForecastInputs(
-                seconds, metered_export_reserve=self.metered_export_reserve
+                seconds, metered_export_reserve=self.metered_export_reserve, frozen_calibration=True
             )
 
     def snapshot_topology_state(self):
@@ -118,10 +140,13 @@ class ComparatorView:
         self.next_snapshot = self.following = None
         if self.forecasts is not None:
             self.forecasts = ForecastInputs(
-                self.forecasts.step_seconds, metered_export_reserve=self.metered_export_reserve
+                self.forecasts.step_seconds,
+                metered_export_reserve=self.metered_export_reserve,
+                frozen_calibration=True,
             )
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
+        self.compiler.episode_start_time_step = (info or {}).get("episode_start_time_step", 0)
         meta = observation_payload.get("meta", {})
         candidate = getattr(self, "next_snapshot", None) or getattr(self, "following", None)
         if (
@@ -143,6 +168,58 @@ class ComparatorView:
                     f"reference_sites must match the initial active population ({population})"
                 )
             self.initial_population = population
+
+    def acting_settings(self):
+        # Changes to attention heads and ordering can change decisions without
+        # changing a single tensor shape in a PyTorch state_dict.
+        return self.settings.model_dump(
+            mode="json",
+            include={
+                "hidden_size",
+                "attention_heads",
+                "attention_layers",
+                "pad_storage",
+                "pad_ev",
+                "pad_deferrable",
+                "ev_service_tolerance_ratio",
+                "reserve_programmes_in_certified_window",
+                "reservation_error_kw",
+                "metered_export_reserve",
+                "reservation_budget_seconds",
+            },
+        )
+
+    def reconcile_site(self, bundle, *, fixed_group_ids=()):
+        try:
+            domain = self.reservation(bundle.agent_id)
+        except ReservationUnavailable as exc:
+            return self.isolate_site(bundle.agent_id, exc, fixed_group_ids, bundle)
+        try:
+            if fixed_group_ids:
+                return domain.reconcile(bundle, fixed_group_ids=fixed_group_ids)
+            return domain.reconcile(bundle)
+        except ReservationUnavailable as exc:
+            if fixed_group_ids:
+                return self.isolate_site(bundle.agent_id, exc, fixed_group_ids, bundle)
+            try:
+                return domain.verified_fallback(bundle.agent_id, cause=exc)
+            except ReservationUnavailable:
+                return self.isolate_site(bundle.agent_id, exc)
+
+    def isolate_site(self, site, reason, fixed_group_ids=(), bundle=None):
+        """Suppress new discretionary commands when the local domain cannot be certified."""
+        from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
+
+        fixed = (
+            {d.group_id: d for d in bundle.decisions if d.group_id in fixed_group_ids}
+            if bundle
+            else {}
+        )
+        decisions = tuple(
+            fixed.get(group.group_id, ActionDecision(group.group_id, "IDLE", 0.0, 0))
+            for group in self.snapshot.groups_for(site)
+        )
+        return LocalActionBundle(site, decisions, ({"reason": str(reason), "verified": False},))
 
     def reservation(self, agent_id):
         return SiteReservation.from_snapshot(

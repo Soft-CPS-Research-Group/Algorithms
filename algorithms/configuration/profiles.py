@@ -24,6 +24,9 @@ def resolve_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
     ):
         return config
     if profile == "evaluate":
+        # Evaluation always follows one trajectory, including for a paired training recipe.
+        if isinstance(config.get("training"), dict):
+            config["training"].pop("simulators", None)
         simulator["episodes"] = 1
         simulator["deterministic_finish"] = True
         for stage in config.get("pipeline") or []:

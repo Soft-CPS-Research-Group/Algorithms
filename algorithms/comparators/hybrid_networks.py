@@ -31,9 +31,18 @@ def padded_encoder(inputs, width):
     )
 
 
-def scale_fraction(bounds, modes, unit):
+def chosen_bounds(bounds, modes):
     index = modes[..., None, None].expand(*modes.shape, 1, 2)
-    low, high = bounds.gather(-2, index).squeeze(-2).unbind(-1)
+    return bounds.gather(-2, index).squeeze(-2).unbind(-1)
+
+
+def sampled_choices(mask, bounds, modes):
+    low, high = chosen_bounds(bounds, modes)
+    return torch.stack((mask.sum(-1) > 1, high > low), dim=-1)
+
+
+def scale_fraction(bounds, modes, unit):
+    low, high = chosen_bounds(bounds, modes)
     return low + (high - low) * unit
 
 
@@ -53,13 +62,16 @@ def mixed_distribution(logits, params, mask, bounds, deterministic, given=None):
         if given is not None
         else (distribution.mean if deterministic else distribution.sample())
     )
-    raw = raw.clamp(1e-5, 1 - 1e-5)
-    interval = bounds.gather(-2, mode[..., None, None].expand(*mode.shape, 1, 2)).squeeze(-2)
-    continuous = interval[..., 1] - interval[..., 0] > 1e-7
-    log_prob = cat.log_prob(mode) + torch.where(continuous, distribution.log_prob(raw), 0.0)
-    entropy = cat.entropy() + torch.where(continuous, distribution.entropy(), 0.0)
-    fractions = scale_fraction(bounds, mode, raw)
-    return mode, raw, fractions, log_prob.sum(-1), entropy.sum(-1)
+    low, high = chosen_bounds(bounds, mode)
+    width = high - low
+    log_width = torch.where(width > 0, width, 1.0).log()
+    # The likelihoods of the mode and its bounded parameter are distinct PPO
+    # factors. Singleton modes and powers are excluded from the actor update.
+    scores = torch.stack((cat.log_prob(mode), distribution.log_prob(raw) - log_width), dim=-1)
+    entropies = torch.stack((cat.entropy(), distribution.entropy() + log_width), dim=-1)
+    sampled = sampled_choices(mask, bounds, mode)
+    fractions = low + width * raw
+    return mode, raw, fractions, scores.masked_fill(~sampled, 0), entropies.masked_fill(~sampled, 0)
 
 
 class OnPolicyNetwork(nn.Module):

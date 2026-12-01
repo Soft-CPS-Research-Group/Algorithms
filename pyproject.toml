@@ -15,11 +15,12 @@ platform = ["requests==2.32.3"]
 training = ["softcpsrecsimulator==2.2.0", "torch==2.5.1", "torchvision==0.20.1", "numpy==1.26.4", "psutil==7.0.0"]
 export = ["onnx==1.17.0", "onnxruntime==1.20.1"]
 tracking = ["mlflow==2.19.0"]
-offline = ["pyarrow==18.1.0", "pandas==2.2.3"]
+offline = ["ijson==3.3.0", "pyarrow==18.1.0", "pandas==2.2.3"]
 solver = ["scipy==1.15.1", "highspy==1.16.0", "pandas==2.2.3"]
 dev = ["pytest==8.3.2", "onnxruntime==1.20.1", "ruff==0.11.13", "mypy==1.15.0", "build==1.2.2.post1", "types-PyYAML==6.0.12.20240917"]
 
 [project.scripts]
+algorithms-select-checkpoint = "algorithms.runtime.chapter7_selection:main"
 algorithms-job = "algorithms.runtime.cli:cli_main"
 algorithms-bundle = "algorithms.export.consumer:main"
 

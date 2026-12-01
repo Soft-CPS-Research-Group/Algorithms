@@ -64,6 +64,37 @@ def samples_for(snapshot, site):
     }
 
 
+ELECTRICAL_BOUNDARIES = ("charging_headroom_kw", "export_headroom_kw", *(
+    f"{direction}_phase_{phase}_headroom_kw"
+    for phase in ("L1", "L2", "L3") for direction in ("charging", "export")
+))
+
+
+
+# Fault modes exposed by the Chapter 7 operating protocol. Identical control
+# failures and missing meters have the same encoding in fixed and typed actors.
+PUBLISHED_FAULTS = ("missing", "unavailable", "outage", "power_outage", "grid_outage", "dropout", "delay", "stuck")
+
+
+def site_fault_indicators(snapshot, site):
+    active = {str(event.fault_mode).lower() for event in getattr(snapshot, "fault_evidence", ())
+              if (event.target_type == "district" or event.agent_id == site or event.target_id == site
+                  or event.target_id.startswith(site + "/"))}
+    return tuple(float(mode in active) for mode in PUBLISHED_FAULTS)
+
+
+def physical_envelope_features(snapshot, site):
+    """Fixed site/phase ordering with an availability bit for every lead."""
+    rows = np.zeros((len(ELECTRICAL_BOUNDARIES), HORIZON, 2), dtype=np.float32)
+    envelopes = getattr(snapshot, "reservation_envelopes", {})
+    for index, key in enumerate(ELECTRICAL_BOUNDARIES):
+        future = envelopes.get(f"{site}:{key}", ())[:HORIZON]
+        if len(future):
+            rows[index, :len(future), 0] = np.arcsinh(future)
+            rows[index, :len(future), 1] = 1.0
+    return rows.ravel()
+
+
 class IssuedForecastArchive:
     """Replay only deliveries received by the simulated decision time."""
 
@@ -117,6 +148,17 @@ class IssuedForecastArchive:
         return result
 
 
+def attach_issued_forecasts(current, configured_path, metadata):
+    """A frozen reference also supplies comparator and audit views without their own path."""
+    community = metadata.get("community_episode") or {}
+    path = (metadata.get("confirmation_forecasts_path")
+            or community.get("issued_forecasts_path") or configured_path)
+    path = Path(path) if path else None
+    if path != getattr(current, "path", None):
+        current = IssuedForecastArchive(path) if path else None
+    return current, "confirmation_forecasts_path" in metadata and current is not None
+
+
 class ForecastInputs:
     """Use issued curves first, then the simulator's causal points and persistence.
 
@@ -124,10 +166,13 @@ class ForecastInputs:
     forecast_load includes deferrable programmes and is not a substitute.
     """
 
-    def __init__(self, step_seconds: float, *, metered_export_reserve=False):
+    def __init__(self, step_seconds: float, *, metered_export_reserve=False, frozen_calibration=False):
         if not math.isfinite(step_seconds) or step_seconds <= 0:
             raise ValueError("step_seconds must be positive")
         self.step_seconds = step_seconds
+        self.frozen_calibration = frozen_calibration
+        self.calibration_cutoff = None
+        self.issued_margins = {}
         self.history = {}
         self.feedback = defaultdict(PhysicalForecastFeedback)
         self.export_feedback = (
@@ -143,6 +188,8 @@ class ForecastInputs:
         self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0
     ) -> OperatingSnapshot:
         block = math.floor(now / BLOCK_SECONDS)
+        if self.calibration_cutoff is None:
+            self.calibration_cutoff = now
         if self.last_timestamp is not None and now < self.last_timestamp:
             raise ValueError("Forecast clock went backwards within an episode")
         new_instant = now != self.last_timestamp
@@ -209,6 +256,16 @@ class ForecastInputs:
                     error = tuple(max(error_kw, e) for e in error)
                 else:
                     error = (error_kw, error_kw)
+            if self.frozen_calibration:
+                calibrated = record is not None and "calibration_error_kw" in record
+                if calibrated and receipt is not None and stop <= self.calibration_cutoff:
+                    prepared = tuple(map(float, record["calibration_error_kw"]))
+                    if site in self.issued_margins and self.issued_margins[site] != prepared:
+                        raise ValueError(f"{site}: inconsistent frozen calibration for one episode")
+                    self.issued_margins[site] = prepared
+                error = self.issued_margins.get(site)
+                if error_kw is not None:
+                    error = tuple(max(error_kw, v) for v in (error or (0.0, 0.0)))
             feedback = self.feedback[site]
             # Only a fresh local meter can validate the forecast. The
             # policy can still consume stale estimates with a quality flag.
@@ -239,7 +296,7 @@ class ForecastInputs:
             export_errors = ()
             historical_upper = ()
             programme_bounds = ()
-            if self.export_feedback is not None and now == block * BLOCK_SECONDS:
+            if not self.frozen_calibration and self.export_feedback is not None and now == block * BLOCK_SECONDS:
                 paired = self.export_feedback[site]
                 eligible = self._paired_slots(record, now, paired.LEADS)
                 if (
@@ -287,7 +344,7 @@ class ForecastInputs:
                     tuple(map(tuple, quality.tolist())),
                     issue,
                     receipt,
-                    feedback.effective_margin(error),
+                    error if self.frozen_calibration else feedback.effective_margin(error),
                     feedback.residual_block,
                     feedback.residual_as_of,
                     feedback.residual,
@@ -452,7 +509,7 @@ class PhysicalForecastFeedback:
         return tuple(map(max, self.calibration, self.max_abs))
 
 
-def reservation_envelopes(snapshot, registry, error_kw):
+def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=False):
     """Bounds conditional on the declared net-load error and equipment ratings.
 
     A configured scalar bounds each channel separately. Without calibration
@@ -460,14 +517,17 @@ def reservation_envelopes(snapshot, registry, error_kw):
     phase with unknown baseload distribution, assign all demand (or all PV for
     export) to this phase, and credit no offset from the opposite flow.
     """
+    from .reservation_inputs import _parts_by_sensor, live_rating_kw
+
     curves = {curve.site: curve for curve in snapshot.outlooks}
+    meters = {site: _parts_by_sensor(snapshot, site).get("self", {}) for site in curves}
     result = {}
     for constraint in snapshot.constraints:
         site = constraint.owner_agent_id
         spec = registry.for_agent(site).constraints
         curve = curves[site]
         margin = curve.calibration_error_kw
-        if error_kw is not None:
+        if error_kw is not None and not frozen_calibration:
             floor = margin or (error_kw, error_kw)
             margin = tuple(
                 max(error_kw, old, observed)
@@ -484,11 +544,19 @@ def reservation_envelopes(snapshot, registry, error_kw):
             "export_phase_headroom_kw",
         }:
             continue
-        side = "export" if export else "import"
-        name = ("phase_" if phase else "grid_") + side
-        rating = spec.get(name, {}).get("max")
-        if phase:
-            rating = rating.get(phase[1]) if isinstance(rating, Mapping) else None
+        source = getattr(constraint, "rating_source", None)
+        if source in {"unpublished_variable_import", "current_available_grid_power"}:
+            # A present variable rating does not certify later contracted tiers.
+            continue
+        if source:
+            rating = constraint.nameplate_kw
+        else:
+            side = "export" if export else "import"
+            name = ("phase_" if phase else "grid_") + side
+            rating = spec.get(name, {}).get("max")
+            if phase:
+                rating = rating.get(phase[1]) if isinstance(rating, Mapping) else None
+            rating = live_rating_kw(meters[site], rating, export=export, phase=phase[1] if phase else None)
         if rating is None:
             continue
         bounds = []

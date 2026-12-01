@@ -19,7 +19,12 @@ if TYPE_CHECKING:
 
 
 def run_episodes(
-    self: "SimulationController", episodes=None, deterministic=None, deterministic_finish=None
+    self: "SimulationController",
+    episodes=None,
+    deterministic=None,
+    deterministic_finish=None,
+    *,
+    collector=None,
 ):
     """
     Train agent with MLflow logging for rewards (per step and per agent), PyTorch GPU memory usage, and system usage.
@@ -53,6 +58,8 @@ def run_episodes(
         episode_deterministic = bool(deterministic) or (
             deterministic_finish and episode >= episodes - 1
         )
+        if getattr(self, "community_episode_source", None) is not None:
+            self.select_community_episode(episode, training=not episode_deterministic)
         phase_name = "evaluation" if episode_deterministic else "training"
         logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
         next_log_at = 0.0
@@ -87,6 +94,11 @@ def run_episodes(
             )
         else:
             observations = raw_observations
+        if getattr(self, "community_episode", None) is not None:
+            from algorithms.runtime.preflight import validate_environment_layout
+
+            self.reset()
+            validate_environment_layout(self.config, self)
         on_episode_start = getattr(self.model, "on_episode_start", None)
         if callable(on_episode_start):
             call_hook(
@@ -160,18 +172,55 @@ def run_episodes(
                 force_attach=False,
                 model_observations=self._entity_model_observations_direct,
             )
+        recorder = None
+        handover_step = (self.config.get("evaluation") or {}).get("bau_handover_time_step")
+        if handover_step is not None:
+            from algorithms.runtime.annual_handover import BAUHandoverRecorder
+
+            recorder = BAUHandoverRecorder(self, handover_step)
+        annual = getattr(self.model, "annual", False)
+        if annual:
+            from algorithms.runtime.comparison_week import pass_service_boundary, stationary_energy
+
+            records = [
+                r for r in self.env.get_deferrable_service_audit()["records"] if r["included"]
+            ]
+            from algorithms.runtime.annual_handover import verify_annual_origin
+
+            self.model.annual_origin = verify_annual_origin(self)
+            pass_service_boundary(self, stationary_energy(self.env), records)
         audit = (
             RequestedActionAudit(self, audit_view, episode, episode_deterministic)
             if audit_view is not None
             else None
         )
+        score = None
+        if (
+            episode_deterministic
+            and comparison is None
+            and self._entity_interface_mode
+            and not annual
+        ):
+            from algorithms.runtime.validation_return import ValidationReturn
+
+            score = ValidationReturn.for_episode(self, audited=audit is not None)
+        track_collectors = collector is not None and not episode_deterministic
+        parallel_training = track_collectors and bool(collector.workers)
+        if track_collectors:
+            collector.reset(episode)
+            collector_guard_context = dict(
+                episode=episode,
+                episode_total=episodes,
+                step_total=episode_step_total,
+                global_step_total=global_step_total,
+            )
         terminated = False
         truncated = False
         time_step = comparison.start if comparison else 0
         rewards_list = []  # Stores rewards per step
 
         while not (terminated or truncated):
-            step_start_time = time.time()
+            step_start_time = time.perf_counter()
             self.global_step += 1
             if not episode_deterministic:
                 self.learning_step += 1
@@ -220,6 +269,9 @@ def run_episodes(
                 deterministic=episode_deterministic,
                 episode_step=time_step,
             )
+            if episode_deterministic and time_step == (comparison.start if comparison else 0):
+                if self.evaluated_policy["sha256"] is None:
+                    self.evaluated_policy["sha256"] = policy_digest(self.model)
             if should_profile_step:
                 runtime_profile_metrics["Runtime/predict_seconds"] = (
                     time.perf_counter() - phase_start_time
@@ -243,6 +295,8 @@ def run_episodes(
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             self._last_proposed_actions = [np.asarray(row).copy() for row in actions]
             actions = self._clip_actions(actions)
+            if recorder is not None:
+                recorder.observe(self, actions)
             if episode_deterministic:
                 from algorithms.export.references import capture_submission
 
@@ -281,10 +335,24 @@ def run_episodes(
                     )
                 audit_record = audit.before(self, actions, time_step, period=period)
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
+            if parallel_training:
+                collector.dispatch()
+                if should_profile_step:
+                    runtime_profile_metrics["Runtime/extra_collectors_dispatch_seconds"] = (
+                        time.perf_counter() - phase_start_time
+                    )
+                    phase_start_time = time.perf_counter()
             simulator_step = self.simulator.step(env_actions)
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
             )
+            if getattr(self, "community_episode", None) is not None:
+                softcps_terminated = terminated
+                terminated, truncated = self.community_episode.boundary(
+                    time_step, terminated, truncated
+                )
+                if softcps_terminated and not terminated:
+                    step_info = {**step_info, "algorithms_calendar_truncation": True}
             self._last_step_duration_seconds = simulator_step.duration_seconds
             if should_profile_step:
                 runtime_profile_metrics["Runtime/env_step_seconds"] = (
@@ -292,6 +360,10 @@ def run_episodes(
                 )
             if audit:
                 audit.after(audit_record, step_info)
+            if annual:
+                checks = audit_record["sites"] if audit else {}
+                for site, replay in self.model.annual_replay.items():
+                    replay.observe(time_step, self.env.time_step, checks.get(site, {}))
             if comparison:
                 comparison.record(self.env, time_step)
             if self._entity_interface_mode:
@@ -373,6 +445,8 @@ def run_episodes(
                     self._get_reward_components_payload(),
                 )
                 feedback = getattr(self.model, "interval_reward_feedback", None)
+                if not callable(feedback) and score is not None:
+                    feedback = score.feedback
                 if callable(feedback):
                     if audit:
                         from algorithms.ti_marl.runtime.reward_feedback import merge_reward_evidence
@@ -383,6 +457,13 @@ def run_episodes(
                             site["requested_exceedance_kwh"]
                             for site in audit_record["sites"].values()
                         ]
+                        contract_issues = {
+                            site: row["contract_rating_issue"]
+                            for site, row in audit_record["sites"].items()
+                            if row.get("contract_rating_issue")
+                        }
+                        if contract_issues:
+                            self._entity_step_info["contract_rating_issues"] = contract_issues
                         if all(value is not None for value in excess):
                             self._entity_step_info["thesis_reward_terms"] = merge_reward_evidence(
                                 self._entity_step_info.get("thesis_reward_terms", {}),
@@ -391,6 +472,8 @@ def run_episodes(
                     self._entity_step_info.update(
                         feedback(self.env, time_step, self._entity_step_info)
                     )
+                if score is not None:
+                    score.observe(self._entity_step_info)
             if should_profile_step:
                 runtime_profile_metrics["Runtime/reward_shaping_seconds"] = (
                     time.perf_counter() - phase_start_time
@@ -613,7 +696,7 @@ def run_episodes(
                 phase_start_time = time.perf_counter() if should_profile_step else 0.0
                 self.checkpoint_manager.maybe_save(
                     agent=self.model,
-                    step=self.global_step,
+                    step=self.learning_step if parallel_training else self.global_step,
                     initial_exploration_done=self.initial_exploration_done,
                     update_step=self.update_step,
                 )
@@ -621,6 +704,13 @@ def run_episodes(
                     runtime_profile_metrics["Runtime/checkpoint_seconds"] = (
                         time.perf_counter() - phase_start_time
                     )
+                if parallel_training:
+                    extra_update_duration = collector.consume(collector_guard_context)
+                    model_update_duration += extra_update_duration
+                    if should_profile_step:
+                        runtime_profile_metrics["Runtime/extra_collectors_update_seconds"] = (
+                            extra_update_duration
+                        )
                 self._write_phase_progress(
                     phase="checkpoint_end",
                     episode=episode,
@@ -675,7 +765,7 @@ def run_episodes(
                 gpu_mem_reserved = None
 
             # Step duration calculation
-            step_duration = time.time() - step_start_time
+            step_duration = time.perf_counter() - step_start_time
             normal_step_duration = max(0.0, step_duration - model_update_duration)
             self._enforce_resource_guards(
                 phase="step_end",
@@ -783,10 +873,22 @@ def run_episodes(
 
             time_step += 1
 
+        if track_collectors:
+            if parallel_training:
+                collector.finish_remaining_steps(collector_guard_context)
+            collector.finish_episode(time_step)
+            if episode + 1 == episodes - int(bool(deterministic_finish)):
+                collector.close()
         if audit:
             audit.finish()
+        if recorder is not None and not recorder.written:
+            raise ValueError("BAU episode ended before the requested handover")
         if comparison:
             comparison.finish(self)
+        if annual:
+            from algorithms.runtime.annual_service_replay import finish_annual_replay
+
+            finish_annual_replay(self.model, self.env)
         on_episode_end = getattr(self.model, "on_episode_end", None)
         if callable(on_episode_end):
             episode_boundary_step = max(time_step - 1, 0)
@@ -876,11 +978,11 @@ def run_episodes(
         self._next_episode = episode + 1
         if not episode_deterministic and episode + 1 == episodes - int(bool(deterministic_finish)):
             self._final_training_checkpoint = self.checkpoint_manager.save_final(
-                self.model, self.global_step
+                self.model, self.learning_step if parallel_training else self.global_step
             )
         self.checkpoint_manager.save_episode_end(
             self.model,
-            step=self.global_step,
+            step=self.learning_step if parallel_training else self.global_step,
             episode=episode,
             deterministic=episode_deterministic,
         )
@@ -961,7 +1063,7 @@ def run_episodes(
         total_rewards_across_episodes.append(rewards_summary["sum"])
 
         # Log episode statistics
-        episode_metrics = {}
+        episode_metrics = score.finish(self, episode) if score is not None else {}
 
         for i in range(len(rewards_summary["sum"])):
             episode_metrics[f"Agent_{i}_Episode_Reward_Sum"] = rewards_summary["sum"][i]

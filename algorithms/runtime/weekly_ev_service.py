@@ -150,7 +150,7 @@ class WeeklyEVService:
                 if initial is not None:
                     row["requested_kwh"] = capacity * max(target - initial, 0.0)
                     row["net_delivery_kwh"] = capacity * (actual - initial)
-                first = row["observed_start_step"]
+                first = row["arrival_step"]
                 tariffs = getattr(getattr(building, "pricing", None), "electricity_pricing", None)
                 if tariffs is not None:
                     prices = tariffs[first : step + 1]
