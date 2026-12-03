@@ -5,6 +5,7 @@ from math import asinh, isfinite, log1p
 
 from algorithms.ti_marl.contracts.enums import HEALTH_SEVERITY, HealthState, QualityState
 from algorithms.ti_marl.contracts.models import ObservationPart
+from algorithms.ti_marl.contracts.profile_registry import POLICY_METER_ALIASES
 from algorithms.ti_marl.runtime.forecasts import (
     HORIZON,
     forecast_source_parts,
@@ -131,7 +132,10 @@ def meter_records(snapshot, site):
     for part in snapshot.parts_for(site):
         if part.policy_input and part.use != "trace_only" and len(part.values) == 1:
             owner = "community" if part.scope == "community" else part.sensor_id
-            by_sensor.setdefault(owner, {})[part.observation_id] = visible_meter(part)
+            readings = by_sensor.setdefault(owner, {})
+            name = POLICY_METER_ALIASES.get(part.observation_id, part.observation_id)
+            if name not in readings or name != part.observation_id:
+                readings[name] = visible_meter(replace(part, observation_id=name))
     local = by_sensor.get("self", {})
     for name in SITE_FIELDS:
         if name.endswith("_headroom_kw") and name in local:

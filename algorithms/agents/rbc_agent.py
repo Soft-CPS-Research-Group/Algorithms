@@ -636,9 +636,7 @@ class RulePolicyBase(BaseAgent):
         residual_headroom: Optional[Dict[Tuple[int, str, bool], float]] = None,
     ) -> Optional[float]:
         candidates: List[float] = []
-        building_name = (
-            "charging_building_export_headroom_kw" if export else "charging_building_headroom_kw"
-        )
+        building_name = "building_export_headroom_kw" if export else "building_import_headroom_kw"
         building_headroom = self._residual_headroom_value(
             residual_headroom,
             agent_idx,
@@ -685,6 +683,12 @@ class RulePolicyBase(BaseAgent):
         obs_map: Dict[str, int],
         observation_name: str,
     ) -> float:
+        if scope == "building" and observation_name not in obs_map:
+            observation_name = (
+                "charging_building_export_headroom_kw"
+                if export
+                else "charging_building_headroom_kw"
+            )
         value = self._get_value(obs, obs_map, observation_name, default=float("nan"))
         computed_value = self._computed_current_service_headroom_kw(
             agent_idx,
@@ -863,9 +867,7 @@ class RulePolicyBase(BaseAgent):
             return
 
         suffix = "export_headroom_kw" if export else "headroom_kw"
-        building_name = (
-            "charging_building_export_headroom_kw" if export else "charging_building_headroom_kw"
-        )
+        building_name = "building_export_headroom_kw" if export else "building_import_headroom_kw"
         building_key = (agent_idx, "building", export)
         building_value = self._residual_headroom_value(
             residual_headroom,

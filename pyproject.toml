@@ -12,7 +12,7 @@ dependencies = ["pydantic==2.7.1", "PyYAML==6.0.2", "loguru==0.7.3", "typing_ext
 
 [project.optional-dependencies]
 platform = ["requests==2.32.3"]
-training = ["softcpsrecsimulator==2.2.0", "torch==2.5.1", "torchvision==0.20.1", "numpy==1.26.4", "psutil==7.0.0"]
+training = ["softcpsrecsimulator[parquet]==3.0.1", "torch==2.5.1", "torchvision==0.20.1", "numpy==1.26.4", "psutil==7.0.0"]
 export = ["onnx==1.17.0", "onnxruntime==1.20.1"]
 tracking = ["mlflow==2.19.0"]
 offline = ["ijson==3.3.0", "pyarrow==18.1.0", "pandas==2.2.3"]
@@ -39,6 +39,7 @@ configs = ["**/*.json", "**/*.yaml"]
 [tool.ruff]
 target-version = "py310"
 line-length = 100
+extend-exclude = [".ci"]
 include = ["algorithms/comparators/*.py", "tests/test_comparator_configuration.py", "scripts/prepare_local_mpc_forecasts.py", "algorithms/agents/baseline_policies.py", "algorithms/agents/rbc_agent.py", "algorithms/agents/legacy_ev_policy.py", "tests/test_baseline_behavior_contract.py", "tests/e2e/test_baseline_semantics.py", "algorithms/runtime/*.py", "algorithms/export/bundle.py", "algorithms/export/support.py", "algorithms/export/dependencies.py", "setup.py", "scripts/benchmark_runtime_exports.py", "scripts/generate_bundle_contract_fixtures.py", "algorithms/export/consumer.py", "algorithms/export/offline.py", "algorithms/export/joint_transformer.py", "algorithms/export/policy_json.py", "algorithms/export/portable.py", "algorithms/export/references.py", "algorithms/export/validation.py", "algorithms/export/verification.py", "tests/test_export_contract.py", "tests/e2e/test_export_contract.py", "algorithms/configuration/*.py", "algorithms/contracts.py", "algorithms/catalogue.py", "algorithms/registry.py", "algorithms/execution_unit.py", "algorithms/pipeline.py", "algorithms/agents/environment_validation.py", "tests/test_common_runtime_contract.py", "tests/test_runtime_reliability.py", "tests/e2e/test_runtime_reliability.py", "tests/e2e/test_common_job_profiles.py"]
 
 [tool.ruff.lint]

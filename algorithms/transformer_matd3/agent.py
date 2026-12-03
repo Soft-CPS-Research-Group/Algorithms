@@ -50,6 +50,7 @@ from algorithms.transformer_shared.entity_token_layout import (
 from algorithms.transformer_shared.transformer_backbone import TransformerBackbone
 from utils.entity_tokenizer_schema import (
     EntityTokenizerConfig,
+    declared_asset_widths,
     load_entity_tokenizer_config,
 )
 
@@ -484,7 +485,8 @@ class AgentTransformerMATD3(BaseAgent):
             ]
             for index, (layout, names) in enumerate(zip(layouts, action_names)):
                 self._validate_ca_order(index, layout, names)
-            type_input_dims = self._community_type_input_dims(layouts)
+            asset_widths = declared_asset_widths(self._tokenizer_config, (metadata or {}).get("entity_specs"))
+            type_input_dims = self._community_type_input_dims(layouts, asset_widths)
             bounds = [
                 self._action_bounds(index, names, space)
                 for index, (names, space) in enumerate(zip(action_names, spaces))
@@ -638,13 +640,15 @@ class AgentTransformerMATD3(BaseAgent):
                 "topology action drift: action names or bounds changed for "
                 "a historical layout signature"
             )
+        active_types = {segment.type_name for layout in layouts for segment in layout.segments}
         for index, (state, layout) in enumerate(zip(self._per_building, layouts)):
             if layout.building_id != state.building_id:
                 raise ValueError(
                     f"topology change building {index} changed identity from "
                     f"{state.building_id!r} to {layout.building_id!r}"
                 )
-            for type_name, width in type_input_dims.items():
+            for type_name in active_types:
+                width = type_input_dims[type_name]
                 if type_name not in state.tokenizer.projections:
                     raise ValueError(
                         f"topology change introduced unsupported type {type_name!r}"
@@ -4188,7 +4192,7 @@ class AgentTransformerMATD3(BaseAgent):
         ).to(self.device)
 
     def _community_type_input_dims(
-        self, layouts: Sequence[BuildingTokenLayout]
+        self, layouts: Sequence[BuildingTokenLayout], asset_widths: Mapping[str, int] | None = None
     ) -> Dict[str, int]:
         nfc_name = self._tokenizer_config.nfc.type_name
         dimensions: Dict[str, int] = {nfc_name: 1}
@@ -4204,6 +4208,8 @@ class AgentTransformerMATD3(BaseAgent):
                         f"{existing} and {width}"
                     )
                 dimensions[segment.type_name] = width
+        for type_name, width in (asset_widths or {}).items():
+            dimensions.setdefault(type_name, width)
         for type_name, config in self._tokenizer_config.ca_types.items():
             dimensions.setdefault(type_name, int(config.input_dim_fallback))
         for type_name, config in self._tokenizer_config.sro_types.items():

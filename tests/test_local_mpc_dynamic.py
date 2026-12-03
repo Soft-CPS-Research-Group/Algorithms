@@ -176,7 +176,8 @@ def test_only_first_interval_has_measured_device_limits(monkeypatch):
         milp.solve_total_energy_schedule(problem, options=SolveOptions())
 
 
-def test_running_appliance_is_restored_from_confirmed_tail(monkeypatch):
+@pytest.mark.parametrize("settled_meters", [False, True])
+def test_running_appliance_is_restored_from_confirmed_tail(monkeypatch, settled_meters):
     unit = SiteMPC.__new__(SiteMPC)
     unit.site = "A"
     observations = {
@@ -189,6 +190,14 @@ def test_running_appliance_is_restored_from_confirmed_tail(monkeypatch):
         "remaining_energy_kwh": 0.75,
         "current_step_energy_kwh": 0.5,
     }
+    if settled_meters:
+        unit.live = SimpleNamespace(settled_meters=True)
+        observations.pop("earliest_start_time_step")
+        observations.pop("latest_start_time_step")
+        observations.pop("current_step_energy_kwh")
+        observations.update(
+            hours_until_latest_start=0.0, hours_until_deadline=0.25, current_step_power_kw=2.0
+        )
     monkeypatch.setattr(unit, "_value", lambda *args: observations[args[-1]])
     frames = {
         "requests": pd.DataFrame(
@@ -196,6 +205,7 @@ def test_running_appliance_is_restored_from_confirmed_tail(monkeypatch):
                 dict(
                     earliest_start_time_step=8,
                     latest_start_time_step=10,
+                    deadline_time_step=12,
                     cycle_id="week1",
                     profile_id="p",
                 )

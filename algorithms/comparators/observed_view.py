@@ -73,7 +73,7 @@ _CHARGER = set(
     "connected_state connected_ev_soc connected_ev_required_soc_departure connected_ev_battery_capacity_kwh connected_ev_departure_time_step connected_ev_soc_min_ratio connected_ev_battery_nominal_power_kw hours_until_departure last_charged_kwh max_charging_power_kw min_charging_power_kw max_discharging_power_kw min_discharging_power_kw charger_efficiency_ratio charge_efficiency_at_max_ratio discharge_efficiency_at_max_ratio".split()
 )
 _STORAGE = set(
-    "soc capacity_kwh degraded_capacity_kwh nominal_power_kw max_charge_power_kw max_discharge_power_kw min_charge_power_kw min_discharge_power_kw soc_min_ratio efficiency_ratio round_trip_efficiency_ratio current_efficiency_ratio".split()
+    "soc capacity_kwh degraded_capacity_kwh nominal_power_kw max_charge_power_kw max_discharge_power_kw min_charge_power_kw min_discharge_power_kw soc_min_ratio efficiency_ratio round_trip_efficiency_ratio one_way_efficiency_ratio current_efficiency_ratio".split()
 )
 _PROGRAMME = set(
     "pending running can_start deadline_missed earliest_start_time_step latest_start_time_step deadline_time_step cycle_duration_steps cycle_energy_kwh remaining_energy_kwh current_step_energy_kwh priority must_run cycle_average_power_kw cycle_peak_power_kw cycle_peak_step_offset_ratio remaining_duration_steps start_energy_kwh_step start_power_kw current_step_power_kw last_start_applied".split()
@@ -272,6 +272,10 @@ def _ev(part, fields, step_hours):
 
 def _programme(part, fields, now, hours):
     name = part.observation_id
+    if "latest_start_time_step" not in fields:
+        if name == "slack_ratio":
+            return _derived(part, (fields.get("urgency_ratio"),), lambda urgency: 1.0 - urgency)
+        return part
     if name.startswith("hours_until_"):
         field = name.removeprefix("hours_until_") + "_time_step"
         return _derived(
@@ -431,7 +435,7 @@ def _site_meter(part, fields, records, spec, hours, active_actuators, active_sen
             else:
                 power = meter.get("current_step_power_kw")
         else:
-            power = meter.get("last_applied_power_kw")
+            power = meter.get("applied_power_kw", meter.get("last_applied_power_kw"))
         weight = dict(actuator.phase_weights).get(phase, 0.0) if phase else 1.0
         if phase and not actuator.phase_weights:
             # Unknown routing cannot be silently assumed to carry no power.

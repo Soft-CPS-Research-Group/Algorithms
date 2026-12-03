@@ -57,17 +57,26 @@ class SimulatorAdapter:
         )
 
     def _with_decision_evidence(self, observations):
-        observations = self._with_connected_sessions(observations)
         if not isinstance(observations, Mapping):
             return observations
         meta = observations.get("meta", {})
         if meta.get("spec_version") != "entity_v1":
             return observations
         env = getattr(self.env, "unwrapped", self.env)
+        # SoftCPS 3.0.1 omits the facts-only status when robustness monitoring
+        # is off. Restore it for typed consumers without adding observation columns.
+        entity_service = getattr(env, "_entity_service", None)
+        runtime_status = getattr(entity_service, "_runtime_status_payload", None)
+        if "runtime_status" not in meta and callable(runtime_status):
+            observations = {**observations, "meta": {**meta, "runtime_status": runtime_status()}}
+        observations = self._with_connected_sessions(observations)
+        meta = observations.get("meta", {})
         disturbance = self._forecast_disturbances(env, meta)
         if disturbance is not None:
             meta = {**meta, "algorithms_forecast_disturbances": disturbance}
             observations = {**observations, "meta": meta}
+        if meta.get("temporal_semantics", {}).get("realized_measurements") == "t_minus_1_settled":
+            return observations
         step = meta.get("time_step")
         if "endogenous_time_step" not in meta or step is None:
             return observations

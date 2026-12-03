@@ -424,8 +424,8 @@ def prepare(
                 for lead in range(1, SOLAR_LEADS + 1):
                     estimator = WeatherPV.fit(physical[:, 1], weather, weather_fit_end, lead)
                     next_pv[:, lead - 1] = estimator.predict(physical[:, 1], weather, origins)
-            # The live non-shiftable demand is an exogenous reading at the issue time.
-            next_values = np.column_stack((physical[origins, 0], next_pv))
+            # At issue time, the meter has settled the previous load interval.
+            next_values = np.column_stack((physical[origins - 1, 0], next_pv))
         error = None
         if calibration_end is not None:
             if next_values is not None:

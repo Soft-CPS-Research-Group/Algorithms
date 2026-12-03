@@ -170,7 +170,12 @@ class ComparatorCompiler(TypedInterfaceCompiler):
                         p
                         for p in sensor.observations
                         if p.observation_id
-                        in {"charging_building_headroom_kw", "charging_building_export_headroom_kw"}
+                        in {
+                            "building_import_headroom_kw",
+                            "building_export_headroom_kw",
+                            "charging_building_headroom_kw",
+                            "charging_building_export_headroom_kw",
+                        }
                     ),
                 )
                 if sensor.sensor_type == "building_meter"
@@ -193,9 +198,17 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             site = limit.owner_agent_id
             key = limit.constraint_id.removeprefix(site + ":")
             if key == "charging_headroom_kw":
-                key = "charging_building_headroom_kw"
+                key = (
+                    "building_import_headroom_kw"
+                    if (site, "building_import_headroom_kw") in meters
+                    else "charging_building_headroom_kw"
+                )
             elif key == "export_headroom_kw":
-                key = "charging_building_export_headroom_kw"
+                key = (
+                    "building_export_headroom_kw"
+                    if (site, "building_export_headroom_kw") in meters
+                    else "charging_building_export_headroom_kw"
+                )
             elif limit.constraint_type == "export_phase_headroom_kw":
                 phase = key.split("_")[2]
                 key = f"charging_phase_{phase}_export_headroom_kw"

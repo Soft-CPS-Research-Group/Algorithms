@@ -1197,7 +1197,8 @@ class TypedInterfaceCompiler:
                 stopped = frame.sequence > failed_since and any(
                     part.owner_agent_id == group.owner_agent_id
                     and part.sensor_id == group.module_id
-                    and part.observation_id in {"last_applied_power_kw", "current_step_power_kw"}
+                    and part.observation_id
+                    in {"applied_power_kw", "last_applied_power_kw", "current_step_power_kw"}
                     and part.valid
                     and not part.estimated
                     and part.health == HealthState.HEALTHY
@@ -1279,6 +1280,7 @@ class TypedInterfaceCompiler:
         rows = []
         safety_paths = []
         charger_paths = []
+        declaration = self._constraint_declaration(interface.agent_id)
         phase_meters = {
             part.observation_id for (site, _), part in parts.items()
             if site == group.owner_agent_id and part.sensor_type == "building_meter"
@@ -1792,7 +1794,7 @@ class TypedInterfaceCompiler:
                     for part in parts
                     if part.owner_agent_id == agent_id
                     and part.sensor_id == group.module_id
-                    and part.observation_id == "last_applied_power_kw"
+                    and part.observation_id in {"applied_power_kw", "last_applied_power_kw"}
                     and part.valid
                     and len(part.values) == 1
                     and np.isfinite(float(part.values[0]))

@@ -41,12 +41,12 @@
     "storage": {
       "entity_table": "storage",
       "action_field": "electrical_storage",
-      "input_dim_fallback": 49
+      "input_dim_fallback": 37
     },
     "charger": {
       "entity_table": "charger",
       "action_field": "electric_vehicle_storage",
-      "input_dim_fallback": 63
+      "input_dim_fallback": 55
     }
   },
 
@@ -59,9 +59,10 @@
         "^district__day_type$",
         "^district__hour$",
         "^district__minutes$",
-        "^district__seconds$"
+        "^district__seconds$",
+        "^district__daylight_savings_status$"
       ],
-      "input_dim_fallback": 5
+      "input_dim_fallback": 6
     },
     "district_weather_current": {
       "entity_table": "district",
@@ -145,6 +146,30 @@
       "input_dim_fallback": 3
     },
 
+    "district_demand_response": {
+      "entity_table": "district",
+      "cardinality": "singleton",
+      "feature_patterns": ["^district__dr_.*$"],
+      "input_dim_fallback": 11
+    },
+    "district_robustness": {
+      "entity_table": "district",
+      "cardinality": "singleton",
+      "feature_patterns": ["^district__robustness_.*$"],
+      "input_dim_fallback": 5
+    },
+    "building_pricing": {
+      "entity_table": "building",
+      "cardinality": "singleton",
+      "feature_patterns": ["^electricity_pricing(_predicted_[0-9]+)?$"],
+      "input_dim_fallback": 4
+    },
+    "building_grid_availability": {
+      "entity_table": "building",
+      "cardinality": "singleton",
+      "feature_patterns": ["^available_grid_power$", "^power_outage$"],
+      "input_dim_fallback": 2
+    },
     "building_storage_state": {
       "entity_table": "building",
       "cardinality": "singleton",
@@ -215,27 +240,27 @@
       "entity_table": "pv",
       "cardinality": "per_asset",
       "adapter_prefix": "pv::",
-      "input_dim_fallback": 4
+      "input_dim_fallback": 3
     },
     "ev_connected": {
       "entity_table": "ev",
       "cardinality": "per_asset",
       "adapter_prefix": "charger::",
       "adapter_label": "connected_ev",
-      "input_dim_fallback": 8
+      "input_dim_fallback": 7
     },
     "ev_incoming": {
       "entity_table": "ev",
       "cardinality": "per_asset",
       "adapter_prefix": "charger::",
       "adapter_label": "incoming_ev",
-      "input_dim_fallback": 8
+      "input_dim_fallback": 7
     },
     "deferrable_appliance": {
       "entity_table": "deferrable_appliance",
       "cardinality": "per_asset",
       "adapter_prefix": "deferrable_appliance::",
-      "input_dim_fallback": 43
+      "input_dim_fallback": 28
     }
   },
 

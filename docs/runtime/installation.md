@@ -17,7 +17,7 @@ Select extras for the work being performed:
 
 | Extra | Purpose |
 | --- | --- |
-| `training` | Simulator 2.2.0, PyTorch, numerical runtime and telemetry |
+| `training` | SoftCPS REC Simulator 3.0.1 with Parquet support, PyTorch, numerical runtime and telemetry |
 | `export` | ONNX serialization and replay verification |
 | `tracking` | MLflow 2.19 |
 | `offline` | Parquet transition datasets and streaming JSON archives |
@@ -48,6 +48,20 @@ excluding accelerator-specific torch wheels. It is a tested constraints set,
 `requirements.txt` and the Docker/Jetson/Union definitions retain their platform
 wheel choices; do not apply x86 CPU/CUDA wheel choices to Jetson. Changing the
 published image's dependency footprint is a separate operational decision.
+
+### External datasets for Orchestrator jobs
+
+Upload the selected community as a ZIP with `schema.json` at its root in the
+AI Training workspace. The worker mounts the registered dataset at
+`/data/datasets/<name>`. Set `simulator.dataset_name` to `<name>` and
+`simulator.dataset_path` to `/data/datasets/<name>/schema.json`, keeping the
+dataset files in their original relative locations.
+
+Select the image built for the target worker. The standard and Union Blackwell
+images install SoftCPS 3.0.1 from `requirements.txt`. Generate typed interfaces
+and simulator bindings against the selected dataset and simulator version.
+Check recorded observation layouts before reusing checkpoints from an earlier
+simulator.
 
 For development with the existing deployed environment:
 

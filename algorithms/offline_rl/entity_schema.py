@@ -179,7 +179,7 @@ def probe_agent_groups(schema_path: _Union[str, _Path]) -> List["AgentGroupSpec"
         central_agent=False,
         interface="entity",
         topology_mode="static",
-        episode_time_steps=1,  # minimal episode to make reset() cheap; we only need obs/action dims
+        episode_time_steps=2,  # One interval is the minimum for consecutive splits.
     )
     try:
         # CityLearn (gymnasium-style) returns (payload, info) — we only need the payload.

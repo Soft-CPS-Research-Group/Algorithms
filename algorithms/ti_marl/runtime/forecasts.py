@@ -235,6 +235,7 @@ class ForecastInputs:
     def snapshot(
         self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0,
         forecast_disturbances=None,
+        load_lag_steps: int = 0,
     ) -> OperatingSnapshot:
         block = math.floor(now / BLOCK_SECONDS)
         if self.calibration_cutoff is None:
@@ -365,7 +366,15 @@ class ForecastInputs:
                     float(values[c, 1]) if quality[c, 1] in (ESTIMATED, PUBLISHED) else None
                     for c in (1, 2)
                 )
-                feedback.observe(now, self.step_seconds, actual, upcoming, error, pv_lag_steps)
+                feedback.observe(
+                    now,
+                    self.step_seconds,
+                    actual,
+                    upcoming,
+                    error,
+                    pv_lag_steps,
+                    load_lag_steps=load_lag_steps,
+                )
             export_errors = ()
             historical_upper = ()
             programme_bounds = ()
@@ -565,9 +574,12 @@ class PhysicalForecastFeedback:
             self.area[channel] += power * seconds
             self.cursor[channel] = end
 
-    def observe(self, now, seconds, actual, upcoming, calibration, pv_lag_steps):
-        # SoftCPS exposes PV from its endogenous interval, which commonly
-        # ends at this observation. Count the final sample before closing it.
+    def observe(
+        self, now, seconds, actual, upcoming, calibration, pv_lag_steps, *, load_lag_steps=0
+    ):
+        # Count metered intervals before closing their forecast block.
+        if load_lag_steps == 1:
+            self._add_meter(0, now - seconds, seconds, actual[0])
         if pv_lag_steps == 1:
             self._add_meter(1, now - seconds, seconds, actual[1])
         block = math.floor(now / BLOCK_SECONDS)
@@ -599,7 +611,8 @@ class PhysicalForecastFeedback:
             self.block = block
             self.area = [0.0, 0.0]
             self.cursor = [start, start]
-        self._add_meter(0, now, seconds, actual[0])
+        if load_lag_steps == 0:
+            self._add_meter(0, now, seconds, actual[0])
         if pv_lag_steps == 0:
             self._add_meter(1, now, seconds, actual[1])
         self.next_forecast = upcoming

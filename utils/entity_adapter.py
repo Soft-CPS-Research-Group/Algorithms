@@ -1866,6 +1866,7 @@ class EntityContractAdapter:
                 "min_discharge_power_kw",
                 "current_efficiency_ratio",
                 "round_trip_efficiency_ratio",
+                "one_way_efficiency_ratio",
                 "phase_connection_L1",
                 "phase_connection_L2",
                 "phase_connection_L3",

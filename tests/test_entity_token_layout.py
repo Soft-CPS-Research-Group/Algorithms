@@ -143,7 +143,6 @@ def test_classifies_building_storage_state_to_sro(builder_and_obs):
     seg = _find_segment(layout, "sro", "building_storage_state")
     assert seg is not None
     assert obs.index("electrical_storage_soc") in seg.feature_indices
-    assert obs.index("electrical_storage_soc_ratio") in seg.feature_indices
 
 
 def test_classifies_per_asset_pv_to_sro(builder_and_obs):
@@ -393,16 +392,16 @@ def test_coverage_accounting_matches_spec(builder_and_obs):
         "district_carbon": 1,
         "district_pricing_current": 1,
         "district_pricing_forecast": 8,
-        "district_community_energy": 12,
+        "district_community_energy": 6,
         "district_community_headroom": 4,
-        "district_community_history": 2,
+        "district_community_history": 1,
         "district_community_forecast": 15,
         "district_meta": 3,
-        "building_storage_state": 2,
-        "building_charging_headroom": 8,
+        "building_storage_state": 1,
+        "building_charging_headroom": 6,
         "building_charging_violation": 1,
-        "building_energy_current": 15,
-        "building_energy_history": 4,
+        "building_energy_current": 8,
+        "building_energy_history": 1,
         "building_energy_forecast": 15,
         "building_meta": 3,
     }

@@ -8,6 +8,7 @@ from algorithms.comparators.observation_features import (
     READING_WIDTH,
     reading_features,
 )
+from algorithms.ti_marl.contracts.profile_registry import POLICY_METER_ALIASES
 
 # Derived service forecasts or private EV rows can expose clean simulator state during faults.
 # Take connected-vehicle data only through the charger and retain the quality on each primitive.
@@ -102,14 +103,19 @@ def released_parts(snapshot, site):
     for part in snapshot.parts_for(site):
         if not part.policy_input or len(part.values) != 1:
             continue
+        name = POLICY_METER_ALIASES.get(part.observation_id, part.observation_id)
         if part.sensor_type in {"community_aggregate_service", "building_meter", "pv_monitor"}:
             # Priority for duplicate fields is local meter, published aggregate, then PV module.
             priority = {"building_meter": 0, "community_aggregate_service": 1, "pv_monitor": 2}
-            old = shared.get(part.observation_id)
+            old = shared.get(name)
             if old is None or priority[part.sensor_type] < priority[old.sensor_type]:
-                shared[part.observation_id] = part
+                shared[name] = part
+            elif part.sensor_type == old.sensor_type and name != part.observation_id:
+                shared[name] = part
         else:
-            equipment.setdefault(part.sensor_id, {})[part.observation_id] = part
+            record = equipment.setdefault(part.sensor_id, {})
+            if name not in record or name != part.observation_id:
+                record[name] = part
     return shared, equipment
 
 

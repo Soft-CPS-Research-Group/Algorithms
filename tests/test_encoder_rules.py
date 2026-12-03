@@ -1,4 +1,5 @@
 import numpy as np
+from gymnasium.spaces import Box
 
 from utils.wrapper_citylearn import Wrapper_CityLearn
 from utils.preprocessing import NormalizeWithMissing, PeriodicNormalization
@@ -29,9 +30,7 @@ class MinimalEnv:
                 },
             )()
         ]
-        self.action_space = [
-            type("space", (), {"high": np.array([1]), "low": np.array([-1])})()
-        ]
+        self.action_space = [Box(np.array([-1], dtype=np.float32), np.array([1], dtype=np.float32))]
         self.action_names = ["a1"]
         self.reward_function = type("reward", (), {"__dict__": {"param": 1}})()
         self.time_steps = 1

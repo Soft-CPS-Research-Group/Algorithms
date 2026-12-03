@@ -1,4 +1,5 @@
 import numpy as np
+from gymnasium.spaces import Box
 
 from utils.wrapper_citylearn import Wrapper_CityLearn
 
@@ -27,12 +28,12 @@ class DummyEnv:
     def __init__(self):
         self.observation_names = [["feat1", "feat2"], ["feat3"]]
         self.observation_space = [
-            type("space", (), {"high": np.array([1, 1]), "low": np.array([0, 0])})(),
-            type("space", (), {"high": np.array([1]), "low": np.array([0])})(),
+            Box(np.array([0, 0], dtype=np.float32), np.array([1, 1], dtype=np.float32)),
+            Box(np.array([0], dtype=np.float32), np.array([1], dtype=np.float32)),
         ]
         self.action_space = [
-            type("space", (), {"high": np.array([1]), "low": np.array([-1])})(),
-            type("space", (), {"high": np.array([1]), "low": np.array([-1])})(),
+            Box(np.array([-1], dtype=np.float32), np.array([1], dtype=np.float32)),
+            Box(np.array([-1], dtype=np.float32), np.array([1], dtype=np.float32)),
         ]
         self.action_names = ["a1", "a2"]
         self.reward_function = type("reward", (), {"__dict__": {"param": 1}})()

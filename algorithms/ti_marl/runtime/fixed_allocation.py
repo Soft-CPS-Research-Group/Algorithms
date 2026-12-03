@@ -20,6 +20,7 @@ SLOT_METERS = (
     "connected_ev_battery_capacity_kwh",
     "hours_until_departure",
     "connected_state",
+    "applied_power_kw",
     "last_applied_power_kw",
     "electrical_storage_soc",
     "remaining_energy_kwh",
@@ -44,6 +45,8 @@ def slot_limit_reading(snapshot, site, key, kind, site_meters):
             else limit.constraint_id.split(":", 1)[-1]
         )
         reading = site_meters.get(field)
+        if kind == "charging_headroom_kw":
+            reading = site_meters.get("building_import_headroom_kw", reading)
         if reading is None or not reading.valid:
             missing.append(reading)
         else:
