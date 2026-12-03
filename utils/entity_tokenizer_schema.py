@@ -357,6 +357,20 @@ def _validate_rule_5_action_field_coverage(
         )
 
 
+def declared_asset_widths(cfg: EntityTokenizerConfig, entity_specs: Mapping | None) -> Dict[str, int]:
+    """Size initially absent asset types from the simulator's entity schema."""
+    tables = (entity_specs or {}).get("tables", {})
+    asset_types = {
+        **cfg.ca_types,
+        **{name: spec for name, spec in cfg.sro_types.items() if isinstance(spec, SroPerAssetTypeConfig)},
+    }
+    return {
+        name: len(features)
+        for name, spec in asset_types.items()
+        if (features := tables.get(spec.entity_table, {}).get("features"))
+    }
+
+
 def validate_against_payload(
     cfg: EntityTokenizerConfig,
     sample: EntityPayloadSample,

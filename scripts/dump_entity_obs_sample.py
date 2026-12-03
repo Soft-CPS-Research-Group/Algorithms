@@ -12,7 +12,7 @@ new asset type, adapter emission order changed).
 Usage:
 
     python scripts/dump_entity_obs_sample.py \\
-        --config configs/templates/dynamic/rule_based_entity_dynamic_assets_only_local.yaml \\
+        --config configs/templates/dynamic/rbc_basic_entity_dynamic_assets_only_local.yaml \\
         --output configs/tokenizers/fixtures/entity_obs_sample.json
 
 Any entity-mode config works. Row values are dropped — only ``id`` is

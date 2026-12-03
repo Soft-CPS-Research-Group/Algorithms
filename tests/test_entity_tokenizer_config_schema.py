@@ -55,10 +55,10 @@ def test_default_payload_sample_loads_from_repo():
     from utils.entity_tokenizer_schema import _load_default_sample
 
     sample = _load_default_sample()
-    # Simulator 1.7.0 entity_v1 catalog (regenerate with
+    # SoftCPS 3.0.1 entity_v1 catalog (regenerate with
     # scripts/dump_entity_obs_sample.py when the public schema changes).
-    assert len(sample.feature_names_per_table["district"]) == 83
-    assert len(sample.feature_names_per_table["building"]) == 72
+    assert len(sample.feature_names_per_table["district"]) == 72
+    assert len(sample.feature_names_per_table["building"]) == 47
     assert "district__hour" in sample.feature_names_per_table["district"]
     assert (
         "non_shiftable_load" in sample.feature_names_per_table["building"]

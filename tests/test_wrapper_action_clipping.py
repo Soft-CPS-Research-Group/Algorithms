@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import numpy as np
+from gymnasium.spaces import Box
 
 from utils.wrapper_citylearn import Wrapper_CityLearn
 
 
-class _Space:
-    def __init__(self, low, high):
-        self.low = np.array(low, dtype=np.float64)
-        self.high = np.array(high, dtype=np.float64)
+def _space(low, high):
+    return Box(
+        np.asarray(low, dtype=np.float64), np.asarray(high, dtype=np.float64), dtype=np.float64
+    )
 
 
 class _DummyEnv:
@@ -22,8 +23,8 @@ class _DummyEnv:
 
     def __init__(self):
         self.observation_names = [["obs_0"]]
-        self.observation_space = [_Space([0.0], [1.0])]
-        self.action_space = [_Space([-1.0, 0.0], [1.0, 1.0])]
+        self.observation_space = [_space([0.0], [1.0])]
+        self.action_space = [_space([-1.0, 0.0], [1.0, 1.0])]
         self.action_names = [["a", "b"]]
         self.reward_function = type("reward", (), {})()
         self.time_steps = 1

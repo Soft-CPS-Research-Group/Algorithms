@@ -392,7 +392,9 @@ class SoftCPSRewardFeedback:
                     # The AC charger reading includes losses. The battery terminal
                     # ledger measures energy actually accepted in this interval.
                     charge = _interval_value(battery, "gross_energy_charge", step)
-                    efficiency = getattr(battery, "round_trip_efficiency", None)
+                    efficiency = getattr(battery, "one_way_efficiency", None)
+                    if efficiency is None:
+                        efficiency = getattr(battery, "round_trip_efficiency", None)
                     if charge is None or efficiency is None or not 0 < efficiency <= 1:
                         return {}
                     accepted_kwh = float(charge) * float(efficiency)

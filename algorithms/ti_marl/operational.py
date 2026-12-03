@@ -193,8 +193,12 @@ class OperatingControl:
         if decision_step is not None and metered_step is not None and decision_step > 0:
             pv_lag_steps = decision_step - metered_step
         pv_lag_steps = getattr(self.compiler, "pv_measurement_lag_steps", pv_lag_steps)
+        settled_meters = (
+            meta.get("temporal_semantics", {}).get("realized_measurements") == "t_minus_1_settled"
+        )
         enriched = self.forecasts.snapshot(
-            snapshot, records, now, error_kw=self.reservation_error, pv_lag_steps=pv_lag_steps,
+            snapshot, records, now, error_kw=self.reservation_error,
+            load_lag_steps=int(settled_meters), pv_lag_steps=1 if settled_meters else pv_lag_steps,
             forecast_disturbances=forecast_disturbances,
         )
         bounds = reservation_envelopes(
@@ -202,7 +206,8 @@ class OperatingControl:
             frozen_calibration=self.forecasts.frozen_calibration,
         )
         decision_background = None
-        if metered_step is not None and not getattr(self, "requires_public_service_contracts", False):
+        if (metered_step is not None and not settled_meters
+                and not getattr(self, "requires_public_service_contracts", False)):
             record = meta.get("algorithms_decision_background")
             decision_background = {}
             if isinstance(record, Mapping) and record.get("time_step") == snapshot.time_step:

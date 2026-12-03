@@ -64,6 +64,7 @@ from algorithms.utils.citylearn_local_action_safety import (
 from utils.entity_tokenizer_schema import (
     EntityPayloadSample,
     EntityTokenizerConfig,
+    declared_asset_widths,
     load_entity_tokenizer_config,
     validate_against_payload,
 )
@@ -1283,10 +1284,11 @@ class AgentTransformerPPO(BaseAgent):
         metadata: Optional[Dict[str, Any]],
     ) -> List[_PerBuildingState]:
         building_names = (metadata or {}).get("building_names")
+        asset_widths = declared_asset_widths(self._tokenizer_config, (metadata or {}).get("entity_specs"))
         return [
             self._build_one_per_building_state(
                 building_names[b] if building_names and b < len(building_names) and building_names[b] else f"building_{b}",
-                list(obs_n), list(act_n),
+                list(obs_n), list(act_n), asset_widths,
             )
             for b, (obs_n, act_n) in enumerate(zip(observation_names, action_names))
         ]
@@ -1296,6 +1298,7 @@ class AgentTransformerPPO(BaseAgent):
         building_id: str,
         observation_names: List[str],
         action_names: List[str],
+        asset_widths: Dict[str, int],
     ) -> _PerBuildingState:
         layout = self._layout_builder.build(
             building_id, observation_names, action_names
@@ -1313,7 +1316,7 @@ class AgentTransformerPPO(BaseAgent):
                 f"{layout.ca_action_names!r} does not match action_names "
                 f"{tuple(action_names)!r} for building {building_id!r}."
             )
-        type_input_dims = self._compute_type_input_dims(layout)
+        type_input_dims = self._compute_type_input_dims(layout, asset_widths)
         tokenizer = EntityObservationTokenizer(
             tokenizer_config=self._tokenizer_config,
             d_model=self._d_model,
@@ -1414,7 +1417,9 @@ class AgentTransformerPPO(BaseAgent):
         #    (per-type weight sharing); a different feature COUNT for a type
         #    that already has weights is a hard fail.
         new_dims = self._compute_type_input_dims(new_layout)
-        for tname, dim in new_dims.items():
+        active_types = {segment.type_name for segment in new_layout.segments}
+        for tname in active_types:
+            dim = new_dims[tname]
             if tname not in state.tokenizer.projections:
                 # New type appearing — that's an unrecoverable schema change.
                 raise ValueError(
@@ -1474,22 +1479,13 @@ class AgentTransformerPPO(BaseAgent):
             )
 
     def _compute_type_input_dims(
-        self, layout: BuildingTokenLayout
+        self, layout: BuildingTokenLayout, asset_widths: Dict[str, int] | None = None
     ) -> Dict[str, int]:
         """Per-type input dim derived from segment widths.
 
-        NFC is hard-coded to 1. Declared types absent from the layout get a
-        placeholder dim equal to their declared ``input_dim_fallback`` so
-        the per-type projection is sized correctly from the start. This
-        matters under dynamic topology: when a previously-empty type later
-        gains its first instance (e.g. a topology event adds the first EV
-        charger to a building), the new segment width will equal the
-        fallback and the existing projection will accept it without the
-        feature-count-drift fail-fast in :meth:`_handle_topology_change`.
-
-        If the placeholder were always 1, any later real instance with
-        ``input_dim_fallback > 1`` would force a hard failure, even though
-        no learning has yet happened on that type's weights.
+        A type can appear after a topology event. Size its projection from the
+        simulator's declared asset width, or the tokenizer's fallback if no
+        width is available.
         """
         nfc_name = self._tokenizer_config.nfc.type_name
         dims: Dict[str, int] = {nfc_name: 1}
@@ -1504,6 +1500,8 @@ class AgentTransformerPPO(BaseAgent):
                     f"{existing} vs {new}"
                 )
             dims[seg.type_name] = new
+        for tname, width in (asset_widths or {}).items():
+            dims.setdefault(tname, width)
         for tname, ca_cfg in self._tokenizer_config.ca_types.items():
             dims.setdefault(tname, int(ca_cfg.input_dim_fallback))
         for tname, sro_cfg in self._tokenizer_config.sro_types.items():

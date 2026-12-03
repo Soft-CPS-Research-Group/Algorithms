@@ -120,8 +120,15 @@ def live_rating_kw(meters, declared, *, export, phase=None):
     """Recover the rating from SoftCPS's signed headroom and the matching meter."""
     prefix = f"charging_phase_{phase}" if phase else "charging_building"
     headroom = meters.get(prefix + ("_export" if export else "") + "_headroom_kw")
-    net = (meters.get(f"charging_phase_{phase}_power_kw") if phase
-           else meters.get("charging_total_service_power_kw", meters.get("net_power_kw")))
+    if phase is None:
+        headroom = meters.get(
+            "building_export_headroom_kw" if export else "building_import_headroom_kw", headroom
+        )
+    net = (
+        meters.get(f"charging_phase_{phase}_power_kw")
+        if phase
+        else meters.get("charging_total_service_power_kw", meters.get("net_power_kw"))
+    )
     if net is None or headroom is None:
         return declared
     rating = max(0.0, headroom + (-net if export else net))
@@ -131,10 +138,13 @@ def live_rating_kw(meters, declared, *, export, phase=None):
 def _running_tail_max_kw(values, steps, dt, first_kw, peak_kw):
     """Cap each future nonnegative slot by the total energy left after this one."""
     remaining = values.get("remaining_energy_kwh")
+    hours = dt / 3600.0
     current = values.get("current_step_energy_kwh")
+    power = values.get("current_step_power_kw")
+    if current is None and power is not None:
+        current = power * hours
     if steps < 2 or first_kw is None or remaining is None or current is None:
         return None
-    hours = dt / 3600.0
     # The two native meter readings are stored as floats. Round their
     # difference upwards before treating it as a physical upper bound.
     slack = 1e-6 * max(1.0, abs(remaining), abs(current), peak_kw * hours)
@@ -538,7 +548,8 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
                     if (group.group_id not in coeff or group.group_type == "deferrable"
                             or getattr(group, "retired_pending_service", False)):
                         continue
-                    power = by_sensor.get(group.module_id, {}).get("last_applied_power_kw")
+                    readings = by_sensor.get(group.module_id, {})
+                    power = readings.get("applied_power_kw", readings.get("last_applied_power_kw"))
                     if power is None and group.output_unconfirmed:
                         # Reconstruct the worst background when the last
                         # command is also unknown.

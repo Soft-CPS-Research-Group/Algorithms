@@ -205,6 +205,13 @@ def _requested_measurement(building, devices, limits, seconds):
     return _electrical_measurement(total, phases, limits, seconds)
 
 
+def _service_limits_at(building):
+    from citylearn.internal.grid_availability import total_limits_at
+
+    limits = building._electrical_service_limits
+    return {**limits, "total": total_limits_at(building, limits.get("total", {}))}
+
+
 def measure_requested_exceedance(env, snapshot, building_names, action_names, actions):
     """Measure the submitted SoftCPS slots before the simulator advances."""
     by_name = {building.name: building for building in env.buildings}
@@ -220,7 +227,7 @@ def measure_requested_exceedance(env, snapshot, building_names, action_names, ac
                 building, snapshot.groups_for(site), row, seconds / 3600, allow_unbound_zeros=True
             )
             measurement = _requested_measurement(
-                building, devices, building._electrical_service_limits, seconds
+                building, devices, _service_limits_at(building), seconds
             )
         except ReservationUnavailable:
             return None
@@ -465,7 +472,7 @@ class RequestedActionAudit:
             # Preserve the interval's ratings even if a topology event changes them after dispatch.
             limits = {}
             if building.electrical_service_enabled:
-                source = building._electrical_service_limits
+                source = _service_limits_at(building)
                 limits = {
                     "total": dict(source.get("total", {})),
                     "per_phase": {p: dict(row) for p, row in source.get("per_phase", {}).items()},

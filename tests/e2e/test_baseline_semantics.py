@@ -193,7 +193,7 @@ def test_portuguese_dataset_complete_job_and_portable_policy(cls, tmp_path):
 
 
 @pytest.mark.parametrize("cls", [NormalPolicy, NormalNoBatteryPolicy])
-def test_bau_two_equal_chargers_share_physical_limit(tmp_path, cls):
+def test_bau_two_chargers_share_physical_limit_by_feasible_power(tmp_path, cls):
     from copy import deepcopy
 
     schema_path = schema_with_request(tmp_path)
@@ -250,9 +250,18 @@ def test_bau_two_equal_chargers_share_physical_limit(tmp_path, cls):
             if n.startswith("electric_vehicle_storage")
         ]
         assert ev_actions == [1.0, 1.0]
-        env.step(actions)
         chargers = env.buildings[0].electric_vehicle_chargers
+        feasible = [
+            charger.preview_power_kw(action)
+            for charger, action in zip(chargers, ev_actions, strict=True)
+        ]
+        assert all(power > 0.0 for power in feasible)
+        assert sum(feasible) > 4.0
+        energy_limit = 4.0 * env.seconds_per_time_step / 3600.0
+        env.step(actions)
         energy = [float(c.electricity_consumption[0]) for c in chargers]
-        assert energy == pytest.approx([0.5, 0.5], abs=1e-6)
+        assert energy == pytest.approx(
+            [energy_limit * power / sum(feasible) for power in feasible], abs=1e-6
+        )
     finally:
         env.close()

@@ -59,7 +59,14 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
                 return None
             previous = 0.0
         else:
-            previous = 0.0 if background is not None else readings.get((group.module_id, "last_applied_power_kw"))
+            previous = (
+                0.0
+                if background is not None
+                else readings.get(
+                    (group.module_id, "applied_power_kw"),
+                    readings.get((group.module_id, "last_applied_power_kw")),
+                )
+            )
             if previous is None:
                 return None
             rating = (

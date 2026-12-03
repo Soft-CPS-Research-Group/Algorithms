@@ -788,12 +788,12 @@ def test_weather_nowcast_obeys_issue_and_fit_cutoffs(tmp_path):
         (before["solar_kw"][8] + expectation) / 2, abs=1e-5
     )
     assert medium.predict(pv_moved, later_weather, [issue])[0] == pytest.approx(expectation)
-    assert after["non_shiftable_kw"][1] == pytest.approx(series.non_shiftable_load.iat[issue] * 4)
+    assert after["non_shiftable_kw"][1] == pytest.approx(series.non_shiftable_load.iat[issue - 1] * 4)
     assert after["solar_kw"][1] == pytest.approx(reference[0], abs=1e-5)
     origins = np.arange(fit_end, issue - 1)
     err_load = 4 * (
         series.non_shiftable_load.to_numpy()[origins + 1]
-        - series.non_shiftable_load.to_numpy()[origins]
+        - series.non_shiftable_load.to_numpy()[origins - 1]
     )
     err_pv = pv[origins + 1] - model.predict(pv, w, origins)
     np.testing.assert_allclose(

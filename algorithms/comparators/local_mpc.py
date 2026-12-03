@@ -311,18 +311,32 @@ class SiteMPC(MILPPolicy):
         is_running = read("running") > 0.5
         if not is_running and read("pending") <= 0.5:
             return empty
-        first, last = (
-            int(read("earliest_start_time_step")),
-            int(read("latest_start_time_step")),
-        )
-        if not is_running and (first > now or last < now):
-            return empty
         # Use only the request currently announced by the site. A profile
         # lookup cannot introduce an unseen arrival or a future programme.
         schedule = self._source(root, declaration["flexibility_schedule_file"])
-        match = schedule.loc[
-            (schedule.earliest_start_time_step == first) & (schedule.latest_start_time_step == last)
-        ]
+        settled_meters = getattr(getattr(self, "live", None), "settled_meters", False)
+        step_hours = 0.25
+        if settled_meters and is_running:
+            latest = round(read("hours_until_latest_start") / step_hours)
+            deadline = round(read("hours_until_deadline") / step_hours)
+            match = schedule.loc[
+                (schedule.earliest_start_time_step <= now)
+                & ((schedule.latest_start_time_step - now).clip(lower=0) == latest)
+                & ((schedule.deadline_time_step - now).clip(lower=0) == deadline)
+            ]
+        else:
+            if settled_meters:
+                last = now + round(read("hours_until_latest_start") / step_hours)
+                first = last - round(read("start_window_width_hours") / step_hours)
+            else:
+                first = int(read("earliest_start_time_step"))
+                last = int(read("latest_start_time_step"))
+            if not is_running and (first > now or last < now):
+                return empty
+            match = schedule.loc[
+                (schedule.earliest_start_time_step == first)
+                & (schedule.latest_start_time_step == last)
+            ]
         trace = getattr(self, "serving_evidence", None)
         if trace is not None:
             key = declaration["flexibility_schedule_file"]
@@ -350,14 +364,17 @@ class SiteMPC(MILPPolicy):
         if is_running:
             remaining = int(read("remaining_duration_steps"))
             tail = profile[-remaining:] if 0 < remaining <= len(profile) else ()
+            energy_now = (
+                read("current_step_power_kw") * step_hours
+                if settled_meters
+                else read("current_step_energy_kwh")
+            )
             if (
                 not tail
                 or not math.isclose(
                     sum(tail), read("remaining_energy_kwh"), rel_tol=1e-5, abs_tol=1e-5
                 )
-                or not math.isclose(
-                    tail[0], read("current_step_energy_kwh"), rel_tol=1e-5, abs_tol=1e-5
-                )
+                or not math.isclose(tail[0], energy_now, rel_tol=1e-5, abs_tol=1e-5)
             ):
                 raise SiteUnavailable(f"unconfirmed remaining load profile for {aid}")
             key = f"{self.site}::{aid}::{request.cycle_id}"
@@ -419,7 +436,7 @@ class SiteMPC(MILPPolicy):
             lambda key: live.read("building", self.site, key),
         )
         self.current_limits = definition["electrical_service"]["limits"]
-        load_now = self._local("non_shiftable_load")
+        load_now = None if live.settled_meters else self._local("non_shiftable_load")
         # Zero-capacity placeholders describe sites awaiting commissioning. Use only
         # the currently attached nameplate, including its acknowledged overrides.
         attached = live.has_pv(self.site)
@@ -432,7 +449,7 @@ class SiteMPC(MILPPolicy):
         pv_active = scale > 0
         # Both the issued and perfect readers supply physical kWh to the numerical model.
         panel = definition.pop("pv", None)
-        solar = live.current_solar(self.site)
+        solar = None if live.settled_meters else live.current_solar(self.site)
         pv_now = abs(solar or 0.0)
         if not pv_active and pv_now > 1e-5:
             raise SiteUnavailable("measured PV generation without an attached PV model")
@@ -463,14 +480,14 @@ class SiteMPC(MILPPolicy):
         running: RunningCycles = {}
         passive_frame = None
 
-        def received(channel: str, current: float, scale: float) -> list[float]:
+        def received(channel: str, current: float | None, scale: float) -> list[float]:
             sources = forecast.contributors if isinstance(forecast, JoinedForecast) else (forecast,)
             if any(
                 row["interval_seconds"] != 900 or row["valid_from_seconds"] % 900 for row in sources
             ):
                 raise ValueError("LocalMPC requires forecasts on the 15-minute grid")
-            values = [current]
-            for t in range(now + 1, end):
+            values = [] if current is None else [current]
+            for t in range(now + len(values), end):
                 source = forecast
                 if channel == "expected_arrivals_kw" and isinstance(forecast, JoinedForecast):
                     # The expected arrivals accompany the load revision selected for this delivery.
@@ -506,7 +523,8 @@ class SiteMPC(MILPPolicy):
                     data = self.boundary.perfect(
                         self.site, self._source(root, name), now, end, scale
                     )
-                    data.loc[0, ["non_shiftable_load", "solar_generation"]] = [load_now, pv_now]
+                    if not live.settled_meters:
+                        data.loc[0, ["non_shiftable_load", "solar_generation"]] = [load_now, pv_now]
                     if (
                         stage.forecast_candidate == "four_matching_days_with_ev"
                         and "expected_arrivals_kw" not in forecast
@@ -519,7 +537,9 @@ class SiteMPC(MILPPolicy):
                     data = pd.DataFrame(
                         {
                             "non_shiftable_load": received("non_shiftable_kw", load_now, 0.25),
-                            "solar_generation": received("solar_kw", pv_now, 0.25)
+                            "solar_generation": received(
+                                "solar_kw", None if live.settled_meters else pv_now, 0.25
+                            )
                             if pv_active
                             else np.zeros(size),
                         }
@@ -682,8 +702,11 @@ class SiteMPC(MILPPolicy):
         pv = np.asarray(passive_frame["solar_generation"], dtype=float) / problem.timestep_hours
         import_reserve = error_load + np.minimum(pv, error_pv)
         export_reserve = error_pv + np.minimum(load, error_load)
-        import_reserve[0] = 0.0
-        export_reserve[0] = self.current_pv_bounds_kw[1] - self.current_pv_bounds_kw[0]
+        if live.settled_meters:
+            self.current_pv_bounds_kw = (max(0.0, pv[0] - error_pv), pv[0] + error_pv)
+        else:
+            import_reserve[0] = 0.0
+            export_reserve[0] = self.current_pv_bounds_kw[1] - self.current_pv_bounds_kw[0]
         return replace(
             problem,
             stationary_storage=storage,
@@ -715,6 +738,9 @@ class LiveObservation:
         self.missing = missing
         self.connections = ev_connections(tables, payload.get("edges", {}))
         meta = payload.get("meta", {})
+        self.settled_meters = (
+            meta.get("temporal_semantics", {}).get("realized_measurements") == "t_minus_1_settled"
+        )
         self.version = meta.get("topology_version")
         status = meta.get("runtime_status")
         self.status = announced_runtime_status(status) if status is not None else None

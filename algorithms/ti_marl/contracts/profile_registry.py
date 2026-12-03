@@ -10,6 +10,13 @@ from typing import Any, Dict, Mapping
 
 PROFILE_VERSION = "ti_marl_capability_profiles_v1"
 
+# These policy vector labels predate the simulator's entity feature names.
+POLICY_METER_ALIASES = {
+    "applied_power_kw": "last_applied_power_kw",
+    "building_import_headroom_kw": "charging_building_headroom_kw",
+    "building_export_headroom_kw": "charging_building_export_headroom_kw",
+}
+
 SUPPORTED_ROLES = ("consumer", "producer", "prosumer")
 SUPPORTED_AGENT_TYPES = (
     "residential",
@@ -23,13 +30,17 @@ SUPPORTED_UNITS = {
     "EUR/kWh",
     "boolean",
     "count",
+    "deg_c",
     "fraction",
     "h",
     "index",
     "kW",
     "kWh",
+    "kgco2_per_kwh",
+    "percent",
     "scalar",
     "timestamp",
+    "w_per_m2",
 }
 
 # Public channel names are semantic types, not deployment bindings. New
@@ -154,10 +165,13 @@ def canonical_unit(raw: str | None, name: str) -> str:
         "ratio": "fraction",
         "flag": "boolean",
         "eur_per_kwh": "EUR/kWh",
+        "currency_per_kwh": "EUR/kWh",
         "time_step": "timestamp",
         "count": "count",
         "index": "index",
         "scalar": "scalar",
+        "unitless": "scalar",
+        "code": "index",
     }
     if raw:
         return aliases.get(str(raw).strip().lower(), str(raw))
