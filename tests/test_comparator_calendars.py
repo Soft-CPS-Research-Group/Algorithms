@@ -17,6 +17,7 @@ from algorithms.runtime.inputs import validate_inputs
 from algorithms.runtime.resume import capture_runtime, restore_runtime, resume_signature
 from algorithms.utils.replay_memory import chapter7_replay_memory
 from scripts.prepare_comparator_calendar import schedule, training_windows
+from scripts.prepare_timarl_chapter7 import REFERENCE, load_calendar, training_job
 
 
 def test_budget_uses_one_clean_segment_per_community_including_successor():
@@ -49,6 +50,35 @@ def test_budget_uses_one_clean_segment_per_community_including_successor():
         assert any(lo <= a < b <= hi for lo, hi in options["segments"])
     with pytest.raises(ValueError, match="overlap"):
         training_windows({**windows, "training_eligible_segments": [{"step_window": [0, 2801]}]})
+
+
+def test_timarl_phase_recipes_use_registered_inputs_and_budget(tmp_path):
+    example = {
+        "community_id": "draw-1",
+        "dataset_path": "/data/datasets/cap7-draw-1/schema.json",
+        "issued_forecasts_path": "/data/datasets/cap7-draw-1/forecasts.jsonl",
+        "simulation_start_time_step": 15,
+        "simulation_end_time_step": 40,
+        "random_seed": 22,
+    }
+    calendar = tmp_path / "calendar.yaml"
+    calendar.write_text(yaml.safe_dump([example]))
+    site = load_calendar(calendar, 25)
+    with pytest.raises(ValueError, match="25 transitions; expected 5"):
+        load_calendar(calendar, 5)
+    calendar.write_text(yaml.safe_dump([{**example, "simulation_end_time_step": 20}]))
+    coordinator = load_calendar(calendar, 5)
+    reference = yaml.safe_load(REFERENCE.read_text())
+    registry = Path("/data/datasets/cap7-registry/interfaces")
+    site_config = training_job(reference, site, registry, 22, "local")
+    coordinator_config = training_job(
+        reference, coordinator, registry, 22, "coordinator", Path("/data/checkpoints/prepared.pth")
+    )
+    assert site_config["simulator"]["dataset_name"] == "cap7-draw-1"
+    assert site_config["training"]["community_episodes"][0]["community_id"] == "draw-1"
+    assert coordinator_config["checkpointing"]["resume_mode"] == "weights"
+    assert coordinator_config["checkpointing"]["restore_optimizers"] is False
+    assert coordinator_config["evaluation"]["episodes"] == 0
 
 
 @pytest.mark.parametrize("recipe", ["padded-mappo", "mappo-lagrangian"])

@@ -7,11 +7,20 @@ import numpy as np
 import pytest
 from scipy.optimize import Bounds, LinearConstraint
 
+from algorithms.configuration.comparators import ArchiveOracleSettings
+from algorithms.configuration.milp import MILPHyperparameters, WeeklyOracleHyperparameters
 from algorithms.oracles import perfect_foresight_milp as backend
 from algorithms.oracles.total_energy_milp import (
     TotalEnergyProblem,
     solve_total_energy_schedule,
 )
+
+
+def test_ideal_teacher_disables_affected_presolve_without_changing_other_defaults():
+    teacher = ArchiveOracleSettings(forecast="perfect_week", continuation_hours=24)
+    assert teacher.solver_presolve is False
+    assert MILPHyperparameters().solver_presolve is True
+    assert WeeklyOracleHyperparameters(forecast="perfect_week").solver_presolve is True
 
 
 def test_week_boundary_service_and_cost_solve_without_native_crash():

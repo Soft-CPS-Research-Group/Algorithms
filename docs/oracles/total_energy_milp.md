@@ -20,6 +20,8 @@ Install the `solver` extra for local planning. The runtime uses the pinned
 1.8 build can crash on a valid Core30 weekly service problem. A missing standalone
 solver is an explicit installation error; it does not select the older build.
 
+The GNN-DT ideal-information teacher and the Chapter 7 weekly oracle recipe use `solver_presolve: false`. HiGHS 1.16 can recurse in dual simplex with presolve on while solving the weekly EV service model. The same objective, constraints, continuation and MIP acceptance criteria apply with presolve disabled. Other MILP recipes can set `solver_presolve` explicitly in their hyperparameters.
+
 ## Solve and replay an isolated week
 
 Start with a [Core30 evaluation configuration](../../configs/templates/baselines/core30/milp_community.yaml). Point `simulator.dataset_path` at the evaluation schema. Set `simulation_end_time_step` to the start plus 672 and `episode_time_steps` to 673 (672 transitions of 15 minutes). Use one deterministic evaluation episode, zero training episodes and the same market and seed as the candidate.

@@ -12,6 +12,7 @@ class MILPHyperparameters(StrictModel):
     terminal_storage_soc: float = Field(default=0.5, ge=0, le=0.99, allow_inf_nan=False)
     time_limit_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     solver_threads: int = Field(default=1, ge=1)
+    solver_presolve: bool = True
     mip_relative_gap: float = Field(default=0.001, ge=0, le=0.01, allow_inf_nan=False)
     forecast: Literal["perfect_24h"] = "perfect_24h"
     physics: Literal["conservative", "simulator_linear"] = "simulator_linear"

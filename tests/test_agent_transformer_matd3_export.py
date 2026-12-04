@@ -7,6 +7,7 @@ import numpy as np
 import onnx
 import pytest
 
+from algorithms.configuration.common import BundleConfig
 from tests.test_agent_transformer_matd3 import _ACTION_NAMES, _config, _make_agent, _transition
 from tests.test_agent_transformer_matd3_wrapper_integration import (
     _attach_layout,
@@ -65,7 +66,13 @@ def test_exported_model_matches_deterministic_actor(tmp_path: Path) -> None:
     evaluator = ReferenceEvaluator(str(tmp_path / metadata["artifacts"][0]["path"]))
     actual = evaluator.run(None, {"encoded_obs": observation[None, :]})[0]
 
-    assert actual == pytest.approx(expected, abs=1.0e-5)
+    tolerances = BundleConfig()
+    np.testing.assert_allclose(
+        actual,
+        expected,
+        atol=tolerances.verification_atol,
+        rtol=tolerances.verification_rtol,
+    )
     batch_actual = evaluator.run(
         None,
         {"encoded_obs": np.stack((observation, observation), axis=0)},

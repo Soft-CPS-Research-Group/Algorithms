@@ -241,15 +241,39 @@ def measure_requested_exceedance(env, snapshot, building_names, action_names, ac
 def _applied_measurement(building, step, limits, seconds, phase_names):
     energy = _reading(getattr(building, "net_electricity_consumption", None), step)
     total = None if energy is None else energy * 3600 / seconds
-    # SoftCPS 2.2's per-phase histories hold the allocator output, before equipment
-    # execution. Only the single-phase meter is also an observed phase balance.
     phases = {"L1": total} if phase_names == ("L1",) else {}
+    source = "site_meter" if total is not None else None
+    allocation = getattr(building, "_electrical_service_allocation", None)
+    if (
+        total is not None
+        and len(phase_names) > 1
+        and getattr(building, "_charging_constraints_enabled", False)
+        and getattr(building, "_electrical_service_enabled", False)
+        and callable(
+            getattr(
+                getattr(building, "_ops_service", None),
+                "record_settled_electrical_service_state",
+                None,
+            )
+        )
+        and allocation is not None
+        and allocation[0] == step
+    ):
+        # Older SoftCPS versions recorded only the request allocator's estimates.
+        history = getattr(building, "_charging_phase_power_history_kw", {})
+        settled = {phase: _reading(history.get(phase), step) for phase in phase_names}
+        if all(value is not None for value in settled.values()) and math.isclose(
+            math.fsum(settled.values()), total, rel_tol=1e-6, abs_tol=1e-5
+        ):
+            phases = settled
+            source = "site_meter_and_settled_simulator_phase_balance"
     result = _electrical_measurement(total, phases, limits, seconds)
+    result["source"] = source
     if result["exceedance_kwh"] is None:
         result["reason"] = (
             "missing applied site meter"
             if total is None
-            else "SoftCPS lacks metered post-execution phase balances or applicable ratings"
+            else "missing reconciled post-execution phase balances or applicable ratings"
         )
     return result
 
