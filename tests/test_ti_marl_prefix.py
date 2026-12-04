@@ -497,7 +497,10 @@ def test_site_decisions_overlap_and_are_independent_of_table_order(tmp_path, mon
             outputs.append({b.agent_id: [(d.mode, d.fraction) for d in b.decisions] for b in result.executed})
         for site in sites:
             assert [d[0] for d in outputs[0][site]] == [d[0] for d in outputs[1][site]]
-            assert [d[1] for d in outputs[0][site]] == pytest.approx([d[1] for d in outputs[1][site]])
+            # Reordering the batch can change the last bits of the float32 attention output.
+            assert [d[1] for d in outputs[0][site]] == pytest.approx(
+                [d[1] for d in outputs[1][site]], abs=1e-7
+            )
 
 
 def test_actor_weights_choose_between_certified_allocations(tmp_path):

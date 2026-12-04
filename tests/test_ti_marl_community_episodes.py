@@ -399,8 +399,13 @@ def test_public_job_exports_ordered_community_evidence(tmp_path, monkeypatch):
     recipe = _recipe(tmp_path)
     recipe["outputs"] = {"model_artifacts": "bundle"}
     environments = []
+    output = tmp_path / "jobs" / "synthetic-ti-marl-calendar"
 
     def factory(**kwargs):
+        if not environments:
+            initial = json.loads((output / "progress" / "progress.json").read_text())
+            assert initial["step_total"] == 2
+            assert initial["global_step_total"] == 6
         env = SyntheticCommunity(**kwargs)
         environments.append(env)
         return env
@@ -409,7 +414,6 @@ def test_public_job_exports_ordered_community_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(SoftCPSRewardFeedback, "transition_info", lambda *args: {})
     job.run_experiment(recipe, "synthetic-ti-marl-calendar", tmp_path)
 
-    output = tmp_path / "jobs" / "synthetic-ti-marl-calendar"
     result = json.loads((output / "results" / "result.json").read_text())
     assert result["status"] == "completed"
     assert len(environments) == 3 and all(env.closed for env in environments)

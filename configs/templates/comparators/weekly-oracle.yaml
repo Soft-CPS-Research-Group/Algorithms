@@ -47,6 +47,7 @@ pipeline:
   hyperparameters:
     forecast: perfect_week
     continuation_hours: 24
+    solver_presolve: false
     time_limit_seconds: 300
     mip_relative_gap: 0.01
 outputs:

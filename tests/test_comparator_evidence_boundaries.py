@@ -9,9 +9,31 @@ import torch
 
 from algorithms.comparators.gnn_dt import GRAPH_SCHEMA, feature_width, load_trajectories
 from algorithms.comparators.paspo import deterministic_beta
+from algorithms.runtime.action_audit import _applied_measurement
 from algorithms.runtime.annual_handover import verify_annual_origin
 from algorithms.runtime.chapter7_selection import THESIS_PROFILE, verify_confirmation_selection
 from algorithms.runtime.evaluation import policy_digest
+
+
+def test_settled_phase_violation_needs_same_interval_and_meter_reconciliation():
+    building = SimpleNamespace(
+        net_electricity_consumption=[1.5],
+        _charging_constraints_enabled=True,
+        _electrical_service_enabled=True,
+        _electrical_service_allocation=(0, 0.0),
+        _charging_phase_power_history_kw={"L1": [4.0], "L2": [1.0], "L3": [1.0]},
+        _ops_service=SimpleNamespace(record_settled_electrical_service_state=lambda: None),
+    )
+    phases = ("L1", "L2", "L3")
+    limits = {"total": {"import_kw": 9.0}, "per_phase": {p: {"import_kw": 3.0} for p in phases}}
+    measured = _applied_measurement(building, 0, limits, 900, phases)
+    assert measured["exceedance_kwh"] == pytest.approx(0.25)
+    assert measured["source"] == "site_meter_and_settled_simulator_phase_balance"
+    building._electrical_service_allocation = (1, 0.0)
+    assert _applied_measurement(building, 0, limits, 900, phases)["exceedance_kwh"] is None
+    building._electrical_service_allocation = (0, 0.0)
+    building._charging_phase_power_history_kw["L1"] = [7.0]
+    assert _applied_measurement(building, 0, limits, 900, phases)["exceedance_kwh"] is None
 
 
 @pytest.mark.parametrize(
@@ -282,7 +304,10 @@ def test_thesis_minibatches_cover_the_rollout_once_per_epoch(variant):
     assert sorted(torch.cat(batches).tolist()) == list(range(128))
 
 
-@pytest.mark.parametrize("variant,frozen", [("V1-Independent", True), ("V2-Site-Return", False), ("V5-Choice-Critic", False)])
+@pytest.mark.parametrize(
+    "variant,frozen",
+    [("V1-Independent", True), ("V2-Site-Return", False), ("V5-Choice-Critic", False)],
+)
 def test_entity_mappo_keeps_frozen_forecast_calibration_after_reset(variant, frozen):
     from algorithms.ti_marl.operational import OperatingControl
 

@@ -89,6 +89,7 @@ class MILPPolicy(BaseAgent):
             time_limit_seconds=self.settings.time_limit_seconds,
             mip_relative_gap=self.settings.mip_relative_gap,
             threads=self.settings.solver_threads,
+            presolve=self.settings.solver_presolve,
             # A per-solve service allowance can accumulate after each measured
             # reset when a terminal EV target is physically unreachable.
             lexicographic_shortfall_tolerance_kwh=(

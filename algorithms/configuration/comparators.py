@@ -196,6 +196,8 @@ class LagrangianStage(MAPPOStage):
 class ArchiveOracleSettings(WeeklyOracleHyperparameters):
     forecast: Literal["perfect_week"] = "perfect_week"
     continuation_hours: Literal[24] = 24
+    # HiGHS 1.16 can crash during the weekly teacher's EV service solve with presolve.
+    solver_presolve: bool = False
     time_limit_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
     mip_relative_gap: float = Field(default=0.01, ge=0, le=0.01, allow_inf_nan=False)
 

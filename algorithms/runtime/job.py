@@ -335,6 +335,18 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
             if configured_step_total is not None
             else None
         )
+        community_source = None
+        if calendar := config["training"].get("community_episodes"):
+            from algorithms.runtime.community_episodes import CommunityEpisodeSource
+
+            community_source = CommunityEpisodeSource(
+                config, path_info["simulation_data_dir"], env_factory=CityLearnEnv
+            )
+            first = calendar[0]
+            configured_step_total = (
+                first["simulation_end_time_step"] - first["simulation_start_time_step"]
+            )
+            configured_global_step_total = community_source.total_transitions()
 
         progress_payload: dict[str, Any] = {
             "episode": 0,
@@ -360,13 +372,8 @@ def _run_experiment(config_path, job_id, base_dir, path_info):
         # Environment construction is shared with preflight and research utilities.
         simulator_cfg = config["simulator"]
         logger.info("Loading simulator and dataset {}", simulator_cfg.get("dataset_name"))
-        community_source = initial_community = None
-        if config["training"].get("community_episodes"):
-            from algorithms.runtime.community_episodes import CommunityEpisodeSource
-
-            community_source = CommunityEpisodeSource(
-                config, path_info["simulation_data_dir"], env_factory=CityLearnEnv
-            )
+        initial_community = None
+        if community_source is not None:
             initial_community = community_source.open(0, training=True)
             env = initial_community.adapter.env
         else:
