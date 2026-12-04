@@ -278,6 +278,52 @@ def test_generator_reuses_a_returning_charger_and_keeps_a_clones_wiring():
     assert action["parameter"]["bounds"] == [0.0, 11.0]
 
 
+def test_generator_registers_a_dynamic_episode_from_the_dataset_origin(monkeypatch):
+    from scripts import generate_typed_interfaces as generator
+
+    site = "Building_1"
+    specs = entity_specs((site,))
+    specs["tables"]["pv"]["ids"] = [f"{site}/pv"]
+    payload = entity_payload((site,))
+    schema = {
+        "simulation_start_time_step": 40,
+        "buildings": {site: {}},
+        "topology_events": [
+            {"time_step": 45, "operation": "remove_asset", "target_member_id": site,
+             "target_asset_type": "pv", "target_asset_id": "original-panel"},
+            {"time_step": 46, "operation": "remove_asset", "target_member_id": site,
+             "target_asset_type": "electrical_storage", "target_asset_id": "original-battery"},
+        ],
+    }
+
+    class DiscoveryEnvironment:
+        entity_specs = specs
+
+        def reset(self):
+            return payload, {}
+
+        def close(self):
+            pass
+
+    simulator = {"dataset_path": "community.json", "simulation_start_time_step": 50,
+                 "simulation_end_time_step": 60, "episode_time_steps": [(55, 60)]}
+
+    def build_env(config):
+        assert config["simulator"]["simulation_start_time_step"] == 40
+        assert config["simulator"]["episode_time_steps"] == [(40, 41)]
+        return DiscoveryEnvironment()
+
+    monkeypatch.setattr(generator, "_resolve_citylearn_schema_input", lambda *_: schema)
+    monkeypatch.setattr(generator, "_build_env", build_env)
+    _, _, bindings = generator.generate_for_config({"simulator": simulator})
+    assert simulator["simulation_start_time_step"] == 50
+    assert bindings["agents"][site]["sensors"]["pv_1"] == {
+        "entity_type": "pv", "entity_id": f"{site}/pv", "allow_absent": True, "observations": {},
+    }
+    assert bindings["agents"][site]["actuators"]["battery_1"]["allow_absent"] is True
+    assert "allow_absent" not in bindings["agents"][site]["sensors"]["charger_1"]
+
+
 def test_phase_limit_aliases_are_canonical_in_generated_and_authored_interfaces(tmp_path):
     from scripts.generate_typed_interfaces import _building_constraints
 

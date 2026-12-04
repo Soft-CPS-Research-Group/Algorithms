@@ -44,6 +44,11 @@ SENSOR_TYPES = {
     "deferrable_appliance": "deferrable_appliance",
     "pv": "pv_monitor",
 }
+SINGLE_ASSET_IDS = {
+    "pv": "pv",
+    "electrical_storage": "electrical_storage",
+    "storage": "electrical_storage",
+}
 
 
 def _pairs(raw: Any) -> list[tuple[int, int]]:
@@ -617,7 +622,9 @@ def generate_simulator_bindings(
     declared = (schema or {}).get("buildings", {})
     active = set(specs["tables"]["building"].get("ids", []))
     removed = {
-        (str(event.get("target_member_id")), str(event.get("target_asset_id")))
+        (str(event.get("target_member_id")), str(SINGLE_ASSET_IDS.get(
+            event.get("target_asset_type"), event.get("target_asset_id")
+        )))
         for event in (schema or {}).get("topology_events", ())
         if event.get("operation") == "remove_asset"
     }
@@ -895,6 +902,40 @@ def write_generated(
     )
 
 
+def generate_for_config(config: Mapping[str, Any]) -> tuple[
+    Mapping[str, Mapping[str, Any]], list[Mapping[str, Any]], Mapping[str, Any]
+]:
+    """Discover one registry from the dataset origin for all of its dynamic episodes."""
+    simulator = config["simulator"]
+    schema = _resolve_citylearn_schema_input(
+        simulator["dataset_path"],
+        simulator,
+    )
+    if not isinstance(schema, Mapping):
+        schema = {}
+    if schema.get("topology_events"):
+        # A late reset has already applied asset commissions and retirements.
+        # Register from the origin so augment_dynamic_assets sees each change once.
+        start = schema.get("simulation_start_time_step") or 0
+        config = {**config, "simulator": {
+            **simulator,
+            "simulation_start_time_step": start,
+            "episode_time_steps": [(start, start + 1)],
+        }}
+    env = _build_env(config)
+    try:
+        payload, _ = env.reset()
+        specs = env.entity_specs
+        interfaces, coverage = generate(specs, payload, schema)
+        future_bindings = augment_dynamic_assets(interfaces, schema, specs) if schema else {}
+        bindings = generate_simulator_bindings(
+            specs, payload, interfaces, future_bindings, schema=schema,
+        )
+        return interfaces, coverage, bindings
+    finally:
+        env.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
@@ -907,34 +948,13 @@ def main() -> int:
     args = parser.parse_args()
     raw = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     config = validate_config(raw).to_dict()
-    schema = _resolve_citylearn_schema_input(
-        config["simulator"]["dataset_path"],
-        config["simulator"],
-    )
-    if not isinstance(schema, Mapping):
-        schema = {}
-    env = _build_env(config)
-    payload, _ = env.reset()
-    interfaces, coverage = generate(env.entity_specs, payload, schema)
-    future_bindings: Mapping[tuple[str, str], str] = {}
-    if schema:
-        future_bindings = augment_dynamic_assets(
-            interfaces,
-            schema,
-            env.entity_specs,
-        )
+    interfaces, coverage, bindings = generate_for_config(config)
     write_generated(
         Path(args.output).expanduser().resolve(),
         interfaces,
         coverage,
         source=str(config["simulator"]["dataset_path"]),
-        simulator_bindings=generate_simulator_bindings(
-            env.entity_specs,
-            payload,
-            interfaces,
-            future_bindings,
-            schema=schema,
-        ),
+        simulator_bindings=bindings,
         overwrite=args.overwrite,
     )
     print(

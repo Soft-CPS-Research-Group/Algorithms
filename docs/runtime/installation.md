@@ -17,7 +17,7 @@ Select extras for the work being performed:
 
 | Extra | Purpose |
 | --- | --- |
-| `training` | SoftCPS REC Simulator 3.0.1 with Parquet support, PyTorch, numerical runtime and telemetry |
+| `training` | SoftCPS REC Simulator 3.0.2 with Parquet support, PyTorch, numerical runtime and telemetry |
 | `export` | ONNX serialization and replay verification |
 | `tracking` | MLflow 2.19 |
 | `offline` | Parquet transition datasets and streaming JSON archives |
@@ -58,7 +58,7 @@ AI Training workspace. The worker mounts the registered dataset at
 dataset files in their original relative locations.
 
 Select the image built for the target worker. The standard and Union Blackwell
-images install SoftCPS 3.0.1 from `requirements.txt`. Generate typed interfaces
+images install SoftCPS 3.0.2 from `requirements.txt`. Generate typed interfaces
 and simulator bindings against the selected dataset and simulator version.
 Check recorded observation layouts before reusing checkpoints from an earlier
 simulator.

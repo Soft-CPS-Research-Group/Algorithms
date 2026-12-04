@@ -19,35 +19,35 @@ simulator:
   central_agent: false
   random_seed: 22
   building_ids:
-    - PT-S0023
-    - PT-S0035
-    - PT-S0059
-    - PT-S0084
-    - PT-S0086
-    - PT-S0090
+    - PT-S0003
+    - PT-S0031
+    - PT-S0052
+    - PT-S0072
     - PT-S0103
     - PT-S0109
-    - PT-S0113
-    - PT-S0117
-    - PT-S0125
-    - PT-S0153
+    - PT-S0111
+    - PT-S0115
+    - PT-S0142
+    - PT-S0161
+    - PT-S0164
     - PT-S0168
-    - PT-S0175
-    - PT-S0186
-    - PT-S0199
-    - PT-S0211
-    - PT-S0229
-    - PT-S0236
-    - PT-S0244
-    - PT-S0269
-    - PT-S0270
-    - PT-S0302
-    - PT-S0335
-    - PT-S0341
+    - PT-S0169
+    - PT-S0174
+    - PT-S0230
+    - PT-S0237
+    - PT-S0242
+    - PT-S0256
+    - PT-S0259
+    - PT-S0281
+    - PT-S0293
+    - PT-S0328
+    - PT-S0330
+    - PT-S0336
+    - PT-S0342
     - PT-S0343
-    - PT-S0344
-    - PT-S0350
     - PT-S0351
+    - PT-S0355
+    - PT-S0359
     - PT-S0392
   reward_function: RewardFunction
   community_market:

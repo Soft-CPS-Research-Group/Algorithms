@@ -19,7 +19,7 @@ simulator:
   central_agent: false
   random_seed: 22
   building_ids:
-  - PT-S0335
+  - PT-S0330
   reward_function: RewardFunction
   community_market:
     enabled: true
@@ -51,10 +51,10 @@ pipeline:
     issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
     coordinator_condition: neutral
     fixed_modes:
-      PT-S0335:battery_1: IDLE
-      PT-S0335:charger_1: CHARGE_EV
-      PT-S0335:charger_2: CHARGE_EV
-      PT-S0335:deferrable_1: IDLE
+      PT-S0330:battery_1: IDLE
+      PT-S0330:charger_1: CHARGE_EV
+      PT-S0330:charger_2: CHARGE_EV
+      PT-S0330:deferrable_1: IDLE
     sample_domain_budget_seconds: 60
     # Example includes 672 BAU preparation intervals plus 672 online transitions.
     short_budget_transitions: 1344
