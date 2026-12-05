@@ -337,3 +337,22 @@ def test_ramp_relabel_uses_training_scales_for_community_and_member_terms(tmp_pa
         ramp_weight=0.5, ramp_terms="community",
     )
     assert float(community_only[0]._rewards[1]) == pytest.approx(-1.0 - 0.5 * 2 / 4)
+
+
+def _calendar(n=2):
+    return [
+        {"community_id": f"block-{i}", "dataset_path": "./datasets/x/schema.json",
+         "simulation_start_time_step": 96 * i, "simulation_end_time_step": 96 * i + 96,
+         "random_seed": 22, "topology_mode": "static"}
+        for i in range(n)
+    ]
+
+
+def test_fixed_rule_and_frozen_offline_policy_can_score_a_calendar():
+    raw = _template()
+    raw.pop("job", None)
+    raw["training"].update(episodes=2, community_episodes=_calendar())
+    assert validate_config(raw).training.community_episodes
+    offline = _final_iql_stage(optimizer_seeds=[1])
+    offline["training"].update(episodes=2, community_episodes=_calendar())
+    assert validate_config(offline).pipeline[0].frozen
