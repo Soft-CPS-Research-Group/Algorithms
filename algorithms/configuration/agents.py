@@ -1706,11 +1706,29 @@ class OfflineTrainingConfig(BaseModel):
         return self
 
 
+class OfflineFallbackPolicy(BaseModel):
+    """Rule that serves members for which no offline policy was fitted."""
+
+    model_config = ConfigDict(extra="forbid")
+    algorithm: Literal[
+        "RBCBasicPolicy", "RBCSmartLocalPolicy", "RBCSmartPolicy", "RBCCommunityPolicy"
+    ]
+    hyperparameters: Dict[str, Any] = Field(default_factory=dict)
+
+
 class OfflineAgentHyperparameters(BaseModel):
     model_config = ConfigDict(extra="forbid", protected_namespaces=())
     model_dir: Optional[str] = Field(default=None, min_length=1)
     offline_training: Optional[OfflineTrainingConfig] = None
     device: str = "cpu"
+    fallback_policy: Optional[OfflineFallbackPolicy] = None
+    rule_members: Optional[List[str]] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def rule_members_need_a_rule(self):
+        if self.rule_members and self.fallback_policy is None:
+            raise ValueError("rule_members requires fallback_policy")
+        return self
 
     @model_validator(mode="after")
     def require_one_policy_source(self):
@@ -1729,6 +1747,11 @@ class OfflineAgentStageConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_training_parameters(self):
+        if self.hyperparameters.fallback_policy is not None and self.algorithm in {
+            "BCAgent",
+            "IQLAgent",
+        }:
+            raise ValueError("A fallback rule requires an entity offline policy")
         training = self.hyperparameters.offline_training
         if training is not None:
             from algorithms.configuration.offline import validate_offline_parameters
@@ -1747,6 +1770,12 @@ class OfflineAgentStageConfig(BaseModel):
             ):
                 raise ValueError("Cohort and seed selection require an entity offline policy")
             training.parameters = validate_offline_parameters(self.algorithm, training.parameters)
+            if (
+                training.parameters.get("checkpoint") == "final"
+                and len(training.optimizer_seeds or ()) > 1
+            ):
+                # Several optimizer seeds are reduced to one by validation MSE.
+                raise ValueError("checkpoint='final' uses one optimizer seed per job")
         return self
 
 

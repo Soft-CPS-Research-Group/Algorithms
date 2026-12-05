@@ -98,11 +98,20 @@ class ActionAuditConfig(BaseModel):
     reservation_budget_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
 
 
+class OfflineTransitionsConfig(BaseModel):
+    """Record the deterministic episode's transitions for offline training."""
+
+    data_seed: int = Field(ge=0, strict=True)
+    episode_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", max_length=80)
+    split: Literal["train", "validation", "test", "smoke"]
+
+
 DEFAULT_PROGRESS_UPDATE_INTERVAL = 25
 
 
 class TrackingConfig(BaseModel):
     action_audit: Optional[ActionAuditConfig] = None
+    offline_transitions: Optional[OfflineTransitionsConfig] = None
     metrics_enabled: bool = True
     mlflow_enabled: bool = Field(default=False, description="If false, skips MLflow tracking")
     tags: Dict[str, Any] = Field(

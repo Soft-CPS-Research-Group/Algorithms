@@ -33,6 +33,14 @@ from algorithms.configuration.model import StrictModel as BaseModel
 from algorithms.configuration.profiles import resolve_profile, validate_capabilities
 from algorithms.registry import agent_spec, import_symbol
 
+CALENDAR_OFFLINE_POLICIES = frozenset({"IQLEntityAgent", "BCEntityAgent", "CQLEntityAgent"})
+CALENDAR_FIXED_POLICIES = CALENDAR_OFFLINE_POLICIES | {
+    "RBCBasicPolicy",
+    "RBCSmartLocalPolicy",
+    "RBCSmartPolicy",
+    "RBCCommunityPolicy",
+}
+
 
 class ProjectConfig(BaseModel):
     schema_version: Literal["algorithms.config.v1"] = SCHEMA_VERSION
@@ -132,19 +140,23 @@ class ProjectConfig(BaseModel):
                     stage.algorithm in {"PaddedMAPPO", "MAPPOLagrangian"}
                     and stage.hyperparameters.reference_sites is None
                 )
+            # A fixed policy (offline or rule) is scored over the calendar's windows.
+            fixed_policy = stage.algorithm in CALENDAR_FIXED_POLICIES and (
+                stage.algorithm not in CALENDAR_OFFLINE_POLICIES or stage.frozen
+            )
             if (
                 self.job.profile != "train"
                 or len(self.pipeline) != 1
-                or stage.frozen
-                or not supports_calendar
+                or (stage.frozen and not fixed_policy)
+                or not (supports_calendar or fixed_policy)
                 or self.simulator.interface != "entity"
                 or self.simulator.central_agent
                 or self.training.simulators != 1
             ):
                 raise ValueError(
-                    "community_episodes requires one trainable thesis TIMARL stage or a "
-                    "PaddedMAPPO or MAPPOLagrangian with reference_sites=null, using one "
-                    "simulator and per-site entity actions"
+                    "community_episodes requires one trainable thesis TIMARL stage, a "
+                    "PaddedMAPPO or MAPPOLagrangian with reference_sites=null, or one fixed "
+                    "rule or frozen offline policy, using one simulator and per-site entity actions"
                 )
             if self.checkpointing.resume_mode == "episode":
                 raise ValueError(
@@ -209,6 +221,18 @@ class ProjectConfig(BaseModel):
             or self.pipeline[0].count != 1
         ):
             raise ValueError("Action auditing requires one controller and per-site entity actions")
+        if self.tracking.offline_transitions is not None and (
+            self.simulator.interface != "entity"
+            or self.simulator.central_agent
+            or self.simulator.topology_mode != "static"
+            or self.training.episodes != 0
+            or self.evaluation.episodes != 1
+            or len(self.pipeline) != 1
+        ):
+            raise ValueError(
+                "Offline transitions record one deterministic static-entity episode "
+                "of one controller (training.episodes=0, evaluation.episodes=1)"
+            )
         week = self.evaluation.comparison_week
         if week is not None:
             sim = self.simulator
