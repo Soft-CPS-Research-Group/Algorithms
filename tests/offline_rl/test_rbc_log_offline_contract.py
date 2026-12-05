@@ -298,3 +298,42 @@ def test_rule_members_require_a_named_rule():
 
     with pytest.raises(ValueError, match="requires fallback_policy"):
         OfflineAgentHyperparameters(model_dir="x", rule_members=["A"])
+
+
+def test_ramp_relabel_uses_training_scales_for_community_and_member_terms(tmp_path):
+    import pandas as pd
+
+    def rows(seed, nets, community):
+        out = []
+        for member, series in nets.items():
+            for t, net in enumerate(series):
+                out.append({
+                    "seed": seed, "reward": -1.0, "base_reward": -1.0, "terminated": 0, "truncated": 0,
+                    "obs_dim": 1, "action_dim": 1, "building_id": member, "source_step": t, "timestep": t,
+                    "duration_seconds": 900.0, "building_net_energy_kwh": net,
+                    "ramp_abs_kw": community[t], "has_previous_executed_interval": int(t > 0),
+                    "obs__building::A::load": 0.0, "next_obs__building::A::load": 0.0,
+                    "action__electrical_storage": 0.0,
+                })
+        return pd.DataFrame(out)
+
+    # Member powers (kW) A: 4, 8, 4; B: 0, 0, 4 -> |dp| A: 4, 4; B: 0, 4 -> s_p = 4.
+    rows(1, {"A": [1.0, 2.0, 1.0], "B": [0.0, 0.0, 1.0]}, [0.0, 2.0, 6.0]).to_parquet(tmp_path / "seed_1_a.parquet")
+    rows(2, {"A": [1.0, 3.0, 3.0]}, [0.0, 8.0, 0.0]).to_parquet(tmp_path / "seed_2_a.parquet")
+    train, val, spec, _ = load_entity_dataset(
+        tmp_path, obs_dim=1, action_dim=1, train_data_seeds=[1], val_seeds=[2], ramp_weight=0.5,
+    )
+    info = spec.reward_normalisation["ramp_relabel"]
+    assert info["reward_scale"] == 1.0 and info["community_ramp_scale_kw"] == 4.0
+    assert info["member_ramp_scale_kw"] == 4.0
+    # Training row A, t=1: -1 - 0.5 * 1 * (2/4 + 4/4) = -1.75.
+    expected = {(0, 0): -1.0, (0, 1): -1.75, (0, 2): -1.0 - 0.5 * (6 / 4 + 4 / 4)}
+    assert float(train._rewards[1]) == pytest.approx(expected[(0, 1)])
+    assert float(train._rewards[2]) == pytest.approx(expected[(0, 2)])
+    # Validation uses training scales: A, t=1: dP 8, dp 8.
+    assert float(val._rewards[1]) == pytest.approx(-1.0 - 0.5 * (8 / 4 + 8 / 4))
+    community_only = load_entity_dataset(
+        tmp_path, obs_dim=1, action_dim=1, train_data_seeds=[1], val_seeds=[2],
+        ramp_weight=0.5, ramp_terms="community",
+    )
+    assert float(community_only[0]._rewards[1]) == pytest.approx(-1.0 - 0.5 * 2 / 4)

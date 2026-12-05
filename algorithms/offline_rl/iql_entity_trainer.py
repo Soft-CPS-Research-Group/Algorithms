@@ -157,6 +157,8 @@ def train_entity_single_seed(
     }
     if getattr(config, "reward_normalisation", "none") != "none":
         objective["reward_normalisation"] = config.reward_normalisation
+    if getattr(config, "ramp_weight", 0.0) > 0:
+        objective["ramp"] = [float(config.ramp_weight), config.ramp_terms]
 
     # Early-return if this seed already finished successfully.
     seed_done_path = output_dir / "seed.done"
@@ -179,7 +181,7 @@ def train_entity_single_seed(
 
     load_split = _load_split or cohort_dataset_loader(
         data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits,
-        getattr(config, "reward_normalisation", "none"),
+        getattr(config, "reward_normalisation", "none"), getattr(config, "ramp_weight", 0.0), getattr(config, "ramp_terms", "community_and_member"),
     )
     train_ds, val_ds, spec, standardiser = load_split()
     device = _resolve_device(config.device)
@@ -503,7 +505,7 @@ def train_entity_multi_seed(
 
     load_split = cohort_dataset_loader(
         data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits,
-        getattr(config, "reward_normalisation", "none"),
+        getattr(config, "reward_normalisation", "none"), getattr(config, "ramp_weight", 0.0), getattr(config, "ramp_terms", "community_and_member"),
     )
     for seed in seeds:
         seed_dir = output_root / f"seed_{seed}"

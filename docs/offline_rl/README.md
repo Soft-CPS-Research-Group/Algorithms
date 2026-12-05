@@ -105,3 +105,10 @@ actor becomes a likelihood cloner with the same network, loss and budget. Each s
 summary reports the share of advantage weights at `advantage_clip` and within 0.1 of 1,
 over all updates and over the last tenth. `rule_members` keeps named members on the
 `fallback_policy` even when a policy of their type exists.
+
+`ramp_weight` (IQL and CQL) relabels the recorded reward with a ramping penalty using
+training-only scales: `r = b - w * s_r * (|dP| / s_d + |dp_i| / s_p)`. `s_r` is the
+cohort's median absolute base reward, `s_d` the median positive community net-power
+change and `s_p` the cohort's median positive change of a member's own net power.
+`ramp_terms: community` keeps only the community term. Normalisation then applies to
+the relabelled reward. The scales are reported with the seed summary.
