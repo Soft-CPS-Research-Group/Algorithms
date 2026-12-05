@@ -148,7 +148,7 @@ class ComparatorView:
                 seconds,
                 metered_export_reserve=self.metered_export_reserve,
                 frozen_calibration=True,
-                initial_demand_kw=self.startup_demand,
+                initial_demand_kw=getattr(self, "startup_demand", None),
             )
 
     def snapshot_topology_state(self):
@@ -170,7 +170,7 @@ class ComparatorView:
                 self.forecasts.step_seconds,
                 metered_export_reserve=self.metered_export_reserve,
                 frozen_calibration=True,
-                initial_demand_kw=self.startup_demand,
+                initial_demand_kw=getattr(self, "startup_demand", None),
             )
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
