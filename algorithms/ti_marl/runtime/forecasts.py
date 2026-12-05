@@ -39,15 +39,35 @@ def causal_native_forecast(signal, config):
     return config.get("load_pv_method") == "daily_persistence"
 
 
-def native_calibration(path):
+def load_native_calibration(path):
     if not path:
-        return None
-    values = json.loads(Path(path).read_text(encoding="utf-8"))["margins_kw"]
+        return None, {}
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    values = record["margins_kw"]
     if not values or any(len(pair) != 2 or any(
         type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in pair
     ) for pair in values.values()):
         raise ValueError("Invalid frozen native demand and PV forecast margins")
-    return {site: tuple(pair) for site, pair in values.items()}
+    startup = record.get("startup_demand")
+    demand = {}
+    if startup is not None:
+        stop = record.get("start_step")
+        if (type(stop) is not int or stop < HORIZON or not isinstance(startup, dict)
+                or startup.get("step_window") != [stop - HORIZON, stop]
+                or startup.get("unit") != "kW" or startup.get("seconds_per_step") != BLOCK_SECONDS):
+            raise ValueError("Invalid startup demand meter window or units")
+        demand = startup.get("sites")
+        if (not isinstance(demand, dict) or not demand.keys() <= values.keys()
+                or any(not isinstance(row, list) or len(row) != HORIZON or any(
+                    type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in row
+                ) for row in demand.values())):
+            raise ValueError("Invalid site or readings in startup demand history")
+    return {site: tuple(pair) for site, pair in values.items()}, demand
+
+
+def native_calibration(path):
+    """Read only the physical forecast margins, including from earlier datasets."""
+    return load_native_calibration(path)[0]
 
 
 @dataclass(frozen=True)
@@ -186,7 +206,7 @@ class ForecastInputs:
 
     def __init__(
         self, step_seconds: float, *, metered_export_reserve=False, adaptive_reservation_error=None,
-        frozen_calibration=False,
+        frozen_calibration=False, initial_demand_kw=None,
     ):
         from algorithms.ti_marl.runtime.forecast_disturbances import ForecastDisturbances
 
@@ -196,7 +216,16 @@ class ForecastInputs:
         self.frozen_calibration = frozen_calibration
         self.calibration_cutoff = None
         self.issued_margins = {}
+        # Indices are relative to the dataset origin. They expire naturally even
+        # when a sub-window starts later. Policy meters have their own history.
         self.history = {}
+        if initial_demand_kw:
+            if step_seconds != BLOCK_SECONDS:
+                raise ValueError("Startup demand history requires quarter-hour decisions")
+            self.history = {
+                i - HORIZON: {site: (row[i], 1) for site, row in initial_demand_kw.items()}
+                for i in range(HORIZON)
+            }
         self.policy_history = {}
         self.pv_history = {}
         self.policy_pv_history = {}

@@ -95,6 +95,7 @@ class ComparatorView:
         self.archive = None  # The first attachment selects the correct community feed.
         self._native_calibration_path = None
         self.native_margins = None
+        self.startup_demand = {}
         self.archive_only = False
         self.forecasts = None
         self.snapshot = None
@@ -124,10 +125,11 @@ class ComparatorView:
         calibration = (metadata.get("community_episode") or {}).get(
             "native_forecast_calibration_path"
         ) or getattr(self.settings, "native_forecast_calibration_path", None)
-        if calibration != getattr(self, "_native_calibration_path", None):
-            from algorithms.ti_marl.runtime.forecasts import native_calibration
+        calibration_changed = calibration != getattr(self, "_native_calibration_path", None)
+        if calibration_changed:
+            from algorithms.ti_marl.runtime.forecasts import load_native_calibration
 
-            self.native_margins = native_calibration(calibration)
+            self.native_margins, self.startup_demand = load_native_calibration(calibration)
             self._native_calibration_path = calibration
         self.archive, self.archive_only = attach_issued_forecasts(
             self.archive, self.settings.issued_forecasts_path, metadata
@@ -141,9 +143,12 @@ class ComparatorView:
             action_names=action_names,
             action_space=action_space,
         )
-        if self.forecasts is None or self.forecasts.step_seconds != seconds:
+        if calibration_changed or self.forecasts is None or self.forecasts.step_seconds != seconds:
             self.forecasts = ForecastInputs(
-                seconds, metered_export_reserve=self.metered_export_reserve, frozen_calibration=True
+                seconds,
+                metered_export_reserve=self.metered_export_reserve,
+                frozen_calibration=True,
+                initial_demand_kw=getattr(self, "startup_demand", None),
             )
 
     def snapshot_topology_state(self):
@@ -165,6 +170,7 @@ class ComparatorView:
                 self.forecasts.step_seconds,
                 metered_export_reserve=self.metered_export_reserve,
                 frozen_calibration=True,
+                initial_demand_kw=getattr(self, "startup_demand", None),
             )
 
     def set_entity_observation_context(self, *, observation_payload, info=None):

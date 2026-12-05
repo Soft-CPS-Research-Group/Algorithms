@@ -390,16 +390,25 @@ def validate_inputs(config, schema):
     }
     if calibrations:
         from algorithms.comparators.mpc_data import calendar_origin
-        from algorithms.ti_marl.runtime.forecasts import native_calibration
+        from algorithms.ti_marl.runtime.forecasts import load_native_calibration
 
         schema_digest = file_hash(simulator["dataset_path"])
         origin = calendar_origin(schema, root)
         for path in calibrations:
             record = json.loads(path.read_text())
+            margins, startup = load_native_calibration(path)
+            if startup:
+                manifest = root / "manifest.json"
+                if not manifest.is_file() or not startup.keys() <= set(
+                    json.loads(manifest.read_text()).get("base_sites", [])
+                ):
+                    raise ValueError(
+                        f"Startup meter history includes a site outside the initial community: {path}"
+                    )
             if (
                 record.get("schema_sha256") != schema_digest
                 or pd.Timestamp(record["start_utc"]) != origin
-                or set(native_calibration(path)) != set(schema["buildings"])
+                or set(margins) != set(schema["buildings"])
             ):
                 raise ValueError(f"Native forecast calibration does not match this episode: {path}")
     for label, asset in assets:

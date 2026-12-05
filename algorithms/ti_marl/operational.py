@@ -23,7 +23,7 @@ from algorithms.ti_marl.runtime.forecasts import (
     OperatingSnapshot,
     SiteOutlook,
     policy_forecast_series,
-    native_calibration,
+    load_native_calibration,
     reservation_envelopes,
 )
 
@@ -48,7 +48,7 @@ class OperatingControl:
         self.archive_only = False
         self._default_calibration_path = hyper.get("native_forecast_calibration_path")
         self._native_calibration_path = self._default_calibration_path
-        self.native_margins = native_calibration(self._native_calibration_path)
+        self.native_margins, self.startup_demand = load_native_calibration(self._native_calibration_path)
         default_reward = "thesis_common_reward_v1" if self.thesis_method else "environment"
         self.reward_profile = hyper.get("operating_reward", default_reward)
         self.reference_sites = hyper.get("reference_sites")
@@ -128,8 +128,9 @@ class OperatingControl:
         calibration = (episode or {}).get("native_forecast_calibration_path") or getattr(
             self, "_default_calibration_path", None
         )
-        if calibration != getattr(self, "_native_calibration_path", None):
-            self.native_margins = native_calibration(calibration)
+        calibration_changed = calibration != getattr(self, "_native_calibration_path", None)
+        if calibration_changed:
+            self.native_margins, self.startup_demand = load_native_calibration(calibration)
             self._native_calibration_path = calibration
         if episode is not None and episode["calendar_episode"] != self._community_episode_index:
             self._community_episode_index = episode["calendar_episode"]
@@ -149,11 +150,12 @@ class OperatingControl:
             raise ValueError("Local decision steps must divide the 15-minute coordinator period")
         if self.manager and self.manager.matched and not math.isclose(seconds, BLOCK_SECONDS):
             raise ValueError("The matched learned coordinators require 15-minute decisions")
-        if self.forecasts is None or seconds != self.forecasts.step_seconds:
+        if calibration_changed or self.forecasts is None or seconds != self.forecasts.step_seconds:
             self.forecasts = ForecastInputs(
                 seconds, metered_export_reserve=self.metered_export_reserve,
                 adaptive_reservation_error=self.adaptive_reservation_error,
                 frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
+                initial_demand_kw=getattr(self, "startup_demand", None),
             )
 
     def on_episode_start(self, *, episode, training):
@@ -176,6 +178,7 @@ class OperatingControl:
                 self.forecasts.step_seconds, metered_export_reserve=self.metered_export_reserve,
                 adaptive_reservation_error=self.adaptive_reservation_error,
                 frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
+                initial_demand_kw=getattr(self, "startup_demand", None),
             )
         if self.manager:
             if self.manager.phase == "coordinator" and training:
