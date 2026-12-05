@@ -92,6 +92,8 @@ class ComparatorView:
         )
         self.codec = CityLearnTypedActionCodec()
         self.archive = None  # The first attachment selects the correct community feed.
+        self._native_calibration_path = None
+        self.native_margins = None
         self.archive_only = False
         self.forecasts = None
         self.snapshot = None
@@ -118,10 +120,20 @@ class ComparatorView:
         }
         if metadata.get("interface") != "entity":
             raise ValueError("The comparator requires the CityLearn entity interface")
+        calibration = (metadata.get("community_episode") or {}).get(
+            "native_forecast_calibration_path"
+        ) or getattr(self.settings, "native_forecast_calibration_path", None)
+        if calibration != getattr(self, "_native_calibration_path", None):
+            from algorithms.ti_marl.runtime.forecasts import native_calibration
+
+            self.native_margins = native_calibration(calibration)
+            self._native_calibration_path = calibration
         self.archive, self.archive_only = attach_issued_forecasts(
             self.archive, self.settings.issued_forecasts_path, metadata
         )
         seconds = float(metadata["seconds_per_time_step"])
+        if (metadata.get("community_episode") or {}).get("interface_paths"):
+            self.compiler = self.compiler.for_community(metadata)
         self.compiler.attach_entity_specs(metadata["entity_specs"], seconds_per_time_step=seconds)
         self.codec.attach(
             building_names=metadata["building_names"],

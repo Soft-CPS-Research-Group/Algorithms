@@ -1701,6 +1701,9 @@ class TypedController(BaseAgent):
         payload = torch.load(path, map_location=self.device, weights_only=False)
         if payload.get("format") != "ti_marl_checkpoint_v1":
             raise ValueError("Unsupported TIMARL checkpoint format")
+        # A frozen evaluation may use a different simulator seed from the training job.
+        self.checkpoint_training_seed = payload.get("configuration", {}).get("training", {}).get("seed")
+        self.checkpoint_training_step = payload["step"]
         if (
             self.behavior_cloning is not None
             and payload.get("behavior_cloning") is None

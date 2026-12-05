@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import json
 from collections import defaultdict
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -36,6 +37,17 @@ def causal_native_forecast(signal, config):
     if signal == "price":
         return config.get("price_source") in {"publication_aware_day_ahead_market_input", "daily_persistence"}
     return config.get("load_pv_method") == "daily_persistence"
+
+
+def native_calibration(path):
+    if not path:
+        return None
+    values = json.loads(Path(path).read_text(encoding="utf-8"))["margins_kw"]
+    if not values or any(len(pair) != 2 or any(
+        type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in pair
+    ) for pair in values.values()):
+        raise ValueError("Invalid frozen native demand and PV forecast margins")
+    return {site: tuple(pair) for site, pair in values.items()}
 
 
 @dataclass(frozen=True)
@@ -201,12 +213,13 @@ class ForecastInputs:
         self.disturbances = ForecastDisturbances()
         self.live = LiveForecasts()
 
-    def _causal_points(self, site, obs, origins, history, block, now, new_instant):
+    def _causal_points(self, site, obs, origins, history, block, now, new_instant, load_lag_steps=0):
         size = HORIZON + int(now % BLOCK_SECONDS != 0)
-        current_bin = history.setdefault(block, {})
         load = obs.get("non_shiftable_load")
         load_kw = None if load is None else load * 3600 / self.step_seconds
-        if new_instant and load_kw is not None:
+        measured_at = now - load_lag_steps * self.step_seconds
+        if new_instant and load_kw is not None and measured_at >= 0:
+            current_bin = history.setdefault(math.floor(measured_at / BLOCK_SECONDS), {})
             total, count = current_bin.get(site, (0.0, 0))
             current_bin[site] = (total + load_kw, count + 1)
         values = np.zeros((3, size))
@@ -236,6 +249,7 @@ class ForecastInputs:
         self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0,
         forecast_disturbances=None,
         load_lag_steps: int = 0,
+        native_margins=None,
     ) -> OperatingSnapshot:
         block = math.floor(now / BLOCK_SECONDS)
         if self.calibration_cutoff is None:
@@ -268,10 +282,10 @@ class ForecastInputs:
                         admitted[part.observation_id] = float(part.values[0])
                         admitted_origins[part.observation_id] = origin
             values, quality, native = self._causal_points(
-                site, observed, origins, self.history, block, now, new_instant,
+                site, observed, origins, self.history, block, now, new_instant, load_lag_steps,
             )
             policy_values, policy_quality, policy_native = self._causal_points(
-                site, admitted, admitted_origins, self.policy_history, block, now, new_instant,
+                site, admitted, admitted_origins, self.policy_history, block, now, new_instant, load_lag_steps,
             )
             record = issued.get(site)
             minimum = maximum = None
@@ -339,6 +353,10 @@ class ForecastInputs:
                 if error is not None:
                     self.issued_margins.setdefault(site, error)
                 error = self.issued_margins.get(site)
+            if native_margins is not None:
+                if record is not None or self.adaptive_reservation_error:
+                    raise ValueError("Frozen native forecast margins require the native forecast stream")
+                error = native_margins[site]
             feedback = self.feedback[site]
             # Only a fresh local meter can validate the forecast. The
             # policy can still consume stale estimates with a quality flag.

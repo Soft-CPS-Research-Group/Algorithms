@@ -1,0 +1,56 @@
+{
+  "training_seed": 72201,
+  "calendar_seed": 73201,
+  "checkpoint_interval": 2880,
+  "initial_checkpoints": 5,
+  "generator_sources": {
+    "builder/build.py": "9bd2d265df1da93e408b42881b752d0c70957b7a811c40880ba0307159374119",
+    "builder/protocol.py": "0c875eb119228c340d9f5455f379e90706a84ded83d00dea9c68e309a9821325",
+    "configs/thesis_protocol.yaml": "1eb046a8f9c26c48d3a68cc608f6a101607733bde577542f25174b9fbe03aa06",
+    "splits/temporal_windows.json": "aea237ba4defb00d181058b174cde38f8fea2c3c923c5c016ca9f20cc320994b",
+    "splits/train_sites.txt": "d087eada2a7abadf405bee72f0e0dc8026bbf39f98474f2910b6be432b084b56",
+    "library/pt_sites_v1/catalogs/sites.parquet": "e9b3c4a679599e5d5a9ed702a1da5e8ebea90fafbd3d26a7b0accde9a3f0fc3e"
+  },
+  "validation": {
+    "2023-02-01": {
+      "community": "modular_24/val_2023_feb",
+      "schema_sha256": "045602baf36f30d372a81897a91363ad689dcb399e01bee1eb30f645b9d8323c",
+      "content_sha256": "228af531e56d3c27dcc03d3e51bd828e444a36814a4951524e8c2c3a90dd55b0"
+    },
+    "2023-05-01": {
+      "community": "modular_24/val_2023_may",
+      "schema_sha256": "cf249696a5d2977e80dfd252387541f2cda70e746c34e98c63bea7620d251caa",
+      "content_sha256": "96af288f8b5316ca5456135beb8082972a774054ddd08127936892881d8852cb"
+    },
+    "2023-08-01": {
+      "community": "modular_24/val_2023_aug",
+      "schema_sha256": "1201972e2df123c4c36911b0e4cd1d228265366856b3610e3067a2599082eb23",
+      "content_sha256": "a81ee1e06fe72d00b9282f0766bd8984665b36f32c7e00ebe893f111e3b42c48"
+    },
+    "2023-11-01": {
+      "community": "modular_24/val_2023_nov",
+      "schema_sha256": "5f61f725dcbad0bc0c4e8cbdd9a7e12f6b4844aa033a04b6938b8a05f12d4d64",
+      "content_sha256": "90cd93bcf07664f402c67a0ea99e69cdb0872125a2b2d2f6886e31ba503369ee"
+    },
+    "2024-02-01": {
+      "community": "modular_24/val_2024_feb",
+      "schema_sha256": "baf208deb7d695cd2a216f30f69a556d117b2f4bbe534c335d8f4a134f1629e1",
+      "content_sha256": "248742ab8a112e88da5ed280fb664097ec0a3cb57637edafc411fc336c6949e9"
+    },
+    "2024-05-01": {
+      "community": "modular_24/val_2024_may",
+      "schema_sha256": "44f83649f620b9f15c765741251884c753de06dd43ededdae25df81ac0e15f97",
+      "content_sha256": "5c9b22bcdfdf12d83c01805580e4ee91d9ecb0f5c98727b701c1b4d8a18e7be1"
+    },
+    "2024-08-01": {
+      "community": "modular_24/val_2024_aug",
+      "schema_sha256": "1a1ebf6f0249f2ee95d602f9a6baa7aa5750bad97c34e75970b7b2ae5ce359e9",
+      "content_sha256": "18735505b118fa0cd059cc768823d46b603ef45be1a8a1a0364081b285affe6b"
+    },
+    "2024-11-01": {
+      "community": "modular_24/val_2024_nov",
+      "schema_sha256": "35549b759f82107f4b30773c2becadb425a9063692a613687deaa4cc9a2cb894",
+      "content_sha256": "954535b745d96002c0cb55ae892d3e16594cab87083f3ecd53ca1fbc2ac6e554"
+    }
+  }
+}

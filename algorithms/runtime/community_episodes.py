@@ -57,6 +57,9 @@ class CommunityEpisodeSource:
         self.directory = simulation_data_dir
         self.env_factory = env_factory
         self.calendar = config["training"]["community_episodes"]
+        self.has_episode_interfaces = any(
+            case.get("typed_interfaces_dir") for case in self.calendar
+        )
         self.inputs_by_episode: dict[int, dict[str, Any]] = {}
 
     def open(self, index: int, *, training: bool) -> OpenCommunityEpisode:
@@ -117,17 +120,29 @@ class CommunityEpisodeSource:
         if runtime.get("job_dir"):
             runtime["job_dir"] = str(Path(runtime["job_dir"]) / "community-inputs" / str(index + 1))
         case_config = {**self.config, "simulator": simulator, "runtime": runtime}
+        stage = self.config["pipeline"][0]
+        calibration = (case or {}).get("native_forecast_calibration_path") or stage[
+            "hyperparameters"
+        ].get("native_forecast_calibration_path")
+        interface_paths = {
+            key: (case or {}).get(key) or stage["hyperparameters"].get(key)
+            for key in ("typed_interfaces_dir", "simulator_bindings_path")
+        }
         if forecast_path and not Path(forecast_path).expanduser().is_file():
             raise FileNotFoundError(f"Community forecast archive does not exist: {forecast_path}")
-        if forecast_path:
-            stage = self.config["pipeline"][0]
-            parameters = {**stage["hyperparameters"], "issued_forecasts_path": forecast_path}
+        if forecast_path or calibration or (case and case.get("typed_interfaces_dir")):
+            overrides = {"issued_forecasts_path": forecast_path} if forecast_path else {}
+            if calibration:
+                overrides["native_forecast_calibration_path"] = calibration
+            if case and case.get("typed_interfaces_dir"):
+                overrides.update(interface_paths)
+            parameters = {**stage["hyperparameters"], **overrides}
             case_config["pipeline"] = [{**stage, "hyperparameters": parameters}]
             tracking = self.config.get("tracking", {})
             if settings := tracking.get("action_audit"):
                 case_config["tracking"] = {
                     **tracking,
-                    "action_audit": {**settings, "issued_forecasts_path": forecast_path},
+                    "action_audit": {**settings, **overrides},
                 }
         adapter = SimulatorAdapter(
             create_environment(case_config, self.directory, env_factory=self.env_factory)
@@ -141,6 +156,8 @@ class CommunityEpisodeSource:
                 "dataset_path": simulator["dataset_path"],
                 "input_identity": runtime.get("input_identity"),
                 "issued_forecasts_path": forecast_path,
+                **({"native_forecast_calibration_path": calibration} if calibration else {}),
+                **({"interface_paths": interface_paths} if self.has_episode_interfaces else {}),
                 "random_seed": simulator.get("random_seed"),
                 "window": [
                     simulator.get("simulation_start_time_step"),

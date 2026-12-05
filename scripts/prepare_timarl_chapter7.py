@@ -28,8 +28,12 @@ def load_calendar(path: Path, budget: int) -> list[CommunityEpisodeConfig]:
     steps = sum(case.simulation_end_time_step - case.simulation_start_time_step for case in cases)
     if steps != budget:
         raise ValueError(f"{path} has {steps} transitions; expected {budget}")
-    if any(not case.issued_forecasts_path for case in cases):
-        raise ValueError(f"Every episode in {path} needs its own issued forecast archive")
+    if any(
+        not (case.issued_forecasts_path or case.native_forecast_calibration_path) for case in cases
+    ):
+        raise ValueError(
+            f"Each episode in {path} needs issued forecasts or calibrated native forecasts"
+        )
     return cases
 
 
@@ -62,6 +66,8 @@ def training_job(reference, cases, interfaces, seed, phase, checkpoint=None):
         "simulator_bindings_path": str(interfaces / "technology_bindings/simulator.yaml"),
         "issued_forecasts_path": first.issued_forecasts_path,
     }
+    if first.native_forecast_calibration_path:
+        paths["native_forecast_calibration_path"] = first.native_forecast_calibration_path
     config["tracking"]["action_audit"].update(paths)
     config["pipeline"][0]["hyperparameters"].update(
         **paths,

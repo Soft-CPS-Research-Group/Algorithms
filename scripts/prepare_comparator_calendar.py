@@ -56,11 +56,29 @@ def sample_window(segments, length, rng):
     raise AssertionError("Training window index outside its domain")
 
 
-def schedule(protocol, root, seed, budget, *, sample, pick_sites, catalogue, segments, pool):
+def schedule(
+    protocol,
+    root,
+    seed,
+    budget,
+    *,
+    sample,
+    pick_sites,
+    catalogue,
+    segments,
+    pool,
+    checkpoint_interval=None,
+):
     if budget <= 0 or not budget_fits(budget):
         raise ValueError("The exact training budget must admit episodes of 480 to 672 transitions")
     rng = random.Random(seed)
     remaining = budget
+    if checkpoint_interval is not None and (
+        checkpoint_interval <= 0
+        or budget % checkpoint_interval
+        or not budget_fits(checkpoint_interval)
+    ):
+        raise ValueError("The calendar must contain complete checkpoint intervals")
     while remaining:
         case_seed = rng.randrange(2**31 - 100000)
         case = sample(
@@ -69,11 +87,14 @@ def schedule(protocol, root, seed, budget, *, sample, pick_sites, catalogue, seg
         desired = case["step_window"][1] - case["step_window"][0]
         # Preserve the generator's five/six/seven-day draw wherever the remaining
         # exact transition budget admits another complete episode.
+        available = remaining
+        if checkpoint_interval:
+            available = remaining % checkpoint_interval or checkpoint_interval
         length = min(
             (
                 n
-                for n in range(MIN_STEPS, min(MAX_STEPS, remaining) + 1)
-                if budget_fits(remaining - n)
+                for n in range(MIN_STEPS, min(MAX_STEPS, available) + 1)
+                if budget_fits(available - n)
             ),
             key=lambda n: abs(n - desired),
         )
@@ -87,8 +108,8 @@ def schedule(protocol, root, seed, budget, *, sample, pick_sites, catalogue, seg
         remaining -= length
 
 
-def materialize(build, case, parent, evidence, pool):
-    folder = parent / case["name"]
+def materialize(build, case, parent, evidence, pool, *, folder_name=None):
+    folder = parent / (folder_name or case["name"])
     # The upstream builder replaces its output. Always build in a new directory.
     if not folder.exists():
         parent.mkdir(parents=True, exist_ok=True)
@@ -131,7 +152,7 @@ def materialize(build, case, parent, evidence, pool):
     return mode
 
 
-def prepare(args):
+def prepare_calendar(args, *, checkpoint_interval=None, dataset_prefix=None):
     generator = args.generator.resolve()
     # Import the designated, versioned data builder only during offline preparation.
     sys.path.insert(0, str(generator))
@@ -163,6 +184,7 @@ def prepare(args):
     out.mkdir(parents=True, exist_ok=True)
     plan = []
     cases = []
+    parent = out / ("datasets" if dataset_prefix else "communities")
     for case in schedule(
         protocol,
         root,
@@ -173,6 +195,7 @@ def prepare(args):
         catalogue=catalogue,
         segments=segments,
         pool=pool,
+        checkpoint_interval=checkpoint_interval,
     ):
         name = f"episode-{len(cases) + 1:05d}"
         case["name"] = name
@@ -194,10 +217,11 @@ def prepare(args):
         # A sampled condition can produce no actual event. Until the builder emits
         # its schema the job leaves mode unset and resolves it when opening the case.
         mode = None
-        if args.assemble or (out / "communities" / name).exists():
-            mode = materialize(build, case, out / "communities", evidence, pool)
+        directory = (dataset_prefix or "") + name
+        if args.assemble or (parent / directory).exists():
+            mode = materialize(build, case, parent, evidence, pool, folder_name=directory)
         plan.append({**evidence, "topology_mode": mode})
-        folder = mount / "communities" / name
+        folder = mount / directory if dataset_prefix else mount / "communities" / name
         cases.append(
             {
                 "community_id": name,
@@ -206,17 +230,26 @@ def prepare(args):
                 "simulation_end_time_step": simulation[1],
                 "preparation_record_path": str(folder / "preparation.json"),
                 "random_seed": case["seed"],
-                "issued_forecasts_path": str(mount / "forecasts" / (name + ".jsonl")),
+                "issued_forecasts_path": str(
+                    folder / "forecasts.jsonl"
+                    if dataset_prefix
+                    else mount / "forecasts" / (name + ".jsonl")
+                ),
                 "topology_mode": mode,
                 "bootstrap_on_end": bootstrap,
             }
         )
+    atomic_json(out / "calendar.json", {"training_transitions": args.budget, "episodes": plan})
+    return cases
+
+
+def prepare(args):
+    cases = prepare_calendar(args)
     # Write both jobs from the same draws so their community-level training budgets agree.
     for recipe in ("padded-mappo", "mappo-lagrangian"):
         cfg = yaml.safe_load((args.recipes / (recipe + ".yaml")).read_text())
         cfg["training"].update(episodes=len(cases), seed=args.seed, community_episodes=cases)
-        atomic_text(out / (recipe + ".yaml"), yaml.safe_dump(cfg, sort_keys=False))
-    atomic_json(out / "calendar.json", {"training_transitions": args.budget, "episodes": plan})
+        atomic_text(args.output / (recipe + ".yaml"), yaml.safe_dump(cfg, sort_keys=False))
 
 
 def main():
