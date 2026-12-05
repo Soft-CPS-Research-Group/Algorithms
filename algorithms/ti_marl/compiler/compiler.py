@@ -117,6 +117,8 @@ class TypedInterfaceCompiler:
         simulator_bindings_path: str | Path | None = None,
     ) -> None:
         self.contract_version = str(contract_version)
+        self._interface_paths = (str(typed_interfaces_dir), str(simulator_bindings_path))
+        self._interface_polling = interface_polling
         if self.contract_version != "ti_marl_v1":
             raise ValueError(f"Unsupported TI-MARL contract version: {self.contract_version!r}")
         self.profiles = CapabilityProfileRegistry()
@@ -159,6 +161,18 @@ class TypedInterfaceCompiler:
             health_rules=self.health_rules,
             compiler_version=COMPILER_VERSION,
         )
+
+    def for_community(self, metadata):
+        paths = (metadata.get("community_episode") or {}).get("interface_paths")
+        if not paths or self._interface_paths == (
+            str(paths["typed_interfaces_dir"]), str(paths["simulator_bindings_path"])
+        ):
+            return self
+        compiler = type(self)(contract_version=self.contract_version,
+                              interface_polling=self._interface_polling, **paths)
+        if not compiler.compatibility_signature.accepts(self.compatibility_signature):
+            raise ValueError("Community calendar changed the TI-MARL policy contract")
+        return compiler
 
     def _generic_agent_schema(self) -> Mapping[str, Any]:
         return {

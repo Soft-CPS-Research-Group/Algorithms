@@ -90,6 +90,7 @@ class ActionAuditConfig(BaseModel):
     typed_interfaces_dir: str
     simulator_bindings_path: str
     issued_forecasts_path: str | None = None
+    native_forecast_calibration_path: str | None = Field(default=None, min_length=1)
     reservation_error_kw: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     metered_export_reserve: bool = False
     ev_service_tolerance_ratio: float = Field(default=0.05, ge=0, le=1)
@@ -567,12 +568,19 @@ class CommunityEpisodeConfig(BaseModel):
     random_seed: int = Field(ge=0, le=4294967295, strict=True)
     data_contract_path: Optional[str] = Field(default=None, min_length=1)
     issued_forecasts_path: Optional[str] = Field(default=None, min_length=1)
+    native_forecast_calibration_path: Optional[str] = Field(default=None, min_length=1)
+    typed_interfaces_dir: Optional[str] = Field(default=None, min_length=1)
+    simulator_bindings_path: Optional[str] = Field(default=None, min_length=1)
     preparation_record_path: Optional[str] = Field(default=None, min_length=1)
     bootstrap_on_end: bool = False
     topology_mode: Optional[Literal["static", "dynamic"]] = None
 
     @model_validator(mode="after")
     def validate_window(self):
+        if bool(self.typed_interfaces_dir) != bool(self.simulator_bindings_path):
+            raise ValueError(
+                "A community-specific interface registry requires its simulator bindings"
+            )
         if self.simulation_end_time_step <= self.simulation_start_time_step:
             raise ValueError("A community episode needs at least one transition")
         return self

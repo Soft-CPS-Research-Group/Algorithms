@@ -36,10 +36,11 @@ def digest(record, field):
     return value
 
 
-def rank_checkpoints(paths):
+def rank_checkpoints(paths, *, pilot=None):
     by_checkpoint = defaultdict(dict)
     paired = {}
     identities = {}
+    steps = {}
     family = training_seed = return_percentile = None
     for path in paths:
         try:
@@ -108,6 +109,21 @@ def rank_checkpoints(paths):
             if paired.setdefault(start, expected) != expected:
                 raise ValueError(f"Unequal dataset, community or scenario on {start}")
             checkpoint = digest(row, "checkpoint_sha256")
+            if pilot is not None:
+                block = pilot["validation"][start.isoformat()]
+                step = row.get("checkpoint_training_step")
+                if (
+                    algorithm != "TIMARL"
+                    or row.get("method_variant") != "V5-Choice-Critic"
+                    or row.get("training_phase") != "local"
+                    or seed != pilot["training_seed"]
+                    or population != 24
+                    or digest(row, "schema_sha256") != block["schema_sha256"]
+                    or type(step) is not int
+                    or step <= 0
+                    or steps.setdefault(checkpoint, step) != step
+                ):
+                    raise ValueError("Record differs from the frozen TI-MARL pilot protocol")
             policy = digest(row, "policy_sha256")
             if identities.setdefault(checkpoint, policy) != policy:
                 raise ValueError("The same checkpoint produced different policy identities")
@@ -139,6 +155,7 @@ def rank_checkpoints(paths):
             {
                 "checkpoint_sha256": checkpoint,
                 "policy_sha256": identities[checkpoint],
+                **({"training_transitions": steps[checkpoint]} if pilot is not None else {}),
                 "mean_discounted_return": math.fsum(item["discounted_return"] for item in ordered)
                 / len(BLOCKS),
                 "blocks": ordered,

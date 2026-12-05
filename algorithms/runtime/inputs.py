@@ -182,6 +182,7 @@ def validated_agent_assets(config):
         "schedule_path",
         "bc_oracle_schedule_path",
         "issued_forecasts_path",
+        "native_forecast_calibration_path",
         "perfect_continuation_path",
         "samples_path",
         "archive_path",
@@ -227,6 +228,7 @@ def validated_agent_assets(config):
     )
     file_fields = {
         "issued_forecasts_path",
+        "native_forecast_calibration_path",
         "perfect_continuation_path",
         "simulator_bindings_path",
         "samples_path",
@@ -383,6 +385,23 @@ def validate_inputs(config, schema):
                 }
             )
     asset_records = {}
+    calibrations = {
+        path for label, path in assets if label.endswith(".native_forecast_calibration_path")
+    }
+    if calibrations:
+        from algorithms.comparators.mpc_data import calendar_origin
+        from algorithms.ti_marl.runtime.forecasts import native_calibration
+
+        schema_digest = file_hash(simulator["dataset_path"])
+        origin = calendar_origin(schema, root)
+        for path in calibrations:
+            record = json.loads(path.read_text())
+            if (
+                record.get("schema_sha256") != schema_digest
+                or pd.Timestamp(record["start_utc"]) != origin
+                or set(native_calibration(path)) != set(schema["buildings"])
+            ):
+                raise ValueError(f"Native forecast calibration does not match this episode: {path}")
     for label, asset in assets:
         files = (
             sorted(path for path in asset.rglob("*") if path.is_file())

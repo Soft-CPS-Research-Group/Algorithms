@@ -23,6 +23,7 @@ from algorithms.ti_marl.runtime.forecasts import (
     OperatingSnapshot,
     SiteOutlook,
     policy_forecast_series,
+    native_calibration,
     reservation_envelopes,
 )
 
@@ -45,6 +46,9 @@ class OperatingControl:
         self._recent_archives = {}
         self.archive = self._episode_archive(archive_path)
         self.archive_only = False
+        self._default_calibration_path = hyper.get("native_forecast_calibration_path")
+        self._native_calibration_path = self._default_calibration_path
+        self.native_margins = native_calibration(self._native_calibration_path)
         default_reward = "thesis_common_reward_v1" if self.thesis_method else "environment"
         self.reward_profile = hyper.get("operating_reward", default_reward)
         self.reference_sites = hyper.get("reference_sites")
@@ -114,11 +118,19 @@ class OperatingControl:
         return datetime.fromtimestamp(origin + seconds, zone).date()
 
     def attach_environment(self, **kwargs):
+        if (kwargs["metadata"].get("community_episode") or {}).get("interface_paths"):
+            self.compiler = self.compiler.for_community(kwargs["metadata"])
         super().attach_environment(**kwargs)
         if not self.thesis_method:
             return
         metadata = kwargs["metadata"]
         episode = metadata.get("community_episode")
+        calibration = (episode or {}).get("native_forecast_calibration_path") or getattr(
+            self, "_default_calibration_path", None
+        )
+        if calibration != getattr(self, "_native_calibration_path", None):
+            self.native_margins = native_calibration(calibration)
+            self._native_calibration_path = calibration
         if episode is not None and episode["calendar_episode"] != self._community_episode_index:
             self._community_episode_index = episode["calendar_episode"]
             self._reference_sites_checked = False
@@ -200,6 +212,7 @@ class OperatingControl:
             snapshot, records, now, error_kw=self.reservation_error,
             load_lag_steps=int(settled_meters), pv_lag_steps=1 if settled_meters else pv_lag_steps,
             forecast_disturbances=forecast_disturbances,
+            native_margins=getattr(self, "native_margins", None),
         )
         bounds = reservation_envelopes(
             enriched, self.compiler.interface_registry, self.reservation_error,
@@ -574,6 +587,23 @@ class OperatingControl:
         if self.manager is None:
             return {}
         return {**self._extra_deployment_state(), "manager": self.manager.network.state_dict()}
+
+    @property
+    def evaluation_policy_state(self):
+        return self._operating_policy_state if self.thesis_method else None
+
+    def _operating_policy_state(self):
+        # Forecasts and bindings are paired inputs, with their own content hashes.
+        # Paths change between seasonal blocks even when the actor is identical.
+        settings = dict(self.config["algorithm"]["hyperparameters"])
+        for key in ("issued_forecasts_path", "native_forecast_calibration_path", "typed_interfaces_dir", "simulator_bindings_path", "require_cuda"):
+            settings.pop(key, None)
+        settings["evaluation_order_seed"] = self.evaluation_order_seed
+        state = {"actor." + name: value for name, value in self.actor.state_dict().items()}
+        if self.manager is not None:
+            for name, value in self._extra_deployment_state()["manager_actor"].items():
+                state["coordinator." + name] = value
+        return settings, state
 
     def _extra_deployment_state(self):
         if self.manager is None:

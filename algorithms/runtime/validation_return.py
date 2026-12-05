@@ -80,6 +80,9 @@ def _validation_identity(controller, count, seconds):
         fields["civil_end_exclusive"] = (first + timedelta(seconds=count * seconds)).isoformat()
     simulator = controller.config["simulator"]
     fields["dataset_sha256"] = digest
+    fields["schema_sha256"] = next(
+        item["sha256"] for item in inputs["files"] if "simulator.dataset_path" in item["references"]
+    )
     fields["pairing_sha256"] = content_hash(
         {
             "dataset": digest,
@@ -159,6 +162,7 @@ class ValidationReturn:
             controller.config.get("training", {}).get("seed"),
         )
         trained = any(row["training"] for row in controller._episode_execution_history)
+        stage = controller.config["pipeline"][-1]
         payload = {
             **_validation_identity(controller, self.count, self.step_seconds),
             "training_seed": training_seed,
@@ -170,7 +174,19 @@ class ValidationReturn:
                 ),
                 None,
             ),
-            "algorithm": controller.config["pipeline"][-1]["algorithm"],
+            "algorithm": stage["algorithm"],
+            "method_variant": stage.get("hyperparameters", {}).get("method_variant"),
+            "training_phase": (stage.get("hyperparameters", {}).get("hierarchy") or {}).get(
+                "training_phase"
+            ),
+            "checkpoint_training_step": next(
+                (
+                    unit.checkpoint_training_step
+                    for _, unit in leaves(controller.model)
+                    if getattr(unit, "checkpoint_training_step", None) is not None
+                ),
+                None,
+            ),
             "return_percentile": next(
                 (
                     unit.selected_percentile

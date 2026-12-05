@@ -19,6 +19,9 @@ def validate_environment_layout(
     reports = []
     cardinality = len(wrapper.action_space)
     for index, stage in enumerate(config["pipeline"]):
+        community = getattr(wrapper, "community_episode", None)
+        if community and (paths := community.metadata.get("interface_paths")):
+            stage = {**stage, "hyperparameters": {**stage["hyperparameters"], **paths}}
         name = stage["algorithm"]
         cap = agent_spec(name).capabilities
         count = stage.get("count", 1)

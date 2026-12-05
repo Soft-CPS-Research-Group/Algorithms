@@ -1322,6 +1322,7 @@ class TIMARLHyperparameters(BaseModel):
     use_partial_ev_outlook: bool = False
     reserve_programmes_in_certified_window: bool = False
     issued_forecasts_path: Optional[str] = Field(default=None, min_length=1)
+    native_forecast_calibration_path: Optional[str] = Field(default=None, min_length=1)
     # Training-calibrated bound on error in forecast non-controllable net load.
     reservation_error_kw: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     adaptive_reservation_error: Optional[bool] = None
