@@ -103,7 +103,8 @@ def test_score_requires_one_complete_paired_training_run(tmp_path):
         records[0].write_text(json.dumps(row))
 
 
-def test_frozen_recipes_use_indexed_artifact_and_block_inputs(tmp_path):
+@pytest.mark.parametrize("prefix", [None, "cap7-pilot-v2-"])
+def test_frozen_recipes_use_indexed_artifact_and_block_inputs(tmp_path, prefix):
     protocol = read(PROTOCOL)
     generation = tmp_path / "step_1"
     generation.mkdir()
@@ -146,6 +147,7 @@ def test_frozen_recipes_use_indexed_artifact_and_block_inputs(tmp_path):
             dict(
                 validation=blocks,
                 mount="/data/pilot",
+                **({"dataset_prefix": prefix} if prefix else {}),
                 checkpoint_steps=[step],
                 protocol_sha256=file_hash(PROTOCOL),
                 calendar_sha256=file_hash(tmp_path / "calendar.json"),
@@ -173,7 +175,11 @@ def test_frozen_recipes_use_indexed_artifact_and_block_inputs(tmp_path):
             == "/data/checkpoints/step_1/latest_checkpoint.pth"
         )
         assert job["tracking"]["action_audit"]["issued_forecasts_path"] is None
-        assert path.stem in job["tracking"]["action_audit"]["native_forecast_calibration_path"]
+        dataset = (prefix or "cap7-pilot-v1-") + path.stem
+        assert job["simulator"]["dataset_name"] == dataset
+        assert job["tracking"]["action_audit"]["native_forecast_calibration_path"] == (
+            f"/data/pilot/{dataset}/native-calibration.json"
+        )
     artifact.write_bytes(b"changed")
     with pytest.raises(ValueError, match="missing or changed"):
         evaluate(args, protocol)
@@ -208,3 +214,67 @@ def test_frozen_policy_identity_is_independent_of_site_inputs(tmp_path, job_seed
     assert frozen.checkpoint_training_seed == (22 if job_seed is None else job_seed)
     assert frozen.checkpoint_training_step == 2880
     assert policy_digest(trained) == policy_digest(frozen)
+
+
+def test_startup_demand_uses_only_complete_prior_training_day_and_initial_members(tmp_path):
+    import pandas as pd
+
+    from scripts.timarl_pilot import prepare_calibration
+
+    source = tmp_path / "communities/thesis_preparation/pt_sites_400_no_thermal_2023_2025"
+    source.mkdir(parents=True)
+    (tmp_path / "splits").mkdir()
+    origin = pd.Timestamp("2023-01-01", tz="UTC")
+    sites = {
+        "resident": {"energy_simulation": "r.parquet"},
+        "joiner": {"energy_simulation": "j.parquet"},
+    }
+    (source / "schema.json").write_text(json.dumps({"buildings": sites}))
+    for site in sites.values():
+        pd.DataFrame(
+            {"non_shiftable_load": np.arange(600) / 4, "solar_generation": 0.0}
+        ).to_parquet(source / site["energy_simulation"])
+    windows = {
+        "resolution_minutes": 15,
+        "training_eligible_segments": [
+            {"step_window": [0, 260], "start_utc": origin.isoformat()},
+            {"step_window": [300, 600]},
+        ],
+        "validation_blocks": [{"step_window": [260, 300]}],
+        "validation_guard_blocks": [],
+        "test_2025": {"step_window": [600, 700]},
+    }
+    (tmp_path / "splits/temporal_windows.json").write_text(json.dumps(windows))
+    folders = []
+    for stop in (320, 400):
+        folder = tmp_path / str(stop)
+        folder.mkdir()
+        (folder / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "period": [(origin + pd.Timedelta(minutes=15 * stop)).isoformat()],
+                    "base_sites": ["resident"],
+                }
+            )
+        )
+        (folder / "schema.json").write_text(
+            json.dumps(
+                {
+                    "derived_forecasts": {
+                        "load_pv_method": "daily_persistence",
+                        "price_source": "publication_aware_day_ahead_market_input",
+                    },
+                    "seconds_per_time_step": 900,
+                    "buildings": sites,
+                }
+            )
+        )
+        folders.append(folder)
+    prepare_calibration(tmp_path, folders)
+    assert "startup_demand" not in read(folders[0] / "native-calibration.json")
+    assert read(folders[1] / "native-calibration.json")["startup_demand"] == {
+        "sites": {"resident": list(range(304, 400))},
+        "step_window": [304, 400],
+        "seconds_per_step": 900,
+        "unit": "kW",
+    }

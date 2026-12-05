@@ -32,7 +32,7 @@ from scripts.prepare_comparator_calendar import prepare_calendar, training_windo
 from scripts.prepare_timarl_chapter7 import REFERENCE, training_job
 
 PROTOCOL = REFERENCE.with_name("ti_marl_pilot_protocol.json")
-DATASET_PREFIX = "cap7-pilot-v1-"
+DATASET_PREFIX = "cap7-pilot-v2-"
 
 
 def read(path):
@@ -109,8 +109,8 @@ def verify_block(folder, record, start, pool):
     )
 
 
-def interface_paths(mount, name):
-    registry = mount / (DATASET_PREFIX + name) / "interfaces"
+def interface_paths(mount, name, prefix=DATASET_PREFIX):
+    registry = mount / (prefix + name) / "interfaces"
     return dict(
         typed_interfaces_dir=str(registry),
         simulator_bindings_path=str(registry / "technology_bindings/simulator.yaml"),
@@ -165,6 +165,14 @@ def prepare_calibration(generator, folders):
         )
         for site in schema["buildings"]:
             cutoffs[site].add(cutoff)
+    # The same eligible UTC interval supplies each member's own settled meter.
+    base_sites = {folder: set(read(folder / "manifest.json")["base_sites"]) for folder in folders}
+    for result in results.values():
+        stop = result["start_step"]
+        if any(lo <= stop - 96 and stop <= hi for lo, hi in segments):
+            result["startup_demand"] = dict(
+                step_window=[stop - 96, stop], seconds_per_step=900, unit="kW", sites={}
+            )
     by_site = {}
     for site, site_cutoffs in cutoffs.items():
         data = pq.ParquetFile(history / history_schema["buildings"][site]["energy_simulation"])
@@ -182,6 +190,13 @@ def prepare_calibration(generator, folders):
         if remaining:
             raise ValueError(f"Incomplete calibration history for {site}")
         kw = np.concatenate(batches) * 4
+        for folder, result in results.items():
+            startup = result.get("startup_demand")
+            if startup is not None and site in base_sites[folder]:
+                lo, hi = startup["step_window"]
+                meter = kw[lo:hi, 0]
+                if len(meter) == 96 and np.all(np.isfinite(meter) & (meter >= 0)):
+                    startup["sites"][site] = meter.tolist()
         apply_pv_nameplates(kw, history_schema, site, 0)
         by_site[site] = {stop: historical_margin(kw, segments, stop) for stop in site_cutoffs}
     for folder, result in results.items():
@@ -258,6 +273,7 @@ def prepare(args, protocol):
             "calendar_sha256": file_hash(args.output / "calendar.json"),
             "train_config_sha256": file_hash(args.output / "train.yaml"),
             "mount": str(mount),
+            "dataset_prefix": DATASET_PREFIX,
             "validation": blocks,
             "checkpoint_steps": list(range(interval, args.budget + 1, interval)),
         },
@@ -304,6 +320,7 @@ def evaluate(args, protocol):
 
 def write_evaluations(base, plan, protocol, checkpoint, step, output):
     mount = Path(plan["mount"])
+    prefix = plan.get("dataset_prefix", "cap7-pilot-v1-")
     base["training"].update(episodes=0)
     del base["training"]["community_episodes"]
     base["job"]["profile"] = "evaluate"
@@ -320,7 +337,7 @@ def write_evaluations(base, plan, protocol, checkpoint, step, output):
         if block["schema_sha256"] != protocol["validation"][start]["schema_sha256"]:
             raise ValueError(f"Validation plan changed for {start}")
         name = block["name"]
-        dataset = mount / (DATASET_PREFIX + name)
+        dataset = mount / (prefix + name)
         base["simulator"].update(
             dataset_name=dataset.name,
             dataset_path=str(dataset / "schema.json"),
@@ -330,7 +347,7 @@ def write_evaluations(base, plan, protocol, checkpoint, step, output):
             random_seed=block["random_seed"],
             topology_mode=block["topology_mode"],
         )
-        paths = {**interface_paths(mount, name), "issued_forecasts_path": None}
+        paths = {**interface_paths(mount, name, prefix), "issued_forecasts_path": None}
         base["pipeline"][0]["hyperparameters"].update(paths)
         base["tracking"]["action_audit"].update(paths)
         base["metadata"]["run_name"] = f"TI-MARL pilot validation {step} {start}"

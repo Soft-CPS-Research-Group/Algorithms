@@ -1369,3 +1369,41 @@ def test_native_household_forecasts_keep_site_and_delivery_time(tmp_path):
         np.testing.assert_allclose(channels[0], values[0])
         np.testing.assert_allclose(channels[1:3], np.log1p(values[1:3]), atol=1e-6)
         np.testing.assert_array_equal(channels[3:6], quality)
+
+
+def test_startup_meter_only_warms_the_site_supervisor(tmp_path):
+    from algorithms.ti_marl.runtime.forecasts import load_native_calibration
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1", "Building_2"))
+    resident, new_site = base.agent_ids
+    source = tmp_path / "native-calibration.json"
+    margins = {s: [0.2, 0] for s in base.agent_ids}
+    record = {"start_step": 400, "margins_kw": margins}
+    source.write_text(json.dumps(record))
+    assert load_native_calibration(source)[1] == {}
+    record["startup_demand"] = dict(unit="kW", sites={resident: list(range(1, 97))},
+                                    seconds_per_step=900, step_window=[304, 400])
+    source.write_text(json.dumps(record))
+    _, readings = load_native_calibration(source)
+    warm = ForecastInputs(900, initial_demand_kw=readings)
+    cold = ForecastInputs(900)
+    a = warm.snapshot(base, {}, 0, load_lag_steps=1)
+    b = cold.snapshot(base, {}, 0, load_lag_steps=1)
+    for x, y in zip(a.outlooks, b.outlooks, strict=True):
+        assert x.policy_values == y.policy_values and x.policy_quality == y.policy_quality
+        if x.site == resident:
+            assert x.values[1] == tuple(range(1, 97))
+            assert set(x.quality[1]) == {ESTIMATED}
+        elif x.site == new_site:
+            assert x.values == y.values and x.quality == y.quality
+    warm.snapshot(base, {}, 96 * 900, load_lag_steps=1)
+    assert all(block >= 0 for block in warm.history)
+    record["startup_demand"]["step_window"] = [305, 401]
+    source.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="meter window"):
+        load_native_calibration(source)
+    record["startup_demand"]["step_window"] = [304, 400]
+    record["startup_demand"]["sites"][resident][24] = None
+    source.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="site or readings"):
+        load_native_calibration(source)
