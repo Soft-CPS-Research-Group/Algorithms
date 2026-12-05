@@ -2,8 +2,7 @@
 
 > Status: **Current implementation**
 > Scope: Shared entity and Transformer contracts for controllers in this repository.
-> Last reviewed: 2026-08-16
-> Reviewed `main` commit: `f2809313c7550405eccd4d9b276adbf8a9103a5c`
+> Original review: 2026-08-16, `main` commit `f2809313c7550405eccd4d9b276adbf8a9103a5c`
 > Maintainer: Algorithms maintainers
 
 This document is the algorithm-independent reference for an entity-interface
@@ -17,8 +16,9 @@ The authoritative sources are the runtime [entity adapter](../utils/entity_adapt
 [backbone](../algorithms/transformer_shared/transformer_backbone.py), together with
 the shipped [tokenizer configuration](../configs/tokenizers/entity_default.json)
 and its [schema fixture](../configs/tokenizers/fixtures/entity_obs_sample.json).
-The tested simulator package is `softcpsrecsimulator==1.9.2` from
-[`requirements.txt`](../requirements.txt). Historical PRs, including closed
+Use the simulator version pinned in [`pyproject.toml`](../pyproject.toml) and
+the release source ref selected by [CI](../.github/workflows/ci.yml).
+Historical PRs, including closed
 PR 23, are not normative.
 
 ## 1. Entity payload and adapter boundary
@@ -257,12 +257,35 @@ The shared contract is covered by:
 - `tests/test_wrapper_entity_mode.py`
 - `tests/test_entity_adapter.py`
 
-Regenerate `configs/tokenizers/fixtures/entity_obs_sample.json` when the
-simulator schema, entity table columns, asset types, or adapter emission order
-changes:
+When the simulator schema, entity table columns, asset types or adapter emission
+order changes, generate a sample to a new path and review the diff before
+replacing `configs/tokenizers/fixtures/entity_obs_sample.json`. The RBC recipe
+loads the same dynamic schema as the Transformer recipe and can validate before
+the tokenizer sample is updated.
 
 ```bash
 python scripts/dump_entity_obs_sample.py \
-  --config configs/templates/dynamic/transformer_ppo_entity_dynamic.yaml \
-  --output configs/tokenizers/fixtures/entity_obs_sample.json
+  --config configs/templates/dynamic/rbc_basic_entity_dynamic_assets_only_local.yaml \
+  --output /tmp/algorithms-entity-obs-sample.json
 ```
+
+### Electrical-service sample
+
+`configs/tokenizers/fixtures/entity_obs_sample_electrical_service.json` covers
+deferrable actions with incoming EV observations disabled. To reproduce it with
+the pinned simulator:
+
+1. Copy `datasets/citylearn_three_phase_electrical_service_demo_15min_parquet/schema.json`
+   to a temporary directory. Stage its referenced data beside it, preserving
+   the original relative paths. The loader resolves files from the staged
+   schema's directory.
+2. In the staged schema, set `active: false` under `observations` for
+   `electric_vehicle_charger_incoming_state`,
+   `incoming_electric_vehicle_at_charger_estimated_soc_arrival` and
+   `incoming_electric_vehicle_at_charger_estimated_arrival_time`.
+3. Copy the RBC recipe above. Set `simulator.dataset_path` to the staged schema,
+   `simulator.dataset_name` to `citylearn_three_phase_electrical_service_demo_15min_parquet`
+   and `simulator.topology_mode` to `static`.
+4. Run the same dump command with the staged recipe and a new output path.
+   Review the diff before updating the tracked sample and run
+   `python -m pytest -q tests/test_entity_tokenizer_config_schema.py`.

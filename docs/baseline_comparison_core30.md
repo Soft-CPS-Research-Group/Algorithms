@@ -1,8 +1,8 @@
 # Referências para comparar MARL no Core30
 
-## Base atual
+## Base do protocolo 2.1.0
 
-O runtime usa **SoftCPS REC Simulator 2.1.0**. Os dados Portugal da mesma release
+Este protocolo usa **SoftCPS REC Simulator 2.1.0**. Os dados Portugal da mesma release
 incluem `portugal-realism-4` e `portugal-ev-mobility-1`. A designação geral `v3.3`
 não basta para identificar esta revisão: registar também os hashes do schema,
 de `CURRENT_EVALUATION.json` e dos ficheiros referenciados. A fonte está fixada no

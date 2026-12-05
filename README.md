@@ -41,9 +41,12 @@ The first check validates the YAML. The second loads and resets the environment.
 
 For remote jobs, see the [platform guide](docs/platform_guide.md). For context when choosing an algorithm, see the [lessons from long runs (PT)](docs/learning-experience.md).
 
-The current baseline evaluation starts again with Simulator 2.1.0 and the
-Portugal `portugal-realism-4` / `portugal-ev-mobility-1` inputs. Previous scores
-are not comparable. First audit EV/appliance service and battery energy over
+### Core30 protocol for Simulator 2.1.0
+
+The Core30 protocol below was defined for Simulator 2.1.0 and the Portugal
+`portugal-realism-4` / `portugal-ev-mobility-1` inputs. Reproduce it with the
+revision and dataset hashes recorded in the protocol. Previous scores are not
+comparable. First audit EV/appliance service and battery energy over
 14 days of January 2023, including the weekly oracle's state transfer and
 solver bounds. Then evaluate all six over full 2024 with the current policies.
 Policy revalidation across the four reserved 2023 fortnights comes afterwards;
