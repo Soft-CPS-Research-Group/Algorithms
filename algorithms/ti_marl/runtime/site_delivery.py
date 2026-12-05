@@ -10,11 +10,10 @@ from tempfile import TemporaryDirectory
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from algorithms.export.portable import confined_path, read_json
-from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
 from algorithms.ti_marl.runtime.bindings import SimulatorBindingMap
 from algorithms.ti_marl.runtime.contracts import TypedRuntimeFrame
 from algorithms.ti_marl.runtime.forecasts import CHANNELS
-from algorithms.ti_marl.runtime.site_policy import TypedSitePolicy
+from algorithms.ti_marl.runtime.site_policy import TypedSitePolicy, site_compiler_class
 from utils.bundle_validator import validate_bundle_contract
 from utils.training_provenance import file_digest
 
@@ -105,7 +104,7 @@ def prepare_typed(root, destination, source, building, site_id, device, bindings
                 "reservation_error_kw",
             )
         }
-        for key in ("comparison_settings", "adaptive_reservation_error", "evaluation_order_seed"):
+        for key in ("observed_view", "comparison_settings", "adaptive_reservation_error", "evaluation_order_seed"):
             if key in settings:
                 serving[key] = settings[key]
         torch.save(
@@ -135,6 +134,7 @@ def prepare_typed(root, destination, source, building, site_id, device, bindings
                 "artifacts": [{"path": "actor.pth", "format": "ti_marl_torch", "agent_index": 0}],
             },
             "execution": {
+                **({"observed_view": serving["observed_view"]} if "observed_view" in serving else {}),
                 "device": device,
                 "contract_version": contract["contract_version"],
                 "step_seconds": contract["training_step_seconds"],
@@ -161,7 +161,7 @@ class BoundSitePolicy:
             if file_digest(confined_path(root, name)) != expected:
                 raise ValueError(f"Typed bundle checksum mismatch: {name}")
         self.bindings = SiteBindings.model_validate(manifest["bindings"])
-        compiler = TypedInterfaceCompiler(
+        compiler = site_compiler_class(execution)(
             contract_version=execution["contract_version"],
             typed_interfaces_dir=Path(root) / "interfaces",
         )
@@ -272,6 +272,7 @@ class BoundSitePolicy:
                 "value",
                 "unit",
                 "timestamp_seconds",
+                "received_at_seconds",
                 "shape",
                 "availability",
                 "quality",

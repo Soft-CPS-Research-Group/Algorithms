@@ -26,6 +26,7 @@ from algorithms.comparators.mpc_data import (
     calendar_origin,
 )
 from algorithms.oracles.citylearn_total_energy import _dataset_root
+from algorithms.runtime.day_ahead_tariff import market_curve, publication_steps
 from algorithms.runtime.forecast_publication import disturbed
 from algorithms.runtime.forecast_tariff_points import TariffPoints, tariff_events
 from scripts.received_predictor import import_release, observed_meters, public_vector
@@ -178,41 +179,15 @@ def new_archive(output: Path):
         os.link(staging.name, output)
 
 
-def _price_publication_steps(schema, total):
-    """Native issue step when each delivery's day-ahead price becomes public."""
-    settings = schema.get("derived_forecasts") or {}
-    clock = settings.get("price_publication_time_local")
-    zone = schema.get("timezone")
-    if (
-        settings.get("price_source") != "publication_aware_day_ahead_market_input"
-        or not clock
-        or not zone
-        or not schema.get("start_date")
-    ):
-        return None
-    start = pd.Timestamp(schema["start_date"])
-    start = start.tz_localize(zone) if start.tz is None else start.tz_convert(zone)
-    delivery = pd.date_range(start, periods=total, freq="15min")
-    # The Portuguese datasets use OMIE's Madrid delivery day and specify
-    # the publication time on the site's civil clock (13:00 in Lisbon).
-    contract = str(schema.get("dataset_contract_version", ""))
-    omie = contract.startswith(("pt-site-library-", "portugal-native-", "2023-q15-"))
-    market_zone = "Europe/Madrid" if omie else zone
-    market_days = delivery.tz_convert(market_zone).tz_localize(None).normalize()
-    hours, minutes = map(int, clock.split(":"))
-    if not (0 <= hours < 24 and 0 <= minutes < 60):
-        raise ValueError("Invalid local day-ahead publication time")
-    release_days = market_days - pd.Timedelta(days=1)
-    releases = (release_days + pd.Timedelta(hours=hours, minutes=minutes)).tz_localize(zone)
-    return ((releases - start) / pd.Timedelta(minutes=15)).to_numpy()
-
-
 def _tariff_outlook(frame, settings, publication_steps, issue, targets, total, *, prefix=0):
     actual = frame["electricity_pricing"]
     period_seconds = float(settings.get("persistence_period_seconds", 86400))
     if not np.isfinite(period_seconds) or period_seconds <= 0:
         raise ValueError("Invalid tariff persistence period")
-    previous = targets - max(1, round(period_seconds / 900))
+    period = max(1, round(period_seconds / 900))
+    if publication_steps is not None and settings.get("price_unpublished_fallback") == "daily_persistence":
+        return market_curve(actual.to_numpy(), publication_steps, issue, period, prefix=prefix)
+    previous = targets - period
     known_steps = np.where((previous >= -prefix) & (previous <= issue), previous, issue)
     values = actual.to_numpy()[known_steps + prefix].astype(float, copy=False)
     published = np.zeros(len(targets), dtype=bool)
@@ -464,7 +439,9 @@ def prepare(
             cutoff = (stamp - origin).total_seconds()
         sites[site] = physical, tariff_name, error, cutoff, model, next_values
     tariff_settings = schema.get("derived_forecasts") or {}
-    publication_steps = _price_publication_steps(schema, total)
+    release_steps = (publication_steps(schema, total, calendar_origin(schema, root))
+                     if schema.get("timezone") and (schema.get("start_date") or schema.get("time_axis"))
+                     else None)
     with new_archive(output) as destination:
         for issue in range(first, last + 1):
             targets = issue + np.arange(96)
@@ -474,7 +451,7 @@ def prepare(
             prefix = 96 if history_schema else 0
             for name, frame in tariffs.items():
                 values, published = _tariff_outlook(
-                    frame, tariff_settings, publication_steps, issue, targets, total, prefix=prefix
+                    frame, tariff_settings, release_steps, issue, targets, total, prefix=prefix
                 )
                 if name in native_tariffs:
                     native, before = native_tariffs[name]

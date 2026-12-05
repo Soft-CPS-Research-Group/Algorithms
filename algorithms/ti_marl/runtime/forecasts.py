@@ -230,7 +230,10 @@ class ForecastInputs:
             if current is not None:
                 values[channel].fill(current)
                 quality[channel].fill(PERSISTENCE)
-        for slot in range(1, size):
+        # For a settled meter the current delivery is already a forecast:
+        # yesterday's same quarter is eligible for slot zero as well.
+        first_forecast = 0 if load_lag_steps else 1
+        for slot in range(first_forecast, size):
             historical = history.get(block + slot - HORIZON, {}).get(site)
             if historical and slot < HORIZON:
                 values[1, slot] = historical[0] / historical[1]
@@ -245,11 +248,22 @@ class ForecastInputs:
                 native[channel, slot] = origins[name]
         return values, quality, native
 
+    @staticmethod
+    def _apply_day_ahead_tariff(board, values, quality, native):
+        prices, published = board
+        rates = np.asarray(prices, dtype=float)
+        available = np.isfinite(rates)
+        values[0, :len(rates)] = np.where(available, rates, 0.0)
+        quality[0, :len(rates)] = np.where(available, np.where(published, PUBLISHED, ESTIMATED), MISSING)
+        for location in tuple(native):
+            if location[0] == 0:
+                del native[location]
+
     def snapshot(
         self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0,
         forecast_disturbances=None,
         load_lag_steps: int = 0,
-        native_margins=None,
+        native_margins=None, day_ahead_tariff=None, native_policy_price_only=False,
     ) -> OperatingSnapshot:
         block = math.floor(now / BLOCK_SECONDS)
         if self.calibration_cutoff is None:
@@ -269,16 +283,24 @@ class ForecastInputs:
         for site in base.agent_ids:
             sources = forecast_source_parts(base, site, policy_only=False)
             observed, admitted = {}, {}
+            fresh_tariff = admitted_tariff = False
             origins, admitted_origins = {}, {}
             for part in sources:
                 if part.valid and len(part.values) == 1 and math.isfinite(part.values[0]):
+                    if part.observation_id.startswith("forecast_price_next_") and part.age_seconds == 0:
+                        fresh_tariff = True
+                        admitted_tariff |= part.policy_input
                     observed[part.observation_id] = float(part.values[0])
                     origin = (
                         "district" if part.scope == "community" else "building",
                         part.source_entity_id, part.source_feature or part.observation_id,
                     )
                     origins[part.observation_id] = origin
-                    if part.policy_input:
+                    # The site meters are scalar actor observations. Their persistence
+                    # estimates support electrical reservations without becoming a
+                    # demand or solar forecast subscription for the actor.
+                    tariff = part.observation_id == "electricity_pricing" or part.observation_id.startswith("forecast_price_next_")
+                    if part.policy_input and (not native_policy_price_only or tariff):
                         admitted[part.observation_id] = float(part.values[0])
                         admitted_origins[part.observation_id] = origin
             values, quality, native = self._causal_points(
@@ -287,6 +309,12 @@ class ForecastInputs:
             policy_values, policy_quality, policy_native = self._causal_points(
                 site, admitted, admitted_origins, self.policy_history, block, now, new_instant, load_lag_steps,
             )
+            board = (day_ahead_tariff or {}).get(site)
+            if board is not None:
+                if fresh_tariff:
+                    self._apply_day_ahead_tariff(board, values, quality, native)
+                if admitted_tariff:
+                    self._apply_day_ahead_tariff(board, policy_values, policy_quality, policy_native)
             record = issued.get(site)
             minimum = maximum = None
             issue = receipt = error = prepared_margin = None

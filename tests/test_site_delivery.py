@@ -102,7 +102,7 @@ def test_typed_v5_actor_restores_and_abstains_without_physical_telemetry(tmp_pat
     assert not commands
     assert set(restored.last_reservations) == set(incomplete.active_agent_ids)
     assert all(row["no_action"] and not row["verified"] for row in restored.last_reservations.values())
-    assert all("missing previous power" in row["reason"] for row in restored.last_reservations.values())
+    assert all("unavailable upper bound" in row["reason"] for row in restored.last_reservations.values())
     assert metadata["deployable"] is False
 
 

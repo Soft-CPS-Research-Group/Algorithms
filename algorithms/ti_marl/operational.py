@@ -153,7 +153,7 @@ class OperatingControl:
             self.forecasts = ForecastInputs(
                 seconds, metered_export_reserve=self.metered_export_reserve,
                 adaptive_reservation_error=self.adaptive_reservation_error,
-                frozen_calibration=self.method_variant == "V1-Independent",
+                frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
             )
 
     def on_episode_start(self, *, episode, training):
@@ -175,7 +175,7 @@ class OperatingControl:
             self.forecasts = ForecastInputs(
                 self.forecasts.step_seconds, metered_export_reserve=self.metered_export_reserve,
                 adaptive_reservation_error=self.adaptive_reservation_error,
-                frozen_calibration=self.method_variant == "V1-Independent",
+                frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
             )
         if self.manager:
             if self.manager.phase == "coordinator" and training:
@@ -213,6 +213,8 @@ class OperatingControl:
             load_lag_steps=int(settled_meters), pv_lag_steps=1 if settled_meters else pv_lag_steps,
             forecast_disturbances=forecast_disturbances,
             native_margins=getattr(self, "native_margins", None),
+            day_ahead_tariff=None if archive_only else meta.get("algorithms_day_ahead_tariff"),
+            native_policy_price_only=getattr(self.compiler, "native_policy_price_only", False),
         )
         bounds = reservation_envelopes(
             enriched, self.compiler.interface_registry, self.reservation_error,

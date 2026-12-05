@@ -23,6 +23,7 @@ CHARGER_READINGS = {
     "connected_ev_battery_capacity_kwh": ("kWh", 40.0),
     "connected_ev_required_soc_departure": ("fraction", 0.46),
     "hours_until_departure": ("h", 0.25),
+    "connected_ev_departure_time_step": ("timestamp", 1.0),
     "charger_efficiency_ratio": ("fraction", 1.0),
     "last_applied_power_kw": ("kW", 0.0),
 }
@@ -82,6 +83,8 @@ class SyntheticCommunity:
 
     def _frame(self):
         payload = entity_payload(self.building_names, time_step=self.time_step)
+        # Publish interval energies on the same contract as SoftCPS (15 min).
+        payload["tables"]["building"][:, :2] *= self.seconds_per_time_step / 3600
         if self.schema["mixed_equipment"]:
             for key, fields in (("charger", CHARGER_READINGS), ("deferrable_appliance", PROGRAMME_READINGS)):
                 extra = [[value for _, value in fields.values()]]
@@ -133,6 +136,9 @@ def _recipe(tmp_path):
         interface = typed_interface_payload(
             member, controllable=member != "Site_C", charger_and_programme=member == "Site_A"
         )
+        for field in ("non_shiftable_load", "solar_generation"):
+            interface["sensors"]["self"]["channels"]["energy"]["observations"][field]["unit"] = "kWh"
+        interface["constraints"]["grid_export"] = {"unit": "kW", "max": 13.8}
         if member == "Site_A":
             for sensor, channel, fields in (
                 ("charger_1", "ev_state", CHARGER_READINGS),

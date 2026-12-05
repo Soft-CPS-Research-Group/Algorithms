@@ -270,6 +270,7 @@ def project_frame(frame, specs, site):
         for k in (
             "time_step",
             "endogenous_time_step",
+            "temporal_semantics",
             "seconds_per_time_step",
             "spec_version",
             "topology_version",
@@ -282,6 +283,8 @@ def project_frame(frame, specs, site):
         local_meta["algorithms_forecast_disturbances"] = local_forecast_disturbances(
             meta["algorithms_forecast_disturbances"], site
         )
+    if site in meta.get("algorithms_day_ahead_tariff", {}):
+        local_meta["algorithms_day_ahead_tariff"] = {site: meta["algorithms_day_ahead_tariff"][site]}
     if "forecast_config" in meta:
         local_meta["forecast_config"] = {
             k: v
@@ -334,6 +337,7 @@ def bind_frame(policy, frame):
         raise ValueError("Invalid local vehicle identities")
     for group in (
         meta.get("ti_marl_forecasts", {}),
+        meta.get("algorithms_day_ahead_tariff", {}),
         frame.get("issued", {}),
         frame.get("appliance_tables", {}),
     ):

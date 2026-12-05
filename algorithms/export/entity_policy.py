@@ -77,6 +77,7 @@ def capture_frame(unit, payload, info):
     now = (start + meta["time_step"]) * unit.forecasts.step_seconds
     if unit.archive_only:
         meta.pop("algorithms_forecast_disturbances", None)
+        meta.pop("algorithms_day_ahead_tariff", None)
     live = {} if unit.archive_only else meta.get("ti_marl_forecasts", {})
     selected = deepcopy(unit.forecasts.live).at(now, unit.archive, live)
     meta["ti_marl_forecasts"] = pack_deliveries(selected)

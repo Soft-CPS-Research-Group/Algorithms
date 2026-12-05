@@ -1262,3 +1262,67 @@ def test_cached_record_detects_value_change_with_identical_filesystem_timestamps
     row["solar_kw"][0] = 3.0
     path.write_text(json.dumps(row))
     assert archive.at(10)["A"]["solar_kw"][0] == 3.0
+
+
+def test_day_ahead_prices_require_a_fresh_permitted_tariff_feed(tmp_path):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    meter = next(p for p in base.parts_for(site) if p.sensor_type == "community_aggregate_service")
+    sample = replace(meter, observation_id="forecast_price_next_1h", source_feature="forecast_price_next_1h",
+                     values=(0.2,), valid=True, use="policy_input", policy_input=True, age_seconds=0)
+    board = {site: ([0.01 * i for i in range(96)], [True] * 40 + [False] * 56)}
+
+    def outlook(parts):
+        frame = replace(base, observation_parts=tuple(parts))
+        return ForecastInputs(900).snapshot(frame, {}, 0, day_ahead_tariff=board).outlooks[0]
+
+    available = outlook([sample])
+    assert available.policy_values[0] == tuple(board[site][0])
+    assert available.policy_quality[0] == (PUBLISHED,) * 40 + (ESTIMATED,) * 56
+    assert outlook([replace(sample, policy_input=False)]).values == available.values
+    for parts in ([], [replace(sample, age_seconds=900)], [replace(sample, valid=False)],
+                  [replace(sample, policy_input=False)]):
+        assert outlook(parts).policy_quality[0][17] == 0
+
+
+def test_one_published_hour_covers_four_quarters(tmp_path):
+    from algorithms.ti_marl.runtime.issued_forecasts import LiveForecasts
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    record = issued(site, issued_at_seconds=0, received_at_seconds=0, valid_from_seconds=0,
+                    interval_seconds=3600, price_eur_per_kwh=list(range(24)), published_price=[True] * 24)
+    received = LiveForecasts().at(0, None, {site: record})
+    curve = ForecastInputs(900).snapshot(base, received, 0).outlooks[0]
+    assert curve.policy_values[0] == tuple(np.repeat(np.arange(24), 4))
+    assert curve.policy_quality[0] == (PUBLISHED,) * 96
+
+
+def test_settled_load_has_a_calibrated_current_quarter_after_one_day(tmp_path):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    source = next(p for p in base.parts_for(site) if p.observation_id == "non_shiftable_load")
+    def metered(value):
+        return replace(base, observation_parts=(replace(source, values=(value,), valid=True),))
+    feed = ForecastInputs(900)
+    feed.snapshot(metered(1.25), {}, 900, load_lag_steps=1)  # First settled delivery at t=0.
+    tomorrow = feed.snapshot(metered(2.0), {}, 96 * 900, load_lag_steps=1).outlooks[0]
+    assert tomorrow.policy_values[1][0] == 5.0
+    assert tomorrow.policy_quality[1][0] == ESTIMATED
+
+
+def test_native_pilot_keeps_household_meters_and_restricts_actor_curves_to_prices(tmp_path):
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    source = next(p for p in base.parts_for(site) if p.observation_id == "non_shiftable_load")
+    readings = tuple(
+        replace(source, observation_id=name, values=(value,), valid=True, source_entity_id=site)
+        for name, value in (("non_shiftable_load", 2), ("pv_power_kw", 3), ("electricity_pricing", 0.1))
+    )
+    base = replace(base, observation_parts=readings)
+    snapshot = ForecastInputs(900).snapshot(base, {}, 0, native_policy_price_only=True)
+    assert snapshot.parts_for(site) == readings
+    curve = snapshot.outlooks[0]
+    assert curve.policy_values[0][0] == 0.1
+    assert not np.any(curve.policy_quality[1:]) and not np.any(curve.policy_values[1:])
+    assert (curve.values[1][1], curve.values[2][1]) == (8, 3)

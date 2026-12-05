@@ -305,10 +305,11 @@ def test_thesis_minibatches_cover_the_rollout_once_per_epoch(variant):
 
 
 @pytest.mark.parametrize(
-    "variant,frozen",
-    [("V1-Independent", True), ("V2-Site-Return", False), ("V5-Choice-Critic", False)],
+    "variant,adaptive",
+    [("V1-Independent", False), ("V2-Site-Return", False), ("V5-Choice-Critic", False),
+     ("V5-Choice-Critic", True)],
 )
-def test_entity_mappo_keeps_frozen_forecast_calibration_after_reset(variant, frozen):
+def test_chapter7_keeps_the_selected_calibration_after_reset(variant, adaptive):
     from algorithms.ti_marl.operational import OperatingControl
 
     class Attached:
@@ -326,9 +327,9 @@ def test_entity_mappo_keeps_frozen_forecast_calibration_after_reset(variant, fro
     policy.thesis_method = True
     policy.manager = policy.forecasts = None
     policy.archive = policy._default_archive_path = None
-    policy.adaptive_reservation_error = None
+    policy.adaptive_reservation_error = adaptive
     policy.metered_export_reserve = False
     policy.attach_environment(metadata={"seconds_per_time_step": 900})
-    assert policy.forecasts.frozen_calibration is frozen
+    assert policy.forecasts.frozen_calibration is (not adaptive)
     policy.on_episode_start(episode=1, training=True)
-    assert policy.forecasts.frozen_calibration is frozen
+    assert policy.forecasts.frozen_calibration is (not adaptive)

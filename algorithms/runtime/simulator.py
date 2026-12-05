@@ -22,6 +22,7 @@ class SimulatorAdapter:
     def __init__(self, env: Any):
         self.env = env
         self._forecast_causes = None
+        self._day_ahead_tariff = None
 
     def reset(self, **kwargs: Any) -> tuple[Any, Mapping[str, Any]]:
         value = self.env.reset(**kwargs)
@@ -71,6 +72,29 @@ class SimulatorAdapter:
             observations = {**observations, "meta": {**meta, "runtime_status": runtime_status()}}
         observations = self._with_connected_sessions(observations)
         meta = observations.get("meta", {})
+        forecast_config = meta.get("forecast_config") or {}
+        schema = getattr(env, "schema", None)
+        schema = schema if isinstance(schema, Mapping) else {}
+        tariff_config = schema.get("derived_forecasts") or {}
+        if (
+            getattr(env, "seconds_per_time_step", None) == 900
+            and schema.get("seconds_per_time_step") == 900
+            and forecast_config.get("price_source") == "publication_aware_day_ahead_market_input"
+            and tariff_config.get("price_source") == forecast_config["price_source"]
+            and tariff_config.get("price_unpublished_fallback") == "daily_persistence"
+            and tariff_config.get("price_publication_time_local")
+            and schema.get("timezone")
+            and (schema.get("start_date") or (schema.get("time_axis") or {}).get("calendar_file"))
+        ):
+            from algorithms.runtime.day_ahead_tariff import DayAheadTariff
+
+            if self._day_ahead_tariff is None:
+                self._day_ahead_tariff = DayAheadTariff(schema, env.root_directory)
+            start = env.episode_tracker.episode_start_time_step
+            issue = start + meta["time_step"]
+            board = self._day_ahead_tariff.at(issue, (b.name for b in env.buildings))
+            meta = {**meta, "algorithms_day_ahead_tariff": board}
+            observations = {**observations, "meta": meta}
         disturbance = self._forecast_disturbances(env, meta)
         if disturbance is not None:
             meta = {**meta, "algorithms_forecast_disturbances": disturbance}

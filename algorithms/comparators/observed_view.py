@@ -69,7 +69,14 @@ _PHASES = {f"phase_connection_L{i}" for i in (1, 2, 3)}
 _SITE = set(
     "non_shiftable_load solar_generation electricity_pricing available_grid_power electrical_storage_soc electrical_storage_soc_ratio net_power_kw charging_total_service_power_kw import_power_kw export_power_kw pv_power_kw pv_surplus_power_kw pv_surplus_energy_kwh_step building_import_headroom_kw building_export_headroom_kw".split()
 )
-_CHARGER = set(
+# Pre-arrival information requires a received mobility notice. The simulator's
+# charger schedule is generated from the eventual session and has no receipt.
+ARRIVAL_NOTICE_FIELDS = {
+    "incoming_state",
+    "incoming_ev_estimated_arrival_time_step",
+    "incoming_ev_estimated_soc_arrival",
+}
+_CHARGER = ARRIVAL_NOTICE_FIELDS | set(
     "connected_state connected_ev_soc connected_ev_required_soc_departure connected_ev_battery_capacity_kwh connected_ev_departure_time_step connected_ev_soc_min_ratio connected_ev_battery_nominal_power_kw hours_until_departure last_charged_kwh max_charging_power_kw min_charging_power_kw max_discharging_power_kw min_discharging_power_kw charger_efficiency_ratio charge_efficiency_at_max_ratio discharge_efficiency_at_max_ratio".split()
 )
 _STORAGE = set(
@@ -175,6 +182,12 @@ def resolve_service_contract(commissioned, mounted, published_import_kw):
 
 def released_field(sensor_type, field):
     if field in _ALLOWED.get(sensor_type, ()):
+        return True
+    if sensor_type in {"building_meter", "community_aggregate_service"} and re.fullmatch(
+        r"forecast_price_next_\d+[mh]", field
+    ):
+        return True
+    if sensor_type == "building_meter" and re.fullmatch(r"forecast_pv_next_\d+[mh]_kw", field):
         return True
     return sensor_type == "building_meter" and bool(
         _GRID_HEADROOM.fullmatch(field) or re.fullmatch(r"charging_phase_L[123]_power_kw", field)
@@ -298,7 +311,15 @@ def _programme(part, fields, now, hours):
 
 
 def release_parts(
-    parts, registry, *, seconds, now, active_actuators=None, active_sensors=None, declarations=None
+    parts,
+    registry,
+    *,
+    seconds,
+    now,
+    active_actuators=None,
+    active_sensors=None,
+    declarations=None,
+    received_notices=(),
 ):
     """Derive features per sensor, propagating missingness through every dependency."""
     records = defaultdict(dict)
@@ -309,6 +330,8 @@ def release_parts(
     result = []
     for part in parts:
         field = part.observation_id
+        if field in ARRIVAL_NOTICE_FIELDS and part.part_id not in received_notices:
+            continue
         if not part.policy_input or not released_field(part.sensor_type, field):
             continue
         fields = records[part.owner_agent_id, part.sensor_id]
@@ -330,6 +353,8 @@ def release_parts(
                 active_sensors,
                 None if declarations is None else declarations[part.owner_agent_id],
             )
+            if field.startswith("forecast_pv_next_"):
+                part = replace(part, policy_input=False, use="safety_dependency")
         elif part.sensor_type == "pv_monitor" and field in {
             "generation_power_kw",
             "generation_energy_kwh_step",

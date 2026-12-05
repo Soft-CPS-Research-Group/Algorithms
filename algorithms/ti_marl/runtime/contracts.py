@@ -35,6 +35,7 @@ class TypedObservationSample:
     source_entity_id: Optional[str] = None
     source_feature: Optional[str] = None
     estimated: bool = False
+    received_at_seconds: Optional[float] = None
 
     @property
     def sample_id(self) -> str:

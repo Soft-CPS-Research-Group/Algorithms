@@ -124,7 +124,7 @@ class TypedController(BaseAgent):
         self.method_variant = canonical_timarl_variant(
             str(hyper.get("method_variant", "legacy"))
         )
-        self.requires_public_service_contracts = self.method_variant == "V1-Independent"
+        self.requires_public_service_contracts = self.method_variant != "legacy"
         compiler_class = TypedInterfaceCompiler
         if self.requires_public_service_contracts:
             from algorithms.comparators.operating_compiler import ComparatorCompiler
@@ -203,7 +203,7 @@ class TypedController(BaseAgent):
         self.actor_constructor = dict(
             d_model=d_model,
             attention_heads=int(actor_cfg.get("attention_heads", 4)),
-            **({"variant": self.method_variant} if self.thesis_method else {}),
+            **({"variant": self.method_variant, "operating_bounds": True} if self.thesis_method else {}),
             relation_layers=relation_layers,
             group_context_kind=self.actor_group_context_kind,
             deterministic_mode_strategy=str(
@@ -254,7 +254,7 @@ class TypedController(BaseAgent):
             d_model=d_model,
             relation_layers=relation_layers,
             **(
-                {"centralised": self.critic_kind == "set", "operating_bounds": self.method_variant == "V1-Independent"}
+                {"centralised": self.critic_kind == "set", "operating_bounds": True}
                 if self.thesis_method else {}
             ),
         ).to(self.device)
@@ -799,7 +799,7 @@ class TypedController(BaseAgent):
         observation_payload: Mapping[str, Any],
         info: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        if self.method_variant == "V1-Independent":
+        if self.requires_public_service_contracts:
             self.compiler.episode_start_time_step = (info or {}).get("episode_start_time_step", 0)
         if self.thesis_method:
             self._decision_deadline = time.monotonic() + 10.0
@@ -1652,7 +1652,7 @@ class TypedController(BaseAgent):
                 "actor_group_context": self.actor_group_context_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
+                **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
                 **self._comparison_settings,
             },
@@ -1726,7 +1726,7 @@ class TypedController(BaseAgent):
             "actor_group_context": self.actor_group_context_kind,
             "policy_credit_assignment": self.policy_credit_assignment,
             **({"method_variant": self.method_variant} if self.thesis_method else {}),
-            **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
+            **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
             **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
             **self._comparison_settings,
         }
@@ -1819,6 +1819,7 @@ class TypedController(BaseAgent):
         serving_contract = {
             "version": "ti_marl.serving.v1",
             "input": "typed_runtime_v1",
+            **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
             "method_variant": self.method_variant,
             "output": "TypedActionCommand",
             "actor": deployment_path.name,
@@ -1861,7 +1862,7 @@ class TypedController(BaseAgent):
                     "critic": self.critic_kind,
                     "policy_credit_assignment": self.policy_credit_assignment,
                     **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                    **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
+                    **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
                     **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
                     **self._comparison_settings,
                 },
@@ -1890,7 +1891,7 @@ class TypedController(BaseAgent):
                 "actor_group_context": self.actor_group_context_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
+                **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
                 "behavior_cloning_warm_start": self.behavior_cloning is not None,
                 "typed_interfaces": self.compiler.resolved_typed_interface(),
@@ -1933,7 +1934,7 @@ class TypedController(BaseAgent):
                 "critic": self.critic_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                **({"observed_view": "chapter7_v3"} if self.method_variant == "V1-Independent" else {}),
+                **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
             },
             "compatibility_signature": asdict(self.compiler.compatibility_signature),

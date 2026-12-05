@@ -14,6 +14,17 @@ from algorithms.ti_marl.runtime.contracts import RUNTIME_CONTRACT_VERSION, Typed
 from algorithms.ti_marl.runtime.forecasts import ForecastInputs, reservation_envelopes
 
 
+def site_compiler_class(contract):
+    from algorithms.comparators.operating_compiler import ComparatorCompiler
+    from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
+
+    if contract.get("observed_view") == "chapter7_v4":
+        return ComparatorCompiler
+    if contract.get("observed_view") is not None:
+        raise ValueError("Unknown typed site observation view")
+    return TypedInterfaceCompiler
+
+
 class TypedSitePolicy:
     """One sequential session. The installation owns telemetry, clock and actuator bindings."""
 
@@ -30,6 +41,8 @@ class TypedSitePolicy:
             or contract["requires_community_coordinator"]
         ):
             raise ValueError("Typed site execution requires a standalone V5-Choice-Critic site actor without a restricted comparison panel")
+        if not isinstance(compiler, site_compiler_class(contract)):
+            raise ValueError("Installation compiler differs from the trained observation view")
         if contract["compatibility_signature"] != asdict(compiler.compatibility_signature):
             raise ValueError("Installation compiler differs from the exported typed contract")
         dt = contract["training_step_seconds"]
@@ -68,6 +81,9 @@ class TypedSitePolicy:
         self.forecasts = ForecastInputs(
             dt, metered_export_reserve=contract["metered_export_reserve"],
             adaptive_reservation_error=contract.get("adaptive_reservation_error"),
+            frozen_calibration=bool(contract.get("observed_view")) and not (
+                contract.get("adaptive_reservation_error") or contract["metered_export_reserve"]
+            ),
         )
         self.error_kw = contract["reservation_error_kw"]
         self.commands = TypedCommandBuilder()
@@ -80,7 +96,6 @@ class TypedSitePolicy:
         from pathlib import Path
 
         from algorithms.export.portable import confined_path, read_json
-        from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
         from utils.bundle_validator import validate_bundle_contract
 
         root = Path(root)
@@ -96,7 +111,7 @@ class TypedSitePolicy:
         directory = Path(artifact["path"]).parent
         actor = confined_path(root, (directory / contract["actor"]).as_posix())
         first = confined_path(root, (directory / contract["site_interfaces"][0]).as_posix())
-        compiler = TypedInterfaceCompiler(
+        compiler = site_compiler_class(contract)(
             contract_version=contract["contract_version"],
             typed_interfaces_dir=installation_interfaces or first.parent,
         )
@@ -138,6 +153,7 @@ class TypedSitePolicy:
             frame.timestamp_seconds,
             error_kw=self.error_kw,
             pv_lag_steps=pv_lag_steps,
+            native_policy_price_only=getattr(self.compiler, "native_policy_price_only", False),
         )
         bounds = reservation_envelopes(snapshot, self.compiler.interface_registry, self.error_kw)
         snapshot = replace(snapshot, reservation_envelopes=bounds, decision_background_kw=decision_background_kw)

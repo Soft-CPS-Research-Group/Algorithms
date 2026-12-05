@@ -233,10 +233,12 @@ class SiteInventory(nn.Linear):
 class JointActor(TypedActor):
     """Sample all modes first, fix a witness, then sample each required power."""
 
-    def __init__(self, *args, variant: str, **kwargs):
+    def __init__(self, *args, variant: str, operating_bounds=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.variant = canonical_timarl_variant(variant)
-        self.forecasts = ForecastEncoder(self.d_model, operating_bounds=self.variant == "V1-Independent")
+        if operating_bounds is None:  # Older actor bundles only encoded the bounds for V1.
+            operating_bounds = self.variant == "V1-Independent"
+        self.forecasts = ForecastEncoder(self.d_model, operating_bounds=operating_bounds)
         self.site_inventory = SiteInventory(self.group_index, self.d_model)
         self.connections = ConstraintMessages(self.d_model, kwargs["relation_layers"])
         self.independent = self.variant == "V1-Independent"
