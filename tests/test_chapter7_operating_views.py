@@ -145,8 +145,9 @@ def test_released_surplus_bounds_and_ev_deficit_follow_only_public_readings():
         or "incoming" in k
         or "robustness" in k
         or k in {"soc", "available_charge_action_normalized"}
-    } == set()
-    assert observed["forecast_pv_next_1h_kw"].use == "safety_dependency"
+    } == {"forecast_load_next_1h_kw", "forecast_pv_next_1h_kw"}
+    assert observed["forecast_load_next_1h_kw"].values == (999,)
+    assert observed["forecast_pv_next_1h_kw"].values == (6,)
     for name, value in (
         ("pv_surplus_power_kw", 4.0),
         ("charging_building_headroom_kw", 14.0),
@@ -179,6 +180,72 @@ def test_released_surplus_bounds_and_ev_deficit_follow_only_public_readings():
         "charging_building_export_headroom_kw",
     ):
         assert not lost[name].valid
+
+
+@pytest.mark.parametrize(("seconds", "expected_kw"), [(900, 8.0), (1800, 4.0)])
+def test_actor_inputs_preserve_physical_units_calendar_and_service_state(seconds, expected_kw):
+    from algorithms.comparators.observation_features import reading_features
+    from algorithms.ti_marl.policy.networks import TypedSnapshotEncoder
+
+    def meter(sensor, kind, key, value, unit, valid=True):
+        return replace(reading(sensor, kind, key, value, valid=valid), unit=unit)
+
+    public = [
+        meter("self", "building_meter", "non_shiftable_load", 2, "kWh"),
+        meter("district", "community_aggregate_service", "hour_sin", -0.75, "scalar"),
+        meter("district", "community_aggregate_service", "day_type", 8, "index"),
+        meter("district", "community_aggregate_service", "is_weekend", 1, "boolean"),
+        meter("district", "community_aggregate_service", "dr_active", 1, "boolean"),
+        meter("district", "community_aggregate_service", "dr_direction", -1, "index"),
+        meter("district", "community_aggregate_service", "dr_target_power_kw", 5, "kW"),
+        meter("district", "community_aggregate_service", "dr_baseline_power_kw", 0, "kW"),
+        meter("district", "community_aggregate_service", "dr_baseline_valid", 1, "boolean"),
+        meter("plug", "bidirectional_ev_charger", "connected_state", 1, "boolean"),
+        meter("plug", "bidirectional_ev_charger", "connected_ev_soc", 0.4, "fraction"),
+        meter("plug", "bidirectional_ev_charger", "connected_ev_required_soc_departure", 0.7, "fraction"),
+        meter("plug", "bidirectional_ev_charger", "connected_ev_departure_time_step", 8, "timestamp"),
+        meter("plug", "bidirectional_ev_charger", "hours_until_departure", 999, "h"),
+        meter("washer", "deferrable_appliance", "pending", 1, "boolean"),
+        meter("washer", "deferrable_appliance", "can_start", 1, "boolean"),
+        meter("washer", "deferrable_appliance", "latest_start_time_step", 18, "timestamp"),
+        meter("washer", "deferrable_appliance", "deadline_time_step", 26, "timestamp"),
+        meter("washer", "deferrable_appliance", "hours_until_deadline", 999, "h"),
+    ]
+    registry = NS(for_agent=lambda _: NS(constraints={}, sensors=(), actuators=()))
+    def release(rows):
+        return {p.observation_id: p for p in release_parts(rows, registry, seconds=seconds, now=10)}
+    by_name = release(public)
+    power = by_name["non_shiftable_load_power_kw"]
+    assert power.unit == "kW" and power.values == (expected_kw,)
+    assert by_name["non_shiftable_load"].values == (2,)
+    for name, encoded in {
+        "non_shiftable_load_power_kw": np.log1p(expected_kw),
+        "hour_sin": -0.75, "day_type": 8, "is_weekend": 1,
+        "dr_active": 1, "dr_direction": -1, "dr_target_power_kw": np.log1p(5),
+        "dr_baseline_power_kw": 0, "connected_ev_soc": 0.4, "connected_ev_required_soc_departure": 0.7,
+        "hours_until_departure": np.log1p(8 * seconds / 3600),
+        "pending": 1, "can_start": 1, "hours_until_deadline": np.log1p(16 * seconds / 3600),
+    }.items():
+        part = by_name[name]
+        assert part.valid
+        assert TypedSnapshotEncoder._feature_array(part)[0] == pytest.approx(encoded)
+        assert reading_features(part)[0] == pytest.approx(encoded)
+    # On a zero-based charger the last connected interval is still usable.
+    last_slot = release([
+        replace(p, values=(0,)) if p.observation_id == "connected_ev_departure_time_step"
+        else replace(p, values=(seconds / 3600,)) if p.observation_id == "hours_until_departure"
+        else p for p in public
+    ])
+    assert last_slot["hours_until_departure"].values == (seconds / 3600,)
+    unavailable = release([
+        replace(p, values=(-1,)) if p.observation_id == "connected_ev_required_soc_departure"
+        else replace(p, valid=False) if p.observation_id == "non_shiftable_load"
+        else replace(p, values=(0,)) if p.observation_id == "dr_baseline_valid"
+        else p for p in public
+    ])
+    for key in ("connected_ev_required_soc_departure", "dr_baseline_power_kw", "non_shiftable_load_power_kw"):
+        assert not unavailable[key].valid and unavailable[key].values == (0,)
+        assert reading_features(unavailable[key])[:2] == (0, 0)
 
 
 def test_published_contract_survives_the_compiler_and_physical_audit(tmp_path):
@@ -396,7 +463,7 @@ def test_padded_checkpoint_keeps_the_training_columns_on_an_unseen_empty_site(tm
         "layout": original.signature,
         "acting_settings": wrapper.acting_settings(),
         "training_seed": 17,
-        "chapter7_schema": "inventory-observed-topology-ppo-v3",
+        "chapter7_schema": "inventory-observed-topology-ppo-v4",
     }
     path = tmp_path / "padded.pth"
     torch.save(state, path)
@@ -538,3 +605,33 @@ def test_arrival_estimate_requires_a_received_notice_for_the_charger(tmp_path):
     assert exposed("received_ev_forecast", 901) == []
     assert exposed("member_request", 899) == [4.0]
     assert exposed("received_ev_forecast", 900) == [4.0]
+
+
+def test_repeated_lisbon_hour_retains_quarter_and_dst_in_actor_readings():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from algorithms.ti_marl.policy.networks import TypedSnapshotEncoder
+
+    def inputs(stamp):
+        local = datetime.fromisoformat(stamp).astimezone(ZoneInfo("Europe/Lisbon"))
+        hour = local.hour + 1  # SoftCPS numbers its civil hours from one.
+        angle = 2 * np.pi * (hour + local.minute / 60) / 24
+        clock = dict(hour=hour, minutes=local.minute, day_type=local.isoweekday(),
+                     month=local.month, hour_sin=np.sin(angle), hour_cos=np.cos(angle),
+                     daylight_savings_status=int(bool(local.dst())))
+        readings = [reading("district", "community_aggregate_service", key, value)
+                    for key, value in clock.items()]
+        registry = NS(for_agent=lambda _: NS(constraints={}, sensors=(), actuators=()))
+        parts = release_parts(readings, registry, seconds=900, now=0)
+        return {p.observation_id: TypedSnapshotEncoder._feature_array(p)[0] for p in parts}
+
+    first = inputs("2024-10-27T00:15:00+00:00")
+    second = inputs("2024-10-27T01:15:00+00:00")
+    assert first.pop("daylight_savings_status") == 1
+    assert second.pop("daylight_savings_status") == 0
+    assert first == second and first["minutes"] == pytest.approx(np.log1p(15))
+    next_quarter = inputs("2024-10-27T01:30:00+00:00")
+    assert first["hour"] == next_quarter["hour"]
+    assert first["hour_sin"] != next_quarter["hour_sin"]
+    assert first["hour_cos"] != next_quarter["hour_cos"]

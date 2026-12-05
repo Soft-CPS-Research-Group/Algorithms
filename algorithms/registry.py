@@ -229,6 +229,8 @@ def build_execution_unit(config: Dict[str, Any]) -> ExecutionUnit:
         root_seed = int((config.get("training") or {}).get("seed", 22))
         seed = derived_seed(root_seed, "stage", stage_index, "member", member_index)
         view.setdefault("training", {})["seed"] = seed
+        runtime = view.setdefault("runtime", {})
+        runtime["randomness"] = {**(runtime.get("randomness") or {}), "training_seed": root_seed}
         with seeded(seed):
             unit = agent_cls(config=view)
         if not hasattr(unit, "config") and not hasattr(unit, "_config"):

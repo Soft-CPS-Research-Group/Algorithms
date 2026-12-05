@@ -314,14 +314,12 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
         if recipe == "gnn-dt":
             graph = loaded.policy.unit.current[sites[-1]][0]
             outlook = graph.features[0, -PANEL_FORECAST_SIZE:][:288].reshape(3, 96)
-            # The physical reservation retains the meter history above. The
-            # native policy has no household demand or solar forecast feed.
-            assert not np.any(outlook[1:].numpy())
+            np.testing.assert_allclose(outlook[1:].numpy(), np.arcsinh(curve.policy_values[1:]), atol=1e-6)
             without_load_history = EntityDelivery(delivery)
             without_load_history.policy.unit.forecasts.history.clear()
             without_load_history.policy.unit.forecasts.policy_history.clear()
             cold_commands = without_load_history.predict(frames[0])
-            assert first_commands[0]["value"] == pytest.approx(cold_commands[0]["value"])
+            assert first_commands[0]["value"] != pytest.approx(cold_commands[0]["value"])
     commands = replay(delivery, frames)
     assert np.allclose([[c["value"] for c in row] for row in commands], outputs)
     if len(sites) > 1 and recipe != "local-rbc":

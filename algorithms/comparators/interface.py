@@ -6,6 +6,7 @@ from shutil import copyfile
 
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.comparators.operating_compiler import ComparatorCompiler
+from algorithms.runtime.randomness import training_job_seed
 from algorithms.ti_marl.operational import OperatingControl
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
 from algorithms.ti_marl.runtime.forecasts import ForecastInputs, attach_issued_forecasts
@@ -268,6 +269,8 @@ class ComparatorInterface(ComparatorView, BaseAgent):
     def __init__(self, config, settings):
         BaseAgent.__init__(self)
         ComparatorView.__init__(self, settings)
+        self.job_training_seed = training_job_seed(config)
+        self.checkpoint_training_seed = self.job_training_seed
 
 
 def preparation_artifact(source, output_dir):

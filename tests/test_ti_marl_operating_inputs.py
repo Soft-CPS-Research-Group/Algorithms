@@ -1311,7 +1311,7 @@ def test_settled_load_has_a_calibrated_current_quarter_after_one_day(tmp_path):
     assert tomorrow.policy_quality[1][0] == ESTIMATED
 
 
-def test_native_pilot_keeps_household_meters_and_restricts_actor_curves_to_prices(tmp_path):
+def test_deployed_tariff_only_actor_keeps_its_original_forecast_contract(tmp_path):
     _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
     site = base.agent_ids[0]
     source = next(p for p in base.parts_for(site) if p.observation_id == "non_shiftable_load")
@@ -1326,3 +1326,46 @@ def test_native_pilot_keeps_household_meters_and_restricts_actor_curves_to_price
     assert curve.policy_values[0][0] == 0.1
     assert not np.any(curve.policy_quality[1:]) and not np.any(curve.policy_values[1:])
     assert (curve.values[1][1], curve.values[2][1]) == (8, 3)
+
+
+def test_native_household_forecasts_keep_site_and_delivery_time(tmp_path):
+    from algorithms.comparators.hybrid_layout import outlook_vector
+    from algorithms.comparators.observation_features import FORECAST_WIDTH
+    from algorithms.ti_marl.runtime.forecasts import policy_forecast_series
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1", "Building_2"))
+    sites = base.agent_ids
+    def metered(loads, solar):
+        rows = []
+        for site, load, pv in zip(sites, loads, solar, strict=True):
+            source = next(p for p in base.parts_for(site) if p.observation_id == "non_shiftable_load")
+            for name, value in (("non_shiftable_load", load), ("pv_power_kw", pv), ("electricity_pricing", 0.1)):
+                rows.append(replace(source, observation_id=name, values=(value,), valid=True,
+                                    policy_input=True, source_entity_id=site))
+        return replace(base, observation_parts=tuple(rows))
+    feed = ForecastInputs(900)
+    feed.snapshot(metered((1, 2), (0, 6)), {}, 900, load_lag_steps=1, pv_lag_steps=1)
+    feed.snapshot(metered((3, 4), (7, 9)), {}, 1800, load_lag_steps=1, pv_lag_steps=1)
+    snap = feed.snapshot(metered((10, 20), (1, 2)), {}, 96*900, load_lag_steps=1, pv_lag_steps=1)
+    forecast_encoder = ForecastEncoder(8)
+    inputs = []
+    hook = forecast_encoder.projection[0].register_forward_pre_hook(
+        lambda _, args: inputs.append(args[0].detach().numpy())
+    )
+    try:
+        forecast_encoder(snap, sites)
+    finally:
+        hook.remove()
+    for i, curve in enumerate(snap.outlooks):
+        values, quality = policy_forecast_series(curve)
+        assert curve.site == sites[i] and np.asarray(values).shape == (3, 96)
+        assert values[1][:2] == ((4, 12), (8, 16))[i]
+        assert values[2][:2] == ((0, 7), (6, 9))[i]
+        assert np.all(np.asarray(quality)[1:, :2] == ESTIMATED)
+        encoded = outlook_vector(curve, 96*900)[:-8].reshape(3, 96, FORECAST_WIDTH)
+        np.testing.assert_allclose(encoded[:, :, 0], np.arcsinh(values), atol=1e-6)
+        np.testing.assert_array_equal(encoded[:, :, 1], quality)
+        channels = inputs[0][i, :6 * 96].reshape(6, 96)
+        np.testing.assert_allclose(channels[0], values[0])
+        np.testing.assert_allclose(channels[1:3], np.log1p(values[1:3]), atol=1e-6)
+        np.testing.assert_array_equal(channels[3:6], quality)

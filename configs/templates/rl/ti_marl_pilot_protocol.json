@@ -1,4 +1,6 @@
 {
+  "actor_readout": "standard",
+  "observed_view": "chapter7_v5",
   "training_seed": 72201,
   "calendar_seed": 73201,
   "checkpoint_interval": 2880,

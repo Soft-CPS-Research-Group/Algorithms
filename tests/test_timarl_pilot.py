@@ -25,6 +25,8 @@ def scored_blocks(root, values, protocol):
                 algorithm="TIMARL",
                 method_variant="V5-Choice-Critic",
                 training_phase="local",
+                observed_view=protocol["observed_view"],
+                actor_readout=protocol["actor_readout"],
                 civil_start=date + "T00:00:00Z",
                 civil_end_exclusive=(day + timedelta(days=14)).isoformat() + "T00:00:00Z",
                 complete=True,
@@ -87,6 +89,10 @@ def test_score_requires_one_complete_paired_training_run(tmp_path):
     for field, value in (
         ("schema_sha256", "1" * 64),
         ("reference_sites", 30),
+        ("observed_view", "chapter7_v4"),
+        ("observed_view", None),
+        ("actor_readout", "household_start"),
+        ("ev_initialisation_sha256", "d" * 64),
         ("training_seed", 0),
         ("training_phase", "coordinator"),
     ):
@@ -181,20 +187,24 @@ def test_native_margins_ignore_validation_guards_and_future_measurements():
     assert historical_margin(history, [(0, 200), (400, 800)], 550) == pytest.approx([2.2, 3.3])
 
 
-def test_frozen_policy_identity_is_independent_of_site_inputs(tmp_path):
+@pytest.mark.parametrize("job_seed", [None, 72201])
+def test_frozen_policy_identity_is_independent_of_site_inputs(tmp_path, job_seed):
     from algorithms.runtime.evaluation import policy_digest
     from algorithms.ti_marl.agent import TIMARL
     from tests.test_ti_marl_policy_runtime import agent_config
 
-    def create(folder, seed):
+    def create(folder, seed, root_seed=None):
         config = agent_config(folder)
         config["training"]["seed"] = seed
+        if root_seed is not None:
+            config.setdefault("runtime", {})["randomness"] = {"training_seed": root_seed}
         config["algorithm"]["hyperparameters"]["method_variant"] = "V5-Choice-Critic"
         return TIMARL(config)
 
-    trained = create(tmp_path / "training", 22)
+    trained = create(tmp_path / "training", 22, job_seed)
     checkpoint = trained.save_checkpoint(str(tmp_path / "checkpoint"), 2880)
-    frozen = create(tmp_path / "validation", 101)
+    frozen = create(tmp_path / "validation", 101, 42)
     frozen.load_checkpoint(checkpoint)
-    assert frozen.checkpoint_training_seed == 22 and frozen.checkpoint_training_step == 2880
+    assert frozen.checkpoint_training_seed == (22 if job_seed is None else job_seed)
+    assert frozen.checkpoint_training_step == 2880
     assert policy_digest(trained) == policy_digest(frozen)
