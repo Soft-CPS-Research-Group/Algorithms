@@ -129,6 +129,7 @@ def test_released_surplus_bounds_and_ev_deficit_follow_only_public_readings():
         reading("other", "ev_session", "soc", 0.99),
         site("robustness_active", 1),
         site("forecast_load_next_1h_kw", 999),
+        site("forecast_pv_next_1h_kw", 6),
         charger("available_charge_action_normalized", 0.345),
         charger("incoming_ev_estimated_soc_arrival", 0.99),
     ]
@@ -140,11 +141,12 @@ def test_released_surplus_bounds_and_ev_deficit_follow_only_public_readings():
     assert {
         k
         for k in observed
-        if "forecast" in k
+        if ("forecast" in k and observed[k].policy_input)
         or "incoming" in k
         or "robustness" in k
         or k in {"soc", "available_charge_action_normalized"}
     } == set()
+    assert observed["forecast_pv_next_1h_kw"].use == "safety_dependency"
     for name, value in (
         ("pv_surplus_power_kw", 4.0),
         ("charging_building_headroom_kw", 14.0),
@@ -501,3 +503,38 @@ def test_new_members_and_devices_use_their_own_ratings_wiring_and_physical_ids()
     assert plug["reservation_profile"]["ev_battery_rating_kw"] == 7
     assert b["actuators"]["battery_1"]["reservation_profile"]["battery_efficiency"] == 0.9
     assert b["actuators"]["deferrable_1"]["phase_weights"]["L3"] == 1
+
+
+def test_arrival_estimate_requires_a_received_notice_for_the_charger(tmp_path):
+    import yaml
+
+    from tests.ti_marl_fixtures import typed_interface_payload
+
+    site = "Building_1"
+    name = "incoming_ev_estimated_arrival_time_step"
+    definition = typed_interface_payload(site)
+    definition["sensors"]["charger_1"]["channels"]["schedule"] = {
+        "observations": {name: {"unit": "timestamp", "policy_input": True}}
+    }
+    (tmp_path / f"{site}.yaml").write_text(yaml.safe_dump(definition))
+    compiler = ComparatorCompiler(contract_version="ti_marl_v1", typed_interfaces_dir=tmp_path)
+    specs = entity_specs((site,))
+    specs["tables"]["charger"]["features"].append(name)
+    compiler.attach_entity_specs(specs, seconds_per_time_step=900)
+    payload = entity_payload((site,), time_step=1)
+    payload["tables"]["charger"] = np.column_stack((payload["tables"]["charger"], [4.0]))
+    frame = compiler.adapter.to_frame(payload)
+    sample = next(s for s in frame.samples if s.observation_id == name)
+
+    def exposed(source, received):
+        notice = replace(sample, provenance=source, timestamp_seconds=880, received_at_seconds=received)
+        samples = tuple(notice if s is sample else s for s in frame.samples)
+        parts = compiler.compile_frame(replace(frame, samples=samples)).observation_parts
+        return [p.values[0] for p in parts if p.observation_id == name and p.valid]
+
+    assert exposed(sample.provenance, 900) == []
+    assert exposed("received_ev_forecast", None) == []
+    assert exposed("received_ev_forecast", 879) == []
+    assert exposed("received_ev_forecast", 901) == []
+    assert exposed("member_request", 899) == [4.0]
+    assert exposed("received_ev_forecast", 900) == [4.0]

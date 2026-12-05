@@ -836,6 +836,8 @@ class MappingTelemetryAdapter:
                 unit=str(row["unit"]),
                 timestamp_seconds=float(row.get("timestamp_seconds", payload["timestamp_seconds"])),
                 age_seconds=float(row.get("age_seconds", 0.0)),
+                received_at_seconds=(float(row["received_at_seconds"])
+                                     if row.get("received_at_seconds") is not None else None),
                 availability=SimulatorAdapter._enum(
                     AvailabilityState,
                     row.get("availability", "AVAILABLE"),

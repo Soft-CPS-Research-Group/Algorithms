@@ -59,3 +59,34 @@ def test_preparer_marks_publication_at_the_source_issue_and_uses_declared_horizo
     assert after["price_eur_per_kwh"][64] == 3052 and after["published_price"][64]
     assert not after["published_price"][63]  # Source row 51 was issued before publication.
     assert not before["published_price"][41]  # 23:00 Lisbon is already the next Madrid delivery day.
+
+
+@pytest.mark.parametrize("date", ["2024-02-17", "2024-03-30", "2024-10-26"])
+def test_dense_market_curve_uses_actual_calendar_and_publication_clock(tmp_path, date):
+    from algorithms.runtime.day_ahead_tariff import DayAheadTariff
+
+    origin = pd.Timestamp(f"{date} 05:45", tz="Europe/Lisbon")
+    times = pd.date_range(origin, periods=220, freq="15min")
+    pd.DataFrame({"timestamp_utc": times.tz_convert("UTC")}).to_parquet(tmp_path / "calendar.parquet")
+    # Advancing the table to tomorrow must only affect prices released by the decision.
+    rates = np.arange(len(times), dtype=float) / 1000
+    schema = {"start_date": date, "timezone": "Europe/Lisbon", "dataset_contract_version": "pt-site-library-1",
+              "time_axis": {"calendar_file": "calendar.parquet"},
+              "derived_forecasts": {"price_source": "publication_aware_day_ahead_market_input",
+                                    "price_publication_time_local": "13:00"},
+              "buildings": {"A": {"pricing": "tariff.parquet"}}}
+    def tariff(rates):
+        pd.DataFrame({"electricity_pricing": rates}).to_parquet(tmp_path / "tariff.parquet")
+        return DayAheadTariff(schema, tmp_path)
+
+    original = tariff(rates)
+    market_days = times.tz_convert("Europe/Madrid").date
+    revised = tariff(rates + 17 * (market_days != market_days[0]))
+    before, after = 28, 29  # 12:45 and 13:00 local, including on DST transition weekends
+    assert original.at(before, ["A"]) == revised.at(before, ["A"])
+    values, flags = revised.at(after, ["A"])["A"]
+    assert len(values) == len(flags) == 96
+    assert all(flags)
+    np.testing.assert_array_equal(values, (rates + 17 * (market_days != market_days[0]))[after:after + 96])
+    tail, published = revised.at(218, ["A"])["A"]
+    assert tail[2:] == [None] * 94 and not any(published[2:])

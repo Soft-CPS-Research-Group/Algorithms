@@ -4,6 +4,7 @@ import math
 from dataclasses import replace
 
 from algorithms.comparators.observed_view import (
+    ARRIVAL_NOTICE_FIELDS,
     announced_runtime_status,
     release_parts,
     released_field,
@@ -19,6 +20,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
 
     # The operating PV meter is derived from the exogenous solar_generation reading at t.
     pv_measurement_lag_steps = 0
+    native_policy_price_only = True
     episode_start_time_step = 0
 
     def _constraint_declaration(self, agent_id):
@@ -78,6 +80,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
                 if ("pv", source) in live:
                     active_sensors.add((site, sensor.sensor_id))
         allowed = []
+        received_notices = set()
         for part in parts:
             if (
                 part.sensor_type not in {"building_meter", "community_aggregate_service"}
@@ -87,12 +90,29 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             sample = samples.get(
                 f"{part.owner_agent_id}:{part.sensor_id}:{part.channel_id}:{part.observation_id}"
             )
-            if sample and (
-                sample.source_entity_type == "ev"
-                or part.observation_id == "available_grid_power"
-                and sample.source_feature != "available_grid_power"
-                or not released_field(
-                    part.sensor_type, sample.source_feature or part.observation_id
+            if (
+                part.observation_id in ARRIVAL_NOTICE_FIELDS
+                and sample is not None
+                and (
+                    sample.provenance in {"member_request", "received_ev_forecast"}
+                    and sample.received_at_seconds is not None
+                    and math.isfinite(sample.timestamp_seconds)
+                    and sample.timestamp_seconds
+                    <= sample.received_at_seconds
+                    <= frame.timestamp_seconds
+                )
+            ):
+                received_notices.add(part.part_id)
+            if (
+                sample
+                and part.part_id not in received_notices
+                and (
+                    sample.source_entity_type == "ev"
+                    or part.observation_id == "available_grid_power"
+                    and sample.source_feature != "available_grid_power"
+                    or not released_field(
+                        part.sensor_type, sample.source_feature or part.observation_id
+                    )
                 )
             ):
                 continue
@@ -104,6 +124,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             seconds=self.seconds_per_time_step,
             now=self.episode_start_time_step + frame.sequence,
             declarations=self._operating_declarations,
+            received_notices=received_notices,
             active_actuators=active_actuators,
             active_sensors=active_sensors,
         )
@@ -268,7 +289,10 @@ class ComparatorCompiler(TypedInterfaceCompiler):
     def compile(self, payload):
         meta = payload.get("meta", {})
         filtered = announced_runtime_status(meta.get("runtime_status") or {})
-        snapshot = super().compile({**payload, "meta": {**meta, "runtime_status": filtered}})
+        return super().compile({**payload, "meta": {**meta, "runtime_status": filtered}})
+
+    def compile_frame(self, frame):
+        snapshot = super().compile_frame(frame)
         # Preserve the physical equipment inventory. Direct EV rows and the raw
         # simulator tables must never be available to a central critic.
         entities = tuple(
