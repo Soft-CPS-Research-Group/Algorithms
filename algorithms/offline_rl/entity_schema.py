@@ -33,7 +33,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from urllib.parse import quote
-from typing import List, Tuple
+from typing import Optional, List, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +86,8 @@ class AgentGroupSpec:
     action_names: List[str] = field(default_factory=list)
     # Note: List[str] is mutable despite frozen=True; callers should not mutate this field.
     buildings: List[str] = field(default_factory=list)
+    # Training-only reward normalisation applied by the loader, if any.
+    reward_normalisation: Optional[dict] = None
 
     @property
     def group_key(self) -> str:

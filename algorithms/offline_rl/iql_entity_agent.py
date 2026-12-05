@@ -118,6 +118,8 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         self._member_groups: list[PolicyKey] | None = None
         # Members without a trained policy, served by an explicitly named rule.
         self._fallback_spec = hyp.get("fallback_policy")
+        # Members held on the rule even when a policy of their type exists.
+        self._rule_members = set(hyp.get("rule_members") or ())
         self._fallback_config = config
         self._fallback = None
         self._fallback_members: list[int] = []
@@ -221,9 +223,11 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         """Bind exact or typed-local feature layouts and preserve passive members."""
         dims = [(len(obs), len(actions)) for obs, actions in zip(observation_names, action_names, strict=True)]
         fallback_members: list[int] = []
+        members = list((metadata or {}).get("building_names") or [])
+        if self._rule_members and not self._rule_members.issubset(members):
+            raise ValueError(f"Rule members are not in the community: {sorted(self._rule_members - set(members))}")
         groups: list[PolicyKey] = list(dims)
         if self._member_specific:
-            members = (metadata or {}).get("building_names") or []
             if len(members) != len(dims) or len(set(members)) != len(members):
                 raise ValueError("Member-specific policies require a unique building name per member")
             groups = [(obs, act, member) for (obs, act), member in zip(dims, members)]
@@ -233,7 +237,10 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
                 observation_orders.append([])
                 action_orders.append([])
                 continue
-            if group not in self._policy_map and self._fallback_spec is not None:
+            member_name = members[i] if i < len(members) else None
+            if self._fallback_spec is not None and (
+                group not in self._policy_map or member_name in self._rule_members
+            ):
                 fallback_members.append(i)
                 observation_orders.append([])
                 action_orders.append([])

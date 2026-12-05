@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
@@ -213,15 +214,40 @@ def _discover_group_cols_from_schema(
 CohortSplit = Tuple[EntityOfflineDataset, EntityOfflineDataset, AgentGroupSpec, ObservationStandardiser]
 
 
+def _daily_return_range(rows) -> dict:
+    """Training-only factor H / (max R - min R) over complete member-days."""
+    steps = int(rows["steps_per_day"].iloc[0])
+    if rows["steps_per_day"].nunique() != 1:
+        raise ValueError("Reward normalisation needs one interval length")
+    days = rows.groupby(["file", "building_id", "day"])["reward"].agg(["sum", "size"])
+    complete = days[days["size"] == steps]
+    if len(complete) < 2:
+        raise ValueError("Reward normalisation needs at least two complete training member-days")
+    spread = float(complete["sum"].max() - complete["sum"].min())
+    if not np.isfinite(spread) or spread <= 0:
+        raise ValueError("Training daily returns have no spread")
+    return {
+        "method": "daily_return_range",
+        "factor": steps / spread,
+        "steps_per_day": steps,
+        "complete_member_days": int(len(complete)),
+        "daily_return_min": float(complete["sum"].min()),
+        "daily_return_max": float(complete["sum"].max()),
+        "daily_return_std": float(complete["sum"].std(ddof=0)),
+    }
+
+
 def cohort_dataset_loader(
     data_dir: Path, obs_dim: int, action_dim: int,
     train_data_seeds: Optional[Sequence[int]], val_seeds: Optional[Sequence[int]],
     building_id: Optional[str] = None, time_limits: dict[int, int] | None = None,
+    reward_normalisation: str = "none",
 ) -> Callable[[], CohortSplit]:
     """Read and standardise once per cohort, on the first optimiser seed that needs it."""
     return cache(partial(
         load_entity_dataset, data_dir, obs_dim=obs_dim, action_dim=action_dim,
         train_data_seeds=train_data_seeds, val_seeds=val_seeds, standardise=True, building_id=building_id, time_limits=time_limits,
+        reward_normalisation=reward_normalisation,
     ))
 
 
@@ -307,6 +333,7 @@ def load_entity_dataset(
     reward_scale: float = 1.0,
     standardise: bool = True,
     device: str = "cpu",
+    reward_normalisation: str = "none",
 ) -> Tuple[EntityOfflineDataset, EntityOfflineDataset, AgentGroupSpec, ObservationStandardiser]:
     """Load parquet files and return (train_dataset, val_dataset, spec, standardiser).
 
@@ -322,6 +349,11 @@ def load_entity_dataset(
         Optional explicit training partition. Only the named training and validation files are read.
     reward_scale:
         Multiply rewards by this factor (e.g. to normalise magnitude).
+    reward_normalisation:
+        ``"daily_return_range"`` multiplies rewards by ``H / (max R - min R)``, where R
+        are the undiscounted returns of complete member-days in the training partition
+        of this cohort and H is the number of intervals per day (as the IQL paper does
+        with the return range of 1000-step episodes). Validation rows use the same factor.
     standardise:
         If True, fit ``ObservationStandardiser`` on training obs and apply to both.
     device:
@@ -370,6 +402,9 @@ def load_entity_dataset(
     }
     positions = dict.fromkeys(sizes, 0)
     cohort_columns = None
+    if reward_normalisation not in {"none", "daily_return_range"}:
+        raise ValueError(f"Unknown reward normalisation {reward_normalisation!r}")
+    day_rows = [] if reward_normalisation != "none" else None
     for path, seed, dataset, rows in sources:
         columns = _discover_group_cols_from_schema([path], obs_dim=obs_dim, action_dim=action_dim, building_id=building_id)
         if cohort_columns is not None and columns != cohort_columns:
@@ -381,6 +416,8 @@ def load_entity_dataset(
         meta = ["seed", "reward", "terminated", "truncated"]
         if horizon is not None:
             meta.append("timestep")
+        if day_rows is not None and seed not in held_out:
+            meta += ["building_id", "source_step", "duration_seconds"]
         partition = "validation" if seed in held_out else "train"
         obs, actions, rewards, next_obs, dones = arrays[partition]
         start = positions[partition]
@@ -410,16 +447,30 @@ def load_entity_dataset(
             next_obs[start:end] = frame[next_cols].fillna(0.0).to_numpy(dtype=np.float32)
             actions[start:end] = frame[act_cols].fillna(0.0).to_numpy(dtype=np.float32)
             rewards[start:end] = frame["reward"].to_numpy(dtype=np.float32) * float(reward_scale)
+            if day_rows is not None and seed not in held_out:
+                steps_per_day = int(round(86400.0 / float(frame["duration_seconds"].iloc[0])))
+                day_rows.append(pd.DataFrame({
+                    "file": str(path), "building_id": frame["building_id"].to_numpy(),
+                    "day": frame["source_step"].to_numpy() // steps_per_day,
+                    "reward": frame["reward"].to_numpy(dtype=np.float64),
+                    "steps_per_day": steps_per_day,
+                }))
             dones[start:end] = frame["terminated"].to_numpy(dtype=np.float32)
             start = end
         if start != expected_end:
             raise ValueError(f"Transition row count changed while reading {path}")
         positions[partition] = start
 
+    normalisation = None
+    if day_rows is not None:
+        normalisation = _daily_return_range(pd.concat(day_rows, ignore_index=True))
+        for partition in arrays.values():
+            partition[2][:] *= np.float32(normalisation["factor"])
     obs_names = [obs_name_from_col(c) for c in obs_cols]
     spec = AgentGroupSpec(
         obs_dim=obs_dim, action_dim=action_dim, obs_names=obs_names,
         action_names=[action_name_from_col(c) for c in act_cols],
+        reward_normalisation=normalisation,
     )
     fit_obs = arrays["train"][0] if standardise else np.zeros((1, obs_dim), dtype=np.float32)
     standardiser = ObservationStandardiser.fit(fit_obs, feature_names=obs_names)

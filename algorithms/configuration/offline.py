@@ -52,6 +52,8 @@ class IQLTrainingConfig:
     eval_every_n_steps: Annotated[int, Field(gt=0)] = 2_500
     # "final" saves the last update; validation MSE is then only logged.
     checkpoint: Literal["best_validation", "final"] = "best_validation"
+    # Training-only reward scaling before the critic and the advantage weights.
+    reward_normalisation: Literal["none", "daily_return_range"] = "none"
     checkpoint_every_n_steps: Annotated[int, Field(ge=0)] = 5_000
     """Persist ``checkpoint_latest.pt`` every N gradient steps (Phase 2 resume)."""
     val_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.1

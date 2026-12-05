@@ -204,3 +204,97 @@ def test_member_without_policy_still_fails_without_a_fallback(tmp_path):
             action_names=[actions, ["electric_vehicle_storage_CHG-N"]],
             action_space=[], observation_space=[], metadata={"building_names": ["A", "NEW"]},
         )
+
+
+def _day_rows(seed, member, days, base, steps=4):
+    import pandas as pd
+
+    rows = []
+    for day in range(days):
+        for step in range(steps):
+            rows.append({
+                "seed": seed, "reward": base * (day + 1), "terminated": 0, "truncated": 0,
+                "obs_dim": 1, "action_dim": 1, "building_id": member,
+                "source_step": day * steps + step, "timestep": day * steps + step,
+                "duration_seconds": 86400.0 / steps,
+                "obs__building::A::load": float(step), "next_obs__building::A::load": float(step + 1),
+                "action__electrical_storage": 0.1,
+            })
+    return pd.DataFrame(rows)
+
+
+def test_daily_return_range_normalisation_uses_training_days_only(tmp_path):
+    _day_rows(1, "A", days=3, base=-1.0).to_parquet(tmp_path / "seed_1_a.parquet")
+    _day_rows(2, "A", days=1, base=-50.0).to_parquet(tmp_path / "seed_2_a.parquet")
+    train, val, spec, _ = load_entity_dataset(
+        tmp_path, obs_dim=1, action_dim=1, train_data_seeds=[1], val_seeds=[2],
+        reward_normalisation="daily_return_range",
+    )
+    # Daily returns 4 * (-1, -2, -3): range 8, four intervals per day.
+    assert spec.reward_normalisation["factor"] == pytest.approx(4 / 8)
+    assert spec.reward_normalisation["complete_member_days"] == 3
+    assert float(train._rewards[0]) == pytest.approx(-0.5)
+    assert float(val._rewards[0]) == pytest.approx(-25.0)
+
+
+def test_unit_advantage_weights_make_iql_a_likelihood_cloner(tmp_path):
+    from algorithms.configuration.offline import IQLTrainingConfig
+    from algorithms.offline_rl.iql_entity_trainer import train_entity_single_seed
+
+    _day_rows(1, "A", days=3, base=-1.0).to_parquet(tmp_path / "seed_1_a.parquet")
+    _day_rows(2, "A", days=1, base=-1.0).to_parquet(tmp_path / "seed_2_a.parquet")
+    config = IQLTrainingConfig(
+        hidden_layers=[8], gradient_steps=20, eval_every_n_steps=20, batch_size=4,
+        checkpoint="final", checkpoint_every_n_steps=0, beta_advantage=0.0,
+        reward_normalisation="daily_return_range",
+    )
+    summary = train_entity_single_seed(
+        tmp_path, tmp_path / "out", obs_dim=1, action_dim=1, seed=3,
+        train_data_seeds=[1], val_seeds=[2], config=config,
+    )
+    weights = summary["advantage_weights"]
+    assert weights["near_one_fraction"] == 1.0 and weights["saturated_fraction"] == 0.0
+    assert weights["weights_counted"] == 20 * 4
+    assert summary["reward_normalisation"]["method"] == "daily_return_range"
+
+
+def test_named_members_stay_on_the_rule_with_a_shared_policy(tmp_path, monkeypatch):
+    observations = ["charger::A/CHG-A::soc"]
+    actions = ["electric_vehicle_storage_CHG-A"]
+    canonical_obs, canonical_actions = canonicalize_entity_names(observations, actions)
+    folder = tmp_path / policy_directory(1, 1)
+    folder.mkdir()
+    policy = GaussianPolicy(1, 1, [8], dropout=0.0)
+    torch.save(policy.state_dict(), folder / "policy.pt")
+    arch = policy.architecture_summary()
+    arch.update(obs_dim=1, action_dim=1, obs_names=canonical_obs, action_names=canonical_actions)
+    (folder / "architecture.json").write_text(json.dumps(arch))
+    ObservationStandardiser(np.zeros(1, dtype=np.float32), np.ones(1, dtype=np.float32), canonical_obs).save(
+        folder / "obs_standardiser.npz"
+    )
+    monkeypatch.setattr(IQLEntityAgent, "_attach_fallback", lambda self, *a: setattr(self, "_fallback", _Rule()))
+    agent = IQLEntityAgent({"algorithm": {"hyperparameters": {
+        "model_dir": str(tmp_path), "fallback_policy": {"algorithm": "RBCCommunityPolicy"},
+        "rule_members": ["NEW"],
+    }}})
+    agent.attach_environment(
+        observation_names=[observations, ["charger::N/CHG-N::soc"]],
+        action_names=[actions, ["electric_vehicle_storage_CHG-N"]],
+        action_space=[], observation_space=[], metadata={"building_names": ["A", "NEW"]},
+    )
+    assert agent.fallback_members == [1]
+    with pytest.raises(ValueError, match="not in the community"):
+        IQLEntityAgent({"algorithm": {"hyperparameters": {
+            "model_dir": str(tmp_path), "fallback_policy": {"algorithm": "RBCCommunityPolicy"},
+            "rule_members": ["GONE"],
+        }}}).attach_environment(
+            observation_names=[observations], action_names=[actions],
+            action_space=[], observation_space=[], metadata={"building_names": ["A"]},
+        )
+
+
+def test_rule_members_require_a_named_rule():
+    from algorithms.configuration.agents import OfflineAgentHyperparameters
+
+    with pytest.raises(ValueError, match="requires fallback_policy"):
+        OfflineAgentHyperparameters(model_dir="x", rule_members=["A"])

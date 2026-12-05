@@ -96,3 +96,12 @@ hyperparameters:
 
 The rule sees every member and its actions are used only for those members. The export
 then stays a research artifact and lists the rule-served members.
+
+`reward_normalisation: daily_return_range` (IQL and CQL) multiplies rewards by
+`H / (max R - min R)`, where `R` are the undiscounted returns of complete member-days of
+the cohort's training partition and `H` the intervals per day; validation rows use the
+same factor. `beta_advantage: 0` gives every logged action a unit weight, so the IQL
+actor becomes a likelihood cloner with the same network, loss and budget. Each seed
+summary reports the share of advantage weights at `advantage_clip` and within 0.1 of 1,
+over all updates and over the last tenth. `rule_members` keeps named members on the
+`fallback_policy` even when a policy of their type exists.

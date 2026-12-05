@@ -1721,6 +1721,13 @@ class OfflineAgentHyperparameters(BaseModel):
     offline_training: Optional[OfflineTrainingConfig] = None
     device: str = "cpu"
     fallback_policy: Optional[OfflineFallbackPolicy] = None
+    rule_members: Optional[List[str]] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def rule_members_need_a_rule(self):
+        if self.rule_members and self.fallback_policy is None:
+            raise ValueError("rule_members requires fallback_policy")
+        return self
 
     @model_validator(mode="after")
     def require_one_policy_source(self):
