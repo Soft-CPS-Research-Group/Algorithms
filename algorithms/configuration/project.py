@@ -35,7 +35,10 @@ from algorithms.registry import agent_spec, import_symbol
 
 CALENDAR_OFFLINE_POLICIES = frozenset({"IQLEntityAgent", "BCEntityAgent", "CQLEntityAgent"})
 CALENDAR_FIXED_POLICIES = CALENDAR_OFFLINE_POLICIES | {
-    "RBCBasicPolicy", "RBCSmartLocalPolicy", "RBCSmartPolicy", "RBCCommunityPolicy",
+    "RBCBasicPolicy",
+    "RBCSmartLocalPolicy",
+    "RBCSmartPolicy",
+    "RBCCommunityPolicy",
 }
 
 
