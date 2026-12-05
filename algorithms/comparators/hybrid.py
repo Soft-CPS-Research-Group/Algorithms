@@ -51,7 +51,6 @@ class HybridComparator(ComparatorInterface):
             self.off_policy and config["simulator"]["topology_mode"] == "dynamic"
         )
         self.seed = config["training"]["seed"]
-        self.checkpoint_training_seed = self.seed
         self.layout = (
             PaddedInventory(settings, self.compiler.interface_registry) if self.padded else None
         )
@@ -104,7 +103,7 @@ class HybridComparator(ComparatorInterface):
         self.episode = episode
         self.training_episode = training
         if training:
-            self.checkpoint_training_seed = self.seed
+            self.checkpoint_training_seed = self.job_training_seed
         self.next_snapshot = None
         self._prepared_successor = None
         self.frame = None
@@ -474,7 +473,7 @@ class HybridComparator(ComparatorInterface):
 
     def _save(self, path):
         state = {
-            "chapter7_schema": "inventory-observed-topology-ppo-v3",
+            "chapter7_schema": "inventory-observed-topology-ppo-v4",
             "training_seed": self.checkpoint_training_seed,
             "acting_settings": self.acting_settings(),
             "family": self.family,
@@ -525,7 +524,7 @@ class HybridComparator(ComparatorInterface):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         if state.get("acting_settings") != self.acting_settings():
             raise ValueError("Chapter 7 checkpoint actor architecture or operating settings differ")
-        if state.get("chapter7_schema") != "inventory-observed-topology-ppo-v3":
+        if state.get("chapter7_schema") != "inventory-observed-topology-ppo-v4":
             raise ValueError(
                 f"{self.family} requires a Chapter 7 checkpoint trained with quality-aware observations"
             )

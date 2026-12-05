@@ -10,6 +10,7 @@ from algorithms.configuration.assets import configuration_asset
 from algorithms.export.bundle import build_identity
 from algorithms.runtime.atomic import file_hash
 from algorithms.runtime.inputs import dataset_digest
+from algorithms.runtime.randomness import training_job_seed
 
 
 def read_sources(path):
@@ -73,7 +74,7 @@ def collect_source(config, manifest, *, teacher):
         "calendar_origin": manifest["datasets"][digest]["calendar_origin"],
         "members": list(config["simulator"].get("building_ids") or inputs["building_order"]),
         "producer": runtime["job_id"],
-        "training_seed": config["training"]["seed"],
+        "training_seed": training_job_seed(config),
         "simulator_seed": config["simulator"]["random_seed"],
         "stage1_manifest_sha256": manifest["stage1_manifest_sha256"],
         "input_identity": inputs["identity_sha256"],

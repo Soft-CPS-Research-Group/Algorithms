@@ -322,6 +322,19 @@ class PaddedInventory:
                             kind, sensor.sensor_id, part.channel_id, part.observation_id
                         )
                         fields[kind].add(key)
+                        if (
+                            sensor.sensor_type == "building_meter"
+                            and part.observation_id == "non_shiftable_load"
+                            and part.unit in {"kW", "kWh"}
+                        ):
+                            fields[kind].add(
+                                self.field_key(
+                                    kind,
+                                    sensor.sensor_id,
+                                    part.channel_id,
+                                    "non_shiftable_load_power_kw",
+                                )
+                            )
         self.spec = {kind: tuple(sorted(keys)) for kind, keys in fields.items()}
         self.group_limits = max(
             self.counts["ev_session"],

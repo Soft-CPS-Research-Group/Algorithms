@@ -175,6 +175,30 @@ class ValidationReturn:
                 None,
             ),
             "algorithm": stage["algorithm"],
+            "observed_view": next(
+                (
+                    unit.compiler.observed_view
+                    for _, unit in leaves(controller.model)
+                    if getattr(getattr(unit, "compiler", None), "observed_view", None)
+                ),
+                None,
+            ),
+            "actor_readout": next(
+                (
+                    unit.actor_readout
+                    for _, unit in leaves(controller.model)
+                    if hasattr(unit, "actor_readout")
+                ),
+                None,
+            ),
+            "ev_initialisation_sha256": next(
+                (
+                    unit.ev_initialisation_sha256
+                    for _, unit in leaves(controller.model)
+                    if getattr(unit, "ev_initialisation_sha256", None)
+                ),
+                None,
+            ),
             "method_variant": stage.get("hyperparameters", {}).get("method_variant"),
             "training_phase": (stage.get("hyperparameters", {}).get("hierarchy") or {}).get(
                 "training_phase"

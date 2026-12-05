@@ -15,10 +15,12 @@ from algorithms.ti_marl.runtime.forecasts import ForecastInputs, reservation_env
 
 
 def site_compiler_class(contract):
-    from algorithms.comparators.operating_compiler import ComparatorCompiler
+    from algorithms.comparators.operating_compiler import ComparatorCompiler, TariffOnlyComparatorCompiler
     from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
 
     if contract.get("observed_view") == "chapter7_v4":
+        return TariffOnlyComparatorCompiler
+    if contract.get("observed_view") == "chapter7_v5":
         return ComparatorCompiler
     if contract.get("observed_view") is not None:
         raise ValueError("Unknown typed site observation view")
@@ -41,7 +43,8 @@ class TypedSitePolicy:
             or contract["requires_community_coordinator"]
         ):
             raise ValueError("Typed site execution requires a standalone V5-Choice-Critic site actor without a restricted comparison panel")
-        if not isinstance(compiler, site_compiler_class(contract)):
+        if (not isinstance(compiler, site_compiler_class(contract))
+                or getattr(compiler, "observed_view", None) != contract.get("observed_view")):
             raise ValueError("Installation compiler differs from the trained observation view")
         if contract["compatibility_signature"] != asdict(compiler.compatibility_signature):
             raise ValueError("Installation compiler differs from the exported typed contract")

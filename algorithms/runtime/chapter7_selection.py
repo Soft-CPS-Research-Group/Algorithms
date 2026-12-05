@@ -116,6 +116,9 @@ def rank_checkpoints(paths, *, pilot=None):
                     algorithm != "TIMARL"
                     or row.get("method_variant") != "V5-Choice-Critic"
                     or row.get("training_phase") != "local"
+                    or row.get("observed_view") != pilot["observed_view"]
+                    or row.get("actor_readout") != pilot["actor_readout"]
+                    or row.get("ev_initialisation_sha256") is not None
                     or seed != pilot["training_seed"]
                     or population != 24
                     or digest(row, "schema_sha256") != block["schema_sha256"]

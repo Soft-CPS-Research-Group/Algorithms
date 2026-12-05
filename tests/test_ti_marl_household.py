@@ -39,7 +39,8 @@ def test_excess_requires_measured_delivery_only_when_priced():
     assert operating_reward(info, reference_sites=1).value == pytest.approx(-0.02)
 
 
-def test_post_action_excess_excludes_arrival_energy_and_carried_excess():
+@pytest.mark.parametrize("countdown", [[3, 2, 1, 0], [-1] * 4])
+def test_post_action_excess_excludes_arrival_energy_and_carried_excess(countdown):
     from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
     # The vehicle arrives above target. Only subsequent physical additions are priced.
@@ -48,7 +49,7 @@ def test_post_action_excess_excludes_arrival_energy_and_carried_excess():
         electric_vehicle_session_id=["s", "s", "s", ""],
         electric_vehicle_id=["car", "car", "car", ""],
         electric_vehicle_required_soc_departure=[0.6] * 4,
-        electric_vehicle_departure_time=[3, 2, 1, 0],
+        electric_vehicle_departure_time=countdown,
     )
     car = SimpleNamespace(
         battery=SimpleNamespace(
@@ -146,3 +147,46 @@ def test_partial_ev_forecast_uses_announced_departure_and_only_issued_prices():
     assert car_features(group, short, curve, 900, use_partial_outlook=True) == car_features(
         group, short, curve, 900
     )
+
+
+def test_core30_warm_start_changes_only_ev_heads_and_survives_reload(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    import torch
+    import yaml
+
+    from algorithms.configuration.project import validate_config
+    from algorithms.registry import build_execution_unit
+    from scripts import prepare_timarl_ev_initialisation as initialisation
+    from tests.ti_marl_fixtures import write_typed_interfaces
+
+    source = yaml.safe_load(Path("configs/templates/rl/ti_marl_chapter7_reference.yaml").read_text())
+    hyper = source["pipeline"][0]["hyperparameters"]
+    hyper.update(typed_interfaces_dir=str(write_typed_interfaces(tmp_path / "interfaces")),
+                 simulator_bindings_path=None, issued_forecasts_path=None)
+    hyper["actor"]["readout"] = "household_start"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(source))
+    fresh = tmp_path / "fresh.pth"
+    initialisation.prepare(config_path, fresh)
+    base = torch.load(fresh, map_location="cpu", weights_only=False)
+    heads = {k: v + 1 for k, v in base["actor"].items() if k.startswith(("ev_gate.", "ev_watts."))}
+    historical = tmp_path / "history.pth"
+    torch.save({"actor": {**heads, "some_unrelated_weight": torch.ones(3)}}, historical)
+    warm = tmp_path / "warm.pth"
+    with pytest.raises(ValueError, match="verified Core-30"):
+        initialisation.prepare(config_path, warm, historical)
+    assert not warm.exists()
+    digest = hashlib.sha256(historical.read_bytes()).hexdigest()
+    monkeypatch.setattr(initialisation, "CORE30_SHA256", digest)
+    initialisation.prepare(config_path, warm, historical)
+    trained = build_execution_unit(validate_config(source).to_dict())
+    trained.load_checkpoint(str(warm))
+    for k, tensor in trained.actor.state_dict().items():
+        torch.testing.assert_close(tensor.cpu(), heads.get(k, base["actor"][k]), rtol=0, atol=0)
+    for k, tensor in trained.critic.state_dict().items():
+        torch.testing.assert_close(tensor.cpu(), base["critic"][k], rtol=0, atol=0)
+    saved = torch.load(trained.save_checkpoint(str(tmp_path / "save"), 8), weights_only=False)
+    assert saved["ev_initialisation_sha256"] == digest
+    assert saved["learner"]["actor_optimizer"]["state"] == {}

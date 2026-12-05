@@ -281,7 +281,6 @@ class PASPO(ComparatorInterface):
             read_sources(settings.archive_sources_path) if settings.phase != "evaluate" else None
         )
         self.training_steps = 0
-        self.checkpoint_training_seed = config["training"]["seed"]
         self.training_episodes = config["training"]["episodes"]
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=settings.learning_rate)
         self.preparation_seed = (

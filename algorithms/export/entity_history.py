@@ -33,6 +33,8 @@ def capture_runtime(unit, sites):
         item = {
             "load": {block: rows[site] for block, rows in forecast.history.items() if site in rows},
             "policy_load": {b: rows[site] for b, rows in forecast.policy_history.items() if site in rows},
+            "pv": {b: rows[site] for b, rows in forecast.pv_history.items() if site in rows},
+            "policy_pv": {b: rows[site] for b, rows in forecast.policy_pv_history.items() if site in rows},
             "margin": forecast.issued_margins.get(site),
             "deliveries": [row for _, row in forecast.live.records.get(site, ())],
             "stuck": {key: value for key, value in forecast.disturbances.stuck.items() if key[1] == site},
@@ -80,6 +82,10 @@ def restore_runtime(unit, state, sites):
             forecast.history.setdefault(block, {})[site] = reading
         for block, reading in item.get("policy_load", item["load"]).items():
             forecast.policy_history.setdefault(block, {})[site] = reading
+        for block, reading in item.get("pv", {}).items():
+            forecast.pv_history.setdefault(block, {})[site] = reading
+        for block, reading in item.get("policy_pv", {}).items():
+            forecast.policy_pv_history.setdefault(block, {})[site] = reading
         if item.get("margin") is not None:
             forecast.issued_margins[site] = item["margin"]
         deliveries = item.get("deliveries", [])

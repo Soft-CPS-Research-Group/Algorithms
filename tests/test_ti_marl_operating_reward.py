@@ -125,18 +125,24 @@ def test_artificial_calendar_cut_does_not_charge_terminal_storage(monkeypatch):
     assert terminal["thesis_reward_terms"][key] == 4.0
 
 
-def test_measured_ev_shortfall_is_counted_once_through_departure():
+@pytest.mark.parametrize("countdown, last_state, deficits, tolerance", [
+    ([3, 2, 1, 0], 3, [3.5, 1.0, 1.0], 0.5),
+    ([-1] * 4, 3, [0.0, 0.0, 5.5], 0.5),
+    ([-1] * 4, 1, [0.0, 0.0, 0.0], 0.0),
+    ([3, -1, -1, -1], 3, [3.5, 0.0, 2.0], 0.5),
+])
+def test_measured_ev_shortfall_is_counted_once_through_departure(countdown, last_state, deficits, tolerance):
     from types import SimpleNamespace
 
     from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
     ns = SimpleNamespace
     schedule = ns(
-        electric_vehicle_charger_state=[1, 1, 1, 3],
-        electric_vehicle_session_id=["s", "s", "s", ""],
-        electric_vehicle_id=["ev", "ev", "ev", ""],
+        electric_vehicle_charger_state=[1, 1, 1, last_state],
+        electric_vehicle_session_id=["s"] * 4,
+        electric_vehicle_id=["ev"] * 4,
         electric_vehicle_required_soc_departure=[0.8] * 4,
-        electric_vehicle_departure_time=[3, 2, 1, 0],
+        electric_vehicle_departure_time=countdown,
     )
     ev = ns(battery=ns(capacity=10, soc=[0.2, 0.2, 0.2]))
     charger = ns(
@@ -161,9 +167,8 @@ def test_measured_ev_shortfall_is_counted_once_through_departure():
         actual = ledger(env, step)
         assert ledger(env, step) == actual  # repeated feedback reads are idempotent
         outcomes.append(actual)
-    assert [row["ev_deficit_kwh"] for row in outcomes] == pytest.approx([3.5, 1.0, 1.0])
-    assert [row["ev_tolerance_kwh"] for row in outcomes] == pytest.approx([0.0, 0.0, 0.5])
-    assert sum(row["ev_deficit_kwh"] for row in outcomes) == pytest.approx(5.5)
+    assert [row["ev_deficit_kwh"] for row in outcomes] == pytest.approx(deficits)
+    assert [row["ev_tolerance_kwh"] for row in outcomes] == pytest.approx([0.0, 0.0, tolerance])
     assert outcomes[0]["programme_deficit_kwh"] == 0
     assert "fixed_deficit_kwh" not in outcomes[0]
     assert "dr_cost_eur" not in outcomes[0]

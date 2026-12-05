@@ -33,6 +33,7 @@ _DR = {
     "dr_direction",
     "dr_target_power_kw",
     "dr_baseline_power_kw",
+    "dr_baseline_valid",
     "dr_time_remaining_hours",
     "dr_activation_price_eur_per_kwh",
     "dr_shortfall_penalty_eur_per_kwh",
@@ -187,7 +188,9 @@ def released_field(sensor_type, field):
         r"forecast_price_next_\d+[mh]", field
     ):
         return True
-    if sensor_type == "building_meter" and re.fullmatch(r"forecast_pv_next_\d+[mh]_kw", field):
+    if sensor_type == "building_meter" and re.fullmatch(
+        r"forecast_(?:load|pv)_next_\d+[mh]_kw", field
+    ):
         return True
     return sensor_type == "building_meter" and bool(
         _GRID_HEADROOM.fullmatch(field) or re.fullmatch(r"charging_phase_L[123]_power_kw", field)
@@ -228,7 +231,7 @@ def _derived(template, sources, function):
     )
 
 
-def _ev(part, fields, step_hours):
+def _ev(part, fields, step_hours, *, legacy=False):
     field = part.observation_id
     soc, capacity, target = (
         fields.get(k)
@@ -240,12 +243,25 @@ def _ev(part, fields, step_hours):
     )
     connected = fields.get("connected_state")
     if connected and connected.valid and connected.values[0] <= 0:
+        if field == "hours_until_departure" and not legacy:
+            return _derived(part, (connected,), lambda _: None)
         return _derived(part, (connected,), lambda _: 0.0)
     departure = _derived(
         part,
         (connected, fields.get("connected_ev_departure_time_step")),
         lambda _, steps: steps * step_hours if steps >= 0 else None,
     )
+    # SoftCPS supports countdowns ending at either zero or one on the last
+    # connected interval. The released hour meter disambiguates the former.
+    reported = fields.get("hours_until_departure")
+    if (
+        not legacy
+        and departure.valid
+        and reported is not None
+        and reported.valid
+        and math.isclose(reported.values[0], departure.values[0] + step_hours, abs_tol=1e-6)
+    ):
+        departure = _derived(part, (departure, reported), lambda _, hours: hours)
     if field == "hours_until_departure":
         return departure
     if field == "connected_ev_energy_to_full_kwh":
@@ -270,7 +286,9 @@ def _ev(part, fields, step_hours):
     average = _derived(
         part,
         (energy, departure),
-        lambda e, h: e / max(h, 1.0e-6) if h >= 0 else None,
+        lambda e, h: e / max(h, 1.0e-6)
+        if legacy
+        else (e / h if h > 0 else 0.0 if e == 0 else None),
     )
     if field in {"required_average_power_kw", "avg_power_to_departure_kw"}:
         return average
@@ -310,6 +328,43 @@ def _programme(part, fields, now, hours):
     return ratio if name == "slack_ratio" else _derived(part, (ratio,), lambda r: 1 - r)
 
 
+def _policy_reading(part):
+    if part.valid and (
+        (part.unit in {"fraction", "boolean"} and any(not 0 <= x <= 1 for x in part.values))
+        or (
+            part.observation_id
+            in {
+                "connected_ev_departure_time_step",
+                "earliest_start_time_step",
+                "latest_start_time_step",
+                "deadline_time_step",
+                "hours_until_departure",
+                "hours_until_earliest_start",
+                "hours_until_latest_start",
+                "hours_until_deadline",
+            }
+            and any(x < 0 for x in part.values)
+        )
+    ):
+        part = replace(
+            part,
+            valid=False,
+            health=HealthState.UNKNOWN,
+            validity_reasons=("outside_observed_range",),
+        )
+    # Invalid channels keep their health and age, never the hidden value.
+    if not part.valid:
+        part = replace(part, values=(0.0,) * len(part.values))
+    if (
+        part.unit in {"boolean", "fraction"}
+        or part.observation_id.endswith(("_sin", "_cos"))
+        or part.observation_id
+        in {"dr_direction", "dr_issuer_code", "day_type", "is_weekend", "daylight_savings_status"}
+    ):
+        part = replace(part, normalisation="identity")
+    return part
+
+
 def release_parts(
     parts,
     registry,
@@ -320,6 +375,7 @@ def release_parts(
     active_sensors=None,
     declarations=None,
     received_notices=(),
+    native_policy_price_only=False,
 ):
     """Derive features per sensor, propagating missingness through every dependency."""
     records = defaultdict(dict)
@@ -330,6 +386,10 @@ def release_parts(
     result = []
     for part in parts:
         field = part.observation_id
+        if native_policy_price_only and (
+            field.startswith("forecast_load_next_") or field == "dr_baseline_valid"
+        ):
+            continue
         if field in ARRIVAL_NOTICE_FIELDS and part.part_id not in received_notices:
             continue
         if not part.policy_input or not released_field(part.sensor_type, field):
@@ -339,7 +399,7 @@ def release_parts(
             part.sensor_type in {"bidirectional_ev_charger", "ev_charger"}
             and field in _CHARGER_DERIVED
         ):
-            part = _ev(part, fields, hours)
+            part = _ev(part, fields, hours, legacy=native_policy_price_only)
         elif part.sensor_type == "deferrable_appliance" and field in _PROGRAMME_DERIVED:
             part = _programme(part, fields, now, hours)
         elif part.sensor_type == "building_meter":
@@ -353,7 +413,7 @@ def release_parts(
                 active_sensors,
                 None if declarations is None else declarations[part.owner_agent_id],
             )
-            if field.startswith("forecast_pv_next_"):
+            if native_policy_price_only and field.startswith("forecast_pv_next_"):
                 part = replace(part, policy_input=False, use="safety_dependency")
         elif part.sensor_type == "pv_monitor" and field in {
             "generation_power_kw",
@@ -365,6 +425,31 @@ def release_parts(
                 (measured,),
                 lambda energy: abs(energy) / (hours if field == "generation_power_kw" else 1),
             )
+        if not native_policy_price_only:
+            if field == "dr_baseline_power_kw":
+                part = _derived(
+                    part,
+                    (part, fields.get("dr_baseline_valid")),
+                    lambda value, valid: value if valid > 0 else None,
+                )
+            part = _policy_reading(part)
+            if (
+                part.sensor_type == "building_meter"
+                and field == "non_shiftable_load"
+                and part.unit in {"kWh", "kW"}
+            ):
+                # Native load_power_kw includes flexible loads. This meter
+                # represents only the site's measured non-shiftable demand.
+                name = "non_shiftable_load_power_kw"
+                power = replace(
+                    part,
+                    part_id=part.part_id + "_power_kw",
+                    observation_id=name,
+                    feature_names=(name,),
+                    unit="kW",
+                )
+                factor = 1 / hours if part.unit == "kWh" else 1.0
+                result.append(_derived(power, (part,), lambda value: value * factor))
         result.append(part)
     return tuple(result)
 

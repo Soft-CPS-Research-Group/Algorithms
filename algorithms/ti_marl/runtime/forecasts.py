@@ -198,6 +198,8 @@ class ForecastInputs:
         self.issued_margins = {}
         self.history = {}
         self.policy_history = {}
+        self.pv_history = {}
+        self.policy_pv_history = {}
         self.feedback = defaultdict(PhysicalForecastFeedback)
         self.adaptive_reservation_error = not frozen_calibration and (
             metered_export_reserve if adaptive_reservation_error is None else adaptive_reservation_error
@@ -213,31 +215,37 @@ class ForecastInputs:
         self.disturbances = ForecastDisturbances()
         self.live = LiveForecasts()
 
-    def _causal_points(self, site, obs, origins, history, block, now, new_instant, load_lag_steps=0):
+    def _causal_points(
+        self, site, obs, origins, load_history, pv_history, block, now, new_instant,
+        load_lag_steps, pv_lag_steps,
+    ):
         size = HORIZON + int(now % BLOCK_SECONDS != 0)
         load = obs.get("non_shiftable_load")
         load_kw = None if load is None else load * 3600 / self.step_seconds
-        measured_at = now - load_lag_steps * self.step_seconds
-        if new_instant and load_kw is not None and measured_at >= 0:
-            current_bin = history.setdefault(math.floor(measured_at / BLOCK_SECONDS), {})
-            total, count = current_bin.get(site, (0.0, 0))
-            current_bin[site] = (total + load_kw, count + 1)
+        pv_kw = obs.get("pv_power_kw")
         values = np.zeros((3, size))
         quality = np.zeros((3, size), dtype=np.int8)
-        for channel, current in enumerate(
-            (obs.get("electricity_pricing"), load_kw, obs.get("pv_power_kw"))
-        ):
+        for channel, current in enumerate((obs.get("electricity_pricing"), load_kw, pv_kw)):
             if current is not None:
                 values[channel].fill(current)
                 quality[channel].fill(PERSISTENCE)
-        # For a settled meter the current delivery is already a forecast:
-        # yesterday's same quarter is eligible for slot zero as well.
-        first_forecast = 0 if load_lag_steps else 1
-        for slot in range(first_forecast, size):
-            historical = history.get(block + slot - HORIZON, {}).get(site)
-            if historical and slot < HORIZON:
-                values[1, slot] = historical[0] / historical[1]
-                quality[1, slot] = ESTIMATED
+        # Yesterday's same delivery quarter is available from this site's own meter.
+        # A settled reading belongs to the previous interval on the decision clock.
+        for channel, history, reading, lag in (
+            (1, load_history, load_kw, load_lag_steps), (2, pv_history, pv_kw, pv_lag_steps),
+        ):
+            if history is None or lag is None:
+                continue
+            measured_at = now - lag * self.step_seconds
+            if new_instant and reading is not None and measured_at >= 0:
+                current_bin = history.setdefault(math.floor(measured_at / BLOCK_SECONDS), {})
+                total, count = current_bin.get(site, (0.0, 0))
+                current_bin[site] = (total + reading, count + 1)
+            for slot in range(0 if lag else 1, HORIZON):
+                historical = history.get(block + slot - HORIZON, {}).get(site)
+                if historical:
+                    values[channel, slot] = historical[0] / historical[1]
+                    quality[channel, slot] = ESTIMATED
         native = {}
         for name, point in obs.items():
             location = forecast_source_slot(name, now)
@@ -276,7 +284,7 @@ class ForecastInputs:
         self.disturbances.begin(disturbances)
         # A sub-quarter-hour decision sees two partial delivery blocks at the
         # edges of its rolling day. Keep both of them for the physical solver.
-        for history in (self.history, self.policy_history):
+        for history in (self.history, self.policy_history, self.pv_history, self.policy_pv_history):
             for expired in tuple(b for b in history if b < block - HORIZON):
                 del history[expired]
         outlooks = []
@@ -296,18 +304,19 @@ class ForecastInputs:
                         part.source_entity_id, part.source_feature or part.observation_id,
                     )
                     origins[part.observation_id] = origin
-                    # The site meters are scalar actor observations. Their persistence
-                    # estimates support electrical reservations without becoming a
-                    # demand or solar forecast subscription for the actor.
+                    # Only deployed chapter7_v4 actors restrict native curves to tariff.
                     tariff = part.observation_id == "electricity_pricing" or part.observation_id.startswith("forecast_price_next_")
                     if part.policy_input and (not native_policy_price_only or tariff):
                         admitted[part.observation_id] = float(part.values[0])
                         admitted_origins[part.observation_id] = origin
             values, quality, native = self._causal_points(
-                site, observed, origins, self.history, block, now, new_instant, load_lag_steps,
+                site, observed, origins, self.history, None if native_policy_price_only else self.pv_history,
+                block, now, new_instant, load_lag_steps, pv_lag_steps,
             )
             policy_values, policy_quality, policy_native = self._causal_points(
-                site, admitted, admitted_origins, self.policy_history, block, now, new_instant, load_lag_steps,
+                site, admitted, admitted_origins, self.policy_history,
+                None if native_policy_price_only else self.policy_pv_history,
+                block, now, new_instant, load_lag_steps, pv_lag_steps,
             )
             board = (day_ahead_tariff or {}).get(site)
             if board is not None:

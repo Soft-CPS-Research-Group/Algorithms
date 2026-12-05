@@ -17,6 +17,12 @@ import numpy as np
 import torch
 
 
+def training_job_seed(config):
+    """Recover the job seed from a stage view, including standalone or older checkpoints."""
+    randomness = (config.get("runtime") or {}).get("randomness") or {}
+    return randomness.get("training_seed", (config.get("training") or {}).get("seed"))
+
+
 def derived_seed(seed: int, *labels: object) -> int:
     identity = ":".join(map(str, (seed, *labels)))
     return int.from_bytes(hashlib.sha256(identity.encode()).digest()[:4], "big")

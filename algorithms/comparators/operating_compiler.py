@@ -20,7 +20,8 @@ class ComparatorCompiler(TypedInterfaceCompiler):
 
     # The operating PV meter is derived from the exogenous solar_generation reading at t.
     pv_measurement_lag_steps = 0
-    native_policy_price_only = True
+    observed_view = "chapter7_v5"
+    native_policy_price_only = False
     episode_start_time_step = 0
 
     def _constraint_declaration(self, agent_id):
@@ -125,6 +126,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             now=self.episode_start_time_step + frame.sequence,
             declarations=self._operating_declarations,
             received_notices=received_notices,
+            native_policy_price_only=self.native_policy_price_only,
             active_actuators=active_actuators,
             active_sensors=active_sensors,
         )
@@ -306,3 +308,10 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             electrical_declarations=self._operating_declarations,
             modules=tuple(m for m in snapshot.modules if m.module_type != "ev"),
         )
+
+
+class TariffOnlyComparatorCompiler(ComparatorCompiler):
+    """Reproduce the native observation contract of deployed chapter7_v4 actors."""
+
+    observed_view = "chapter7_v4"
+    native_policy_price_only = True

@@ -18,6 +18,7 @@ import yaml
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.agents.maddpg_agent import _select_torch_device
 from algorithms.configuration.agents import TIMARLHyperparameters, canonical_timarl_variant
+from algorithms.runtime.randomness import training_job_seed
 from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
 from algorithms.ti_marl.contracts.compatibility import CompatibilitySignature
 from algorithms.ti_marl.contracts.models import LocalActionBundle, TypedTransition, canonical_value
@@ -62,6 +63,7 @@ class TypedController(BaseAgent):
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__()
         self.config = deepcopy(config)
+        self.ev_initialisation_sha256 = None
         hyper = dict(config.get("algorithm", {}).get("hyperparameters", {}))
         feasibility_cfg = dict(hyper.get("feasibility", {}))
         simulator_cfg = dict(config.get("simulator") or {})
@@ -1645,6 +1647,7 @@ class TypedController(BaseAgent):
         temporary_path = root / f".{path.name}.tmp"
         payload = {
             "format": "ti_marl_checkpoint_v1",
+            "ev_initialisation_sha256": self.ev_initialisation_sha256,
             "step": int(step),
             "learning_architecture": {
                 "backbone": self.backbone_name,
@@ -1652,7 +1655,7 @@ class TypedController(BaseAgent):
                 "actor_group_context": self.actor_group_context_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
+                **({"observed_view": self.compiler.observed_view} if self.thesis_method else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
                 **self._comparison_settings,
             },
@@ -1701,9 +1704,9 @@ class TypedController(BaseAgent):
         payload = torch.load(path, map_location=self.device, weights_only=False)
         if payload.get("format") != "ti_marl_checkpoint_v1":
             raise ValueError("Unsupported TIMARL checkpoint format")
-        # A frozen evaluation may use a different simulator seed from the training job.
-        self.checkpoint_training_seed = payload.get("configuration", {}).get("training", {}).get("seed")
+        self.checkpoint_training_seed = training_job_seed(payload.get("configuration", {}))
         self.checkpoint_training_step = payload["step"]
+        self.ev_initialisation_sha256 = payload.get("ev_initialisation_sha256")
         if (
             self.behavior_cloning is not None
             and payload.get("behavior_cloning") is None
@@ -1726,7 +1729,7 @@ class TypedController(BaseAgent):
             "actor_group_context": self.actor_group_context_kind,
             "policy_credit_assignment": self.policy_credit_assignment,
             **({"method_variant": self.method_variant} if self.thesis_method else {}),
-            **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
+            **({"observed_view": self.compiler.observed_view} if self.thesis_method else {}),
             **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
             **self._comparison_settings,
         }
@@ -1819,7 +1822,7 @@ class TypedController(BaseAgent):
         serving_contract = {
             "version": "ti_marl.serving.v1",
             "input": "typed_runtime_v1",
-            **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
+            **({"observed_view": self.compiler.observed_view} if self.thesis_method else {}),
             "method_variant": self.method_variant,
             "output": "TypedActionCommand",
             "actor": deployment_path.name,
@@ -1862,7 +1865,7 @@ class TypedController(BaseAgent):
                     "critic": self.critic_kind,
                     "policy_credit_assignment": self.policy_credit_assignment,
                     **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                    **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
+                    **({"observed_view": self.compiler.observed_view} if self.thesis_method else {}),
                     **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
                     **self._comparison_settings,
                 },
@@ -1891,7 +1894,7 @@ class TypedController(BaseAgent):
                 "actor_group_context": self.actor_group_context_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
+                **({"observed_view": self.compiler.observed_view} if self.thesis_method else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
                 "behavior_cloning_warm_start": self.behavior_cloning is not None,
                 "typed_interfaces": self.compiler.resolved_typed_interface(),
@@ -1934,7 +1937,7 @@ class TypedController(BaseAgent):
                 "critic": self.critic_kind,
                 "policy_credit_assignment": self.policy_credit_assignment,
                 **({"method_variant": self.method_variant} if self.thesis_method else {}),
-                **({"observed_view": "chapter7_v4"} if self.thesis_method else {}),
+                **({"observed_view": self.compiler.observed_view} if self.thesis_method else {}),
                 **({"actor_readout": self.actor_readout} if self.actor_readout != "standard" else {}),
             },
             "compatibility_signature": asdict(self.compiler.compatibility_signature),

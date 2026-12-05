@@ -55,7 +55,7 @@ from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_k
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
 TEACHERS = {"bau", "local_rbc", "ideal_optimisation"}
-GRAPH_SCHEMA = "charging-graph-v4"
+GRAPH_SCHEMA = "charging-graph-v5"
 NODE_TYPES = 4  # Site, charger, connected EV and shared charging group.
 
 
@@ -299,7 +299,6 @@ class GNNDT(ComparatorInterface):
             read_sources(settings.archive_sources_path) if settings.phase != "evaluate" else None
         )
         self.ready = False
-        self.checkpoint_training_seed = config["training"]["seed"]
         self.target = settings.return_target
         self.penalties = settings.reward_penalties
         self.reward_contract = {

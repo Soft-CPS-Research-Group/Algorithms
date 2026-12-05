@@ -13,7 +13,7 @@ from algorithms.ti_marl.runtime.forecasts import (
     policy_forecast_series,
 )
 
-PANEL_OBSERVATION_SCHEMA = "charging-panel-observations-v3"
+PANEL_OBSERVATION_SCHEMA = "charging-panel-observations-v4"
 FAULT_MODES = ("missing", "noise", "bias", "stuck", "clip", "dropout", "delay", "unavailable", "other")
 PANEL_METER_SIZE = 4 + len(HealthState) + len(QualityState) + len(FAULT_MODES)
 FORECAST_SOURCE_SLOTS = (
@@ -28,6 +28,7 @@ PANEL_FORECAST_SIZE = (
 SITE_FIELDS = (
     "electricity_pricing",
     "non_shiftable_load",
+    "non_shiftable_load_power_kw",
     "pv_power_kw",
     "net_power_kw",
     "community_import_power_kw",
@@ -49,6 +50,7 @@ SITE_FIELDS = (
     "dr_direction",
     "dr_target_power_kw",
     "dr_baseline_power_kw",
+    "dr_baseline_valid",
     "dr_time_remaining_hours",
     "dr_activation_price_eur_per_kwh",
     "dr_shortfall_penalty_eur_per_kwh",

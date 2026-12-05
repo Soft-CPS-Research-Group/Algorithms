@@ -444,6 +444,11 @@ class SoftCPSRewardFeedback:
                     irrevocable = protected_kwh
                     tolerance_band += requested_kwh - protected_kwh
                     recognised.pop(key, None)
+                elif countdown == -1:
+                    # SoftCPS marks an unannounced departure with -1. No additional
+                    # shortfall is provable while this identified service continues.
+                    # Metered charging above target was already accounted for above.
+                    continue
                 else:
                     # Future connectors can change; only use a physical upper bound
                     # on what this vehicle could receive by its deadline.

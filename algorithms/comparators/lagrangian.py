@@ -55,7 +55,6 @@ class MAPPOLagrangian(ComparatorInterface):
         self.last_requested_exceedance_kwh = None
         self.rollout = []
         self.seed = config["training"]["seed"]
-        self.checkpoint_training_seed = self.seed
         self.training_episodes = episode_plan(config)["training"]
         self.penalties = settings.reward_penalties.model_copy(
             update={"proposal_exceedance_kwh": 0.0}
@@ -69,7 +68,7 @@ class MAPPOLagrangian(ComparatorInterface):
         super().on_episode_start(episode=episode, training=training)
         self.episode = episode
         if training:
-            self.checkpoint_training_seed = self.seed
+            self.checkpoint_training_seed = self.job_training_seed
 
     def attach_environment(self, **kwargs):
         super().attach_environment(**kwargs)
@@ -285,7 +284,7 @@ class MAPPOLagrangian(ComparatorInterface):
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_save(
             {
-                "chapter7_schema": "lagrangian-observed-critic-first-v3",
+                "chapter7_schema": "lagrangian-observed-critic-first-v4",
                 "training_seed": self.checkpoint_training_seed,
                 "acting_settings": self.acting_settings(),
                 "order_seed": self.actor.order_seed,
@@ -299,7 +298,7 @@ class MAPPOLagrangian(ComparatorInterface):
 
     def load_checkpoint(self, checkpoint_path):
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        if state.get("chapter7_schema") != "lagrangian-observed-critic-first-v3":
+        if state.get("chapter7_schema") != "lagrangian-observed-critic-first-v4":
             raise ValueError(
                 "MAPPO-Lagrangian requires a checkpoint trained with the critic-first Chapter 7 update"
             )

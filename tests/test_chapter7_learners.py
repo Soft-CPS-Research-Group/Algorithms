@@ -23,6 +23,30 @@ def settings(recipe):
     return stage.hyperparameters.model_copy(update={"hidden_size": 8})
 
 
+def test_comparator_checkpoint_records_job_seed_and_preserves_member_stream(tmp_path):
+    from algorithms.registry import build_execution_unit
+    from algorithms.runtime.randomness import derived_seed
+    from tests.ti_marl_fixtures import write_typed_interfaces
+
+    template = Path(__file__).resolve().parents[1] / "configs/templates/comparators/mappo-lagrangian.yaml"
+    config = yaml.safe_load(template.read_text())
+    interfaces = write_typed_interfaces(tmp_path / "interfaces")
+    bindings = tmp_path / "bindings.yaml"
+    bindings.write_text("version: ti_marl_simulator_bindings_v1\nagents: {}\n")
+    config["pipeline"][0]["hyperparameters"].update(
+        typed_interfaces_dir=str(interfaces), simulator_bindings_path=str(bindings)
+    )
+    config["training"]["seed"] = 72201
+    trained = build_execution_unit(config)
+    assert trained.seed == derived_seed(72201, "stage", 0, "member", 0)
+    checkpoint = trained.save_checkpoint(tmp_path, 8)
+    config["training"]["seed"] = 7001
+    frozen = build_execution_unit(config)
+    frozen.load_checkpoint(checkpoint)
+    assert frozen.checkpoint_training_seed == 72201
+    assert frozen.seed == derived_seed(7001, "stage", 0, "member", 0)
+
+
 def controller(recipe, family):
     agent = HybridComparator.__new__(HybridComparator)
     torch.nn.Module.__init__(agent)
