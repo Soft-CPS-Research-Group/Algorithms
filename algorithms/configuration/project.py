@@ -209,6 +209,18 @@ class ProjectConfig(BaseModel):
             or self.pipeline[0].count != 1
         ):
             raise ValueError("Action auditing requires one controller and per-site entity actions")
+        if self.tracking.offline_transitions is not None and (
+            self.simulator.interface != "entity"
+            or self.simulator.central_agent
+            or self.simulator.topology_mode != "static"
+            or self.training.episodes != 0
+            or self.evaluation.episodes != 1
+            or len(self.pipeline) != 1
+        ):
+            raise ValueError(
+                "Offline transitions record one deterministic static-entity episode "
+                "of one controller (training.episodes=0, evaluation.episodes=1)"
+            )
         week = self.evaluation.comparison_week
         if week is not None:
             sim = self.simulator

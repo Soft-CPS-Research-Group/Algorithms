@@ -61,3 +61,38 @@ Historical collectors, benchmarks, analysis and standalone trainer CLIs remain i
 are not revalidated by this consolidation. Original reports and plans remain
 recoverable from the source commit's archive tag; the current integration evidence
 is the common-job and synthetic training test suite.
+
+## Learning from a deployed controller's logs
+
+Record a rule controller with one deterministic episode per window:
+
+```yaml
+tracking:
+  offline_transitions: {data_seed: 1, episode_id: train-seg-01, split: train}
+simulator:
+  entity_encoding: {enabled: false}
+training: {episodes: 0}
+evaluation: {episodes: 1}
+```
+
+The job writes `results/offline-transitions/seed_<data_seed>_<episode_id>.parquet` and a
+manifest. Rows hold the raw entity vectors an offline entity policy receives at inference,
+the submitted actions, the job reward and the community ramp of the executed interval. The
+last transition of the window is a truncation, so training bootstraps across the cut. Use
+the same `entity_encoding` when the fitted policy is evaluated.
+
+For a common update budget, give BC `gradient_steps` (minibatches drawn with replacement,
+as IQL does). `checkpoint: final` keeps the last update for BC, IQL and CQL; validation
+MSE is then only logged, and one optimizer seed runs per job.
+
+Members without a fitted policy, such as members that join after a per-member fit, can be
+served by a named rule:
+
+```yaml
+hyperparameters:
+  model_dir: ./runs/offline/model
+  fallback_policy: {algorithm: RBCCommunityPolicy}
+```
+
+The rule sees every member and its actions are used only for those members. The export
+then stays a research artifact and lists the rule-served members.

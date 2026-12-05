@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import List
+from typing import List, Literal, Optional
 
 from pydantic import ConfigDict, Field, TypeAdapter
 from pydantic.dataclasses import dataclass
@@ -20,6 +20,11 @@ class BCTrainingConfig:
     gradient_clip_norm: Annotated[float, Field(gt=0)] = 1.0
     batch_size: Annotated[int, Field(gt=0)] = 256
     epochs: Annotated[int, Field(gt=0)] = 50
+    # With gradient_steps, BC draws minibatches with replacement as IQL does and
+    # ignores epochs, so both methods can share one update budget.
+    gradient_steps: Optional[Annotated[int, Field(gt=0)]] = None
+    eval_every_n_steps: Annotated[int, Field(gt=0)] = 1000
+    checkpoint: Literal["best_validation", "final"] = "best_validation"
     val_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.1
     device: str = "cpu"
     num_workers: Annotated[int, Field(ge=0)] = 0  # in-memory dataset; workers add overhead
@@ -45,6 +50,8 @@ class IQLTrainingConfig:
     batch_size: Annotated[int, Field(gt=0)] = 256
     gradient_steps: Annotated[int, Field(gt=0)] = 150_000
     eval_every_n_steps: Annotated[int, Field(gt=0)] = 2_500
+    # "final" saves the last update; validation MSE is then only logged.
+    checkpoint: Literal["best_validation", "final"] = "best_validation"
     checkpoint_every_n_steps: Annotated[int, Field(ge=0)] = 5_000
     """Persist ``checkpoint_latest.pt`` every N gradient steps (Phase 2 resume)."""
     val_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.1

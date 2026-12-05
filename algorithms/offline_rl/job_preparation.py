@@ -103,6 +103,8 @@ class OfflineTrainingPreparation:
         prepared_config['algorithm']['hyperparameters'] = {
             'model_dir': str(output), 'device': hyper.get('device', 'cpu')
         }
+        if hyper.get('fallback_policy') is not None:
+            prepared_config['algorithm']['hyperparameters']['fallback_policy'] = hyper['fallback_policy']
         self._offline_job_config = None
         was_frozen = self.frozen
         self.__init__(config=prepared_config)

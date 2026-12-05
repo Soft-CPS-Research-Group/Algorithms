@@ -382,7 +382,9 @@ def train_entity_single_seed(
     duration = wall_clock_resumed + (time.time() - t0)
 
     # Persist artefacts
-    if best_state is not None:
+    if getattr(config, "checkpoint", "best_validation") == "final":
+        atomic_save(policy.state_dict(), output_dir / "policy.pt")
+    elif best_state is not None:
         atomic_save(best_state, output_dir / "policy.pt")
     else:
         atomic_save(policy.state_dict(), output_dir / "policy.pt")
@@ -411,6 +413,7 @@ def train_entity_single_seed(
         "n_train": len(train_ds),
         "n_val": len(val_ds),
         "gradient_steps": int(config.gradient_steps),
+        "checkpoint": getattr(config, "checkpoint", "best_validation"),
         "duration_seconds": float(duration),
         "resumed": bool(resumed),
         "best_step": int(best_step),

@@ -429,7 +429,9 @@ def train_cql_single_seed(
     duration = wall_clock_resumed + (time.time() - t0)
 
     # Persist artefacts
-    if best_state is not None:
+    if getattr(config, "checkpoint", "best_validation") == "final":
+        atomic_save(policy.state_dict(), output_dir / "policy.pt")
+    elif best_state is not None:
         atomic_save(best_state, output_dir / "policy.pt")
     else:
         atomic_save(policy.state_dict(), output_dir / "policy.pt")
