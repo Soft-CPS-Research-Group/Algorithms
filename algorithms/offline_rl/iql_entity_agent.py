@@ -125,6 +125,13 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         self._fallback_members: list[int] = []
         self._raw_observations = None
         self.requires_raw_observation_context = self._fallback_spec is not None
+        # Keep learned battery commands inside the SoC range of the recorded controller.
+        envelope = hyp.get("storage_soc_envelope")
+        self._storage_envelope = (
+            None if envelope is None else {"min_soc": 0.2, "max_soc": 0.9, "interval_hours": 0.25, **dict(envelope)}
+        )
+        self._storage_guard_index: dict[PolicyKey, tuple[int, int, int, int] | None] = {}
+        self.storage_envelope_limited_steps = 0
 
     # ------------------------------------------------------------------
     # Model loading
@@ -359,11 +366,47 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
                 act_t = self._policy_map[group].predict_deterministic(obs_t)
                 act_t = act_t.squeeze(0)
             action = act_t.cpu().numpy().astype(np.float64)
+            if self._storage_envelope is not None:
+                action = self._limit_storage_action(group, obs_arr, action)
             if self._action_orders:
                 action = action[self._action_orders[i]]
             actions.append(action.tolist())
 
         return actions
+
+    def _limit_storage_action(self, group: PolicyKey, obs: np.ndarray, action: np.ndarray) -> np.ndarray:
+        """Limit the battery command so the next SoC stays inside the configured range.
+
+        The command is a fraction of the nominal power held for one interval; the range
+        is the one the recorded controller kept, so no state outside the records is reached.
+        """
+        if group not in self._storage_guard_index:
+            names = list(self._standardiser_map[group].feature_names)
+            actions = list(self._architectures[group].get("action_names") or [])
+            wanted = ("electrical_storage_soc", "storage::slot_000::capacity_kwh", "storage::slot_000::nominal_power_kw")
+            if "electrical_storage" in actions and all(name in names for name in wanted):
+                self._storage_guard_index[group] = (actions.index("electrical_storage"), *(names.index(n) for n in wanted))
+            elif "electrical_storage" in actions:
+                raise ValueError(f"Policy {group} controls a battery but lacks {wanted} to apply storage_soc_envelope")
+            else:
+                self._storage_guard_index[group] = None
+        index = self._storage_guard_index[group]
+        if index is None:
+            return action
+        a, soc_i, cap_i, power_i = index
+        envelope = self._storage_envelope
+        soc, capacity, power = float(obs[soc_i]), float(obs[cap_i]), float(obs[power_i])
+        if capacity <= 0.0 or power <= 0.0:
+            return action
+        per_unit = power * float(envelope["interval_hours"]) / capacity  # SoC change of a full command
+        upper = max(0.0, (float(envelope["max_soc"]) - soc) / per_unit)
+        lower = -max(0.0, (soc - float(envelope["min_soc"])) / per_unit)
+        limited = float(np.clip(action[a], lower, upper))
+        if limited != action[a]:
+            self.storage_envelope_limited_steps += 1
+            action = action.copy()
+            action[a] = limited
+        return action
 
     def update(  # type: ignore[override]
         self,
@@ -421,12 +464,15 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
             "groups": groups_meta,
             "fallback_policy": (self._fallback_spec or {}).get("algorithm"),
             "fallback_members": list(self._fallback_members),
+            "storage_soc_envelope": self._storage_envelope,
+            "storage_envelope_limited_steps": self.storage_envelope_limited_steps,
         }
         (out_root / "iql_entity_manifest.json").write_text(
             json.dumps(manifest, indent=2)
         )
-        if self._member_groups is not None and not self._fallback_members:
-            # A rule-served member has no ONNX policy, so the mix stays research-only.
+        if self._member_groups is not None and not self._fallback_members and self._storage_envelope is None:
+            # A rule-served member has no ONNX policy, and the storage limit runs outside
+            # the network, so either keeps the bundle research-only.
             from algorithms.export.offline import export_entity_policies
             executable = export_entity_policies(self, output_dir)
             executable["artifact_type"] = self.artifact_type

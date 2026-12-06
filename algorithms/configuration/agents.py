@@ -1715,6 +1715,25 @@ class OfflineFallbackPolicy(BaseModel):
     hyperparameters: Dict[str, Any] = Field(default_factory=dict)
 
 
+class OfflineStorageEnvelope(BaseModel):
+    """State-of-charge range kept by the controller that produced the records.
+
+    A learned stationary-battery command is limited so that the battery stays inside
+    this range during the next interval; the records hold no states outside it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    min_soc: float = Field(default=0.2, ge=0.0, le=1.0)
+    max_soc: float = Field(default=0.9, ge=0.0, le=1.0)
+    interval_hours: float = Field(default=0.25, gt=0.0)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.min_soc >= self.max_soc:
+            raise ValueError("storage_soc_envelope needs min_soc < max_soc")
+        return self
+
+
 class OfflineAgentHyperparameters(BaseModel):
     model_config = ConfigDict(extra="forbid", protected_namespaces=())
     model_dir: Optional[str] = Field(default=None, min_length=1)
@@ -1722,6 +1741,7 @@ class OfflineAgentHyperparameters(BaseModel):
     device: str = "cpu"
     fallback_policy: Optional[OfflineFallbackPolicy] = None
     rule_members: Optional[List[str]] = Field(default=None, min_length=1)
+    storage_soc_envelope: Optional[OfflineStorageEnvelope] = None
 
     @model_validator(mode="after")
     def rule_members_need_a_rule(self):
@@ -1751,6 +1771,12 @@ class OfflineAgentStageConfig(BaseModel):
             "IQLAgent",
         }:
             raise ValueError("A fallback rule requires an entity offline policy")
+        if self.hyperparameters.storage_soc_envelope is not None and self.algorithm not in {
+            "BCEntityAgent",
+            "IQLEntityAgent",
+            "CQLEntityAgent",
+        }:
+            raise ValueError("storage_soc_envelope applies to entity offline policies")
         training = self.hyperparameters.offline_training
         if training is not None:
             from algorithms.configuration.offline import validate_offline_parameters

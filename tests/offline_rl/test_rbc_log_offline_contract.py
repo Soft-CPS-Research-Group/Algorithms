@@ -356,3 +356,51 @@ def test_fixed_rule_and_frozen_offline_policy_can_score_a_calendar():
     offline = _final_iql_stage(optimizer_seeds=[1])
     offline["training"].update(episodes=2, community_episodes=_calendar())
     assert validate_config(offline).pipeline[0].frozen
+
+
+def _battery_policy_dir(root, bias):
+    observations = ["electrical_storage_soc", "storage::slot_000::capacity_kwh", "storage::slot_000::nominal_power_kw"]
+    actions = ["electrical_storage"]
+    canonical_obs, canonical_actions = canonicalize_entity_names(observations, actions)
+    folder = root / policy_directory(3, 1)
+    folder.mkdir()
+    policy = GaussianPolicy(3, 1, [8], dropout=0.0)
+    with torch.no_grad():
+        for parameter in policy.mean_net.parameters():
+            parameter.zero_()
+        list(policy.mean_net.parameters())[-1].fill_(bias)
+    torch.save(policy.state_dict(), folder / "policy.pt")
+    arch = policy.architecture_summary()
+    arch.update(obs_dim=3, action_dim=1, obs_names=canonical_obs, action_names=canonical_actions)
+    (folder / "architecture.json").write_text(json.dumps(arch))
+    ObservationStandardiser(np.zeros(3, dtype=np.float32), np.ones(3, dtype=np.float32), canonical_obs).save(
+        folder / "obs_standardiser.npz"
+    )
+    return observations, actions
+
+
+@pytest.mark.parametrize("bias, soc, expected", [(5.0, 0.88, 0.16), (-5.0, 0.25, -0.4), (5.0, 0.5, np.tanh(5.0))])
+def test_storage_envelope_keeps_the_battery_inside_the_recorded_soc_range(tmp_path, bias, soc, expected):
+    observations, actions = _battery_policy_dir(tmp_path, bias)
+    agent = IQLEntityAgent({"algorithm": {"hyperparameters": {
+        "model_dir": str(tmp_path), "storage_soc_envelope": {"min_soc": 0.2, "max_soc": 0.9},
+    }}})
+    agent.attach_environment(observation_names=[observations], action_names=[actions],
+                             action_space=[], observation_space=[], metadata={"building_names": ["A"]})
+    # 10 kWh, 5 kW, 15 min: a full command moves the SoC by 0.125.
+    (action,) = agent.predict([np.array([soc, 10.0, 5.0])])
+    assert action[0] == pytest.approx(expected, abs=1e-5)
+    exported = agent.export_artifacts(str(tmp_path / "export"))
+    assert exported["format"] == "research_torch"
+    assert exported["storage_soc_envelope"]["max_soc"] == 0.9
+    assert exported["storage_envelope_limited_steps"] == (0 if soc == 0.5 else 1)
+
+
+def test_storage_envelope_is_only_for_entity_offline_policies():
+    from algorithms.configuration.agents import OfflineAgentStageConfig, OfflineStorageEnvelope
+
+    with pytest.raises(ValueError, match="min_soc < max_soc"):
+        OfflineStorageEnvelope(min_soc=0.9, max_soc=0.2)
+    with pytest.raises(ValueError, match="entity offline policies"):
+        OfflineAgentStageConfig(algorithm="IQLAgent", hyperparameters={"model_dir": "x", "storage_soc_envelope": {}})
+    OfflineAgentStageConfig(algorithm="IQLEntityAgent", hyperparameters={"model_dir": "x", "storage_soc_envelope": {}})

@@ -97,6 +97,15 @@ hyperparameters:
 The rule sees every member and its actions are used only for those members. The export
 then stays a research artifact and lists the rule-served members.
 
+`storage_soc_envelope: {min_soc: 0.2, max_soc: 0.9, interval_hours: 0.25}` limits each
+learned stationary-battery command so that the next state of charge stays inside the
+range kept by the controller that produced the records. A command is a fraction of the
+nominal power held for one interval, so the limit uses the observed state of charge,
+capacity and nominal power. Without it a policy can push the battery past the recorded
+range into states that are absent from the records. The limit runs outside the network,
+so the export stays a research artifact; it records the range and how many commands it
+limited.
+
 `reward_normalisation: daily_return_range` (IQL and CQL) multiplies rewards by
 `H / (max R - min R)`, where `R` are the undiscounted returns of complete member-days of
 the cohort's training partition and `H` the intervals per day; validation rows use the

@@ -103,7 +103,7 @@ class OfflineTrainingPreparation:
         prepared_config['algorithm']['hyperparameters'] = {
             'model_dir': str(output), 'device': hyper.get('device', 'cpu')
         }
-        for key in ('fallback_policy', 'rule_members'):
+        for key in ('fallback_policy', 'rule_members', 'storage_soc_envelope'):
             if hyper.get(key) is not None:
                 prepared_config['algorithm']['hyperparameters'][key] = hyper[key]
         self._offline_job_config = None
