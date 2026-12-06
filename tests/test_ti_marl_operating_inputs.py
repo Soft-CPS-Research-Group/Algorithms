@@ -1427,3 +1427,38 @@ def test_paired_grid_bounds_require_prior_confirmation_and_audit_the_issued_boun
     assert bounds[0][0] is None
     assert bounds[1][0] == 0
     assert meter.update(222, None, series, 0.1)[1][0] is None
+
+
+def test_native_net_bounds_use_wired_share_and_do_not_create_export_capacity(tmp_path):
+    from types import SimpleNamespace
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.forecasts import reservation_envelopes
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    snap = ForecastInputs(900).snapshot(base, {site: issued(site)}, 900)
+    row = snap.outlooks[0]
+    quality = tuple(tuple(ESTIMATED for _ in channel) for channel in row.quality)
+    outlook = replace(row, quality=quality, calibration_error_kw=(10.0, 10.0))
+    limits = tuple(
+        LocalConstraint(key, site, kind, nameplate_kw=rating, rating_source="fixed_contract")
+        for key, kind, rating in (
+            ("site_import", "charging_headroom_kw", 8), ("site_export", "export_headroom_kw", 5),
+            ("test_phase_L1_import", "charging_phase_headroom_kw", 4),
+            ("test_phase_L2_import", "charging_phase_headroom_kw", 4),
+        )
+    )
+    registry = SimpleNamespace(for_agent=lambda _: SimpleNamespace(constraints={
+        "grid_import": {"max": 8}, "grid_export": {"max": 5},
+        "phase_import": {"max": {"L1": 4, "L2": 4}},
+        "background_phase_weights": {"L1": 0.25},
+    }))
+    snap = replace(snap, constraints=limits, outlooks=(outlook,))
+    before = reservation_envelopes(snap, registry, None)
+    bounded = replace(outlook, native_net_upper_kw=((3.0,), (2.0,)))
+    after = reservation_envelopes(replace(snap, outlooks=(bounded,)), registry, None)
+    assert after["site_import"][1] == pytest.approx(5.0)
+    assert after["test_phase_L1_import"][1] == pytest.approx(3.25)
+    assert after["test_phase_L2_import"] == before["test_phase_L2_import"]
+    assert before["site_export"][1] < 0 and after["site_export"][1] == 0
+    assert all(after[k][0] == before[k][0] and after[k][2:] == before[k][2:] for k in before)
