@@ -256,6 +256,12 @@ def run_episodes(
         time_step = comparison.start if comparison else 0
         episode_rewards = RewardStatistics()
         last_rewards = None
+        transition_log = None
+        transition_settings = tracking.get("offline_transitions")
+        if transition_settings and episode_deterministic:
+            from algorithms.runtime.offline_transitions import OfflineTransitionRecorder
+
+            transition_log = OfflineTransitionRecorder(self, transition_settings, episode)
         recording = None
         if episode_deterministic and getattr(self.model, "_export_references", None) is not None:
             from algorithms.export.recorded import DecisionRecording, needs_recording
@@ -548,6 +554,15 @@ def run_episodes(
                 global_step_total=global_step_total,
                 rewards=rewards,
             )
+            if transition_log is not None:
+                transition_log.append(
+                    time_step,
+                    step_observations,
+                    actions,
+                    rewards,
+                    next_observations,
+                    terminated or truncated,
+                )
             episode_rewards.observe(rewards)
             last_rewards = rewards
 
@@ -941,6 +956,8 @@ def run_episodes(
             collector.finish_episode(time_step)
             if episode + 1 == episodes - int(bool(deterministic_finish)):
                 collector.close()
+        if transition_log is not None:
+            transition_log.finish()
         if audit:
             audit.finish()
         if recorder is not None and not recorder.written:

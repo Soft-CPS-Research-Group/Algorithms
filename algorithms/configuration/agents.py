@@ -1706,11 +1706,49 @@ class OfflineTrainingConfig(BaseModel):
         return self
 
 
+class OfflineFallbackPolicy(BaseModel):
+    """Rule that serves members for which no offline policy was fitted."""
+
+    model_config = ConfigDict(extra="forbid")
+    algorithm: Literal[
+        "RBCBasicPolicy", "RBCSmartLocalPolicy", "RBCSmartPolicy", "RBCCommunityPolicy"
+    ]
+    hyperparameters: Dict[str, Any] = Field(default_factory=dict)
+
+
+class OfflineStorageEnvelope(BaseModel):
+    """State-of-charge range kept by the controller that produced the records.
+
+    A learned stationary-battery command is limited so that the battery stays inside
+    this range during the next interval; the records hold no states outside it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    min_soc: float = Field(default=0.2, ge=0.0, le=1.0)
+    max_soc: float = Field(default=0.9, ge=0.0, le=1.0)
+    interval_hours: float = Field(default=0.25, gt=0.0)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.min_soc >= self.max_soc:
+            raise ValueError("storage_soc_envelope needs min_soc < max_soc")
+        return self
+
+
 class OfflineAgentHyperparameters(BaseModel):
     model_config = ConfigDict(extra="forbid", protected_namespaces=())
     model_dir: Optional[str] = Field(default=None, min_length=1)
     offline_training: Optional[OfflineTrainingConfig] = None
     device: str = "cpu"
+    fallback_policy: Optional[OfflineFallbackPolicy] = None
+    rule_members: Optional[List[str]] = Field(default=None, min_length=1)
+    storage_soc_envelope: Optional[OfflineStorageEnvelope] = None
+
+    @model_validator(mode="after")
+    def rule_members_need_a_rule(self):
+        if self.rule_members and self.fallback_policy is None:
+            raise ValueError("rule_members requires fallback_policy")
+        return self
 
     @model_validator(mode="after")
     def require_one_policy_source(self):
@@ -1729,6 +1767,17 @@ class OfflineAgentStageConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_training_parameters(self):
+        if self.hyperparameters.fallback_policy is not None and self.algorithm in {
+            "BCAgent",
+            "IQLAgent",
+        }:
+            raise ValueError("A fallback rule requires an entity offline policy")
+        if self.hyperparameters.storage_soc_envelope is not None and self.algorithm not in {
+            "BCEntityAgent",
+            "IQLEntityAgent",
+            "CQLEntityAgent",
+        }:
+            raise ValueError("storage_soc_envelope applies to entity offline policies")
         training = self.hyperparameters.offline_training
         if training is not None:
             from algorithms.configuration.offline import validate_offline_parameters
@@ -1747,6 +1796,12 @@ class OfflineAgentStageConfig(BaseModel):
             ):
                 raise ValueError("Cohort and seed selection require an entity offline policy")
             training.parameters = validate_offline_parameters(self.algorithm, training.parameters)
+            if (
+                training.parameters.get("checkpoint") == "final"
+                and len(training.optimizer_seeds or ()) > 1
+            ):
+                # Several optimizer seeds are reduced to one by validation MSE.
+                raise ValueError("checkpoint='final' uses one optimizer seed per job")
         return self
 
 

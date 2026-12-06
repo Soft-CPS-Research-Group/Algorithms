@@ -172,6 +172,8 @@ def train_cql_single_seed(
         "train_data_seeds": sorted(train_data_seeds or ()), "val_seeds": sorted(val_seeds or ()),
         "time_limit_transitions": {str(k): v for k, v in (time_limits or {}).items()},
     }
+    if getattr(config, "masked_observation_features", None):
+        objective["masked_observation_features"] = sorted(config.masked_observation_features)
 
     # Early-return if this seed already finished successfully.
     seed_done_path = output_dir / "seed.done"
@@ -192,7 +194,9 @@ def train_cql_single_seed(
     np.random.seed(int(seed))
 
     load_split = _load_split or cohort_dataset_loader(
-        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits
+        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits,
+        getattr(config, "reward_normalisation", "none"), getattr(config, "ramp_weight", 0.0), getattr(config, "ramp_terms", "community_and_member"),
+        tuple(getattr(config, "masked_observation_features", ()) or ()),
     )
     train_ds, val_ds, spec, standardiser = load_split()
     device = _resolve_device(config.device)
@@ -429,7 +433,9 @@ def train_cql_single_seed(
     duration = wall_clock_resumed + (time.time() - t0)
 
     # Persist artefacts
-    if best_state is not None:
+    if getattr(config, "checkpoint", "best_validation") == "final":
+        atomic_save(policy.state_dict(), output_dir / "policy.pt")
+    elif best_state is not None:
         atomic_save(best_state, output_dir / "policy.pt")
     else:
         atomic_save(policy.state_dict(), output_dir / "policy.pt")
@@ -517,7 +523,7 @@ def train_cql_multi_seed(
     seeds_index: Dict[str, str] = {}
     t0 = time.time()
 
-    load_split = cohort_dataset_loader(data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits)
+    load_split = cohort_dataset_loader(data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits, getattr(config, "reward_normalisation", "none"), getattr(config, "ramp_weight", 0.0), getattr(config, "ramp_terms", "community_and_member"), tuple(getattr(config, "masked_observation_features", ()) or ()))
     for seed in seeds:
         seed_dir = output_root / f"seed_{seed}"
         print(f"[cql_entity] group={group_key} seed={seed} → {seed_dir}", flush=True)

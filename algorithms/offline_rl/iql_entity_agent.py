@@ -65,6 +65,8 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
+from loguru import logger
+
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.offline_rl.entity_schema import policy_directory
 from algorithms.offline_rl.job_preparation import OfflineTrainingPreparation
@@ -114,6 +116,22 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
 
         # Populated by attach_environment if called
         self._member_groups: list[PolicyKey] | None = None
+        # Members without a trained policy, served by an explicitly named rule.
+        self._fallback_spec = hyp.get("fallback_policy")
+        # Members held on the rule even when a policy of their type exists.
+        self._rule_members = set(hyp.get("rule_members") or ())
+        self._fallback_config = config
+        self._fallback = None
+        self._fallback_members: list[int] = []
+        self._raw_observations = None
+        self.requires_raw_observation_context = self._fallback_spec is not None
+        # Keep learned battery commands inside the SoC range of the recorded controller.
+        envelope = hyp.get("storage_soc_envelope")
+        self._storage_envelope = (
+            None if envelope is None else {"min_soc": 0.2, "max_soc": 0.9, "interval_hours": 0.25, **dict(envelope)}
+        )
+        self._storage_guard_index: dict[PolicyKey, tuple[int, int, int, int] | None] = {}
+        self.storage_envelope_limited_steps = 0
 
     # ------------------------------------------------------------------
     # Model loading
@@ -211,15 +229,26 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
     ) -> None:
         """Bind exact or typed-local feature layouts and preserve passive members."""
         dims = [(len(obs), len(actions)) for obs, actions in zip(observation_names, action_names, strict=True)]
+        fallback_members: list[int] = []
+        members = list((metadata or {}).get("building_names") or [])
+        if self._rule_members and not self._rule_members.issubset(members):
+            raise ValueError(f"Rule members are not in the community: {sorted(self._rule_members - set(members))}")
         groups: list[PolicyKey] = list(dims)
         if self._member_specific:
-            members = (metadata or {}).get("building_names") or []
             if len(members) != len(dims) or len(set(members)) != len(members):
                 raise ValueError("Member-specific policies require a unique building name per member")
             groups = [(obs, act, member) for (obs, act), member in zip(dims, members)]
         observation_orders, action_orders = [], []
         for i, group in enumerate(groups):
             if group[1] == 0:
+                observation_orders.append([])
+                action_orders.append([])
+                continue
+            member_name = members[i] if i < len(members) else None
+            if self._fallback_spec is not None and (
+                group not in self._policy_map or member_name in self._rule_members
+            ):
+                fallback_members.append(i)
                 observation_orders.append([])
                 action_orders.append([])
                 continue
@@ -244,6 +273,43 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         self._member_groups = groups
         self._observation_orders = observation_orders
         self._action_orders = action_orders
+        self._fallback_members = fallback_members
+        if fallback_members:
+            self._attach_fallback(observation_names, action_names, action_space, observation_space, metadata)
+            members = (metadata or {}).get("building_names") or []
+            logger.info(
+                "Offline policy fallback {} serves members without a policy: {}",
+                self._fallback_spec["algorithm"],
+                [members[i] if i < len(members) else i for i in fallback_members],
+            )
+
+    def _attach_fallback(self, observation_names, action_names, action_space, observation_space, metadata):
+        from importlib import import_module
+
+        from algorithms.catalogue import AGENT_SPECS
+
+        spec = AGENT_SPECS[self._fallback_spec["algorithm"]]
+        module, _, name = spec.implementation.partition(":")
+        config = dict(self._fallback_config)
+        config["algorithm"] = {
+            "name": self._fallback_spec["algorithm"],
+            "hyperparameters": dict(self._fallback_spec.get("hyperparameters") or {}),
+        }
+        self._fallback = getattr(import_module(module), name)(config=config)
+        self._fallback.attach_environment(
+            observation_names=observation_names,
+            action_names=action_names,
+            action_space=action_space,
+            observation_space=observation_space,
+            metadata=metadata,
+        )
+
+    def set_observation_context(self, *, raw_observations=None, encoded_observations=None):
+        self._raw_observations = raw_observations
+
+    @property
+    def fallback_members(self) -> list[int]:
+        return list(self._fallback_members)
 
     def snapshot_topology_state(self):
         # Rebinding replaces all three lists atomically and never mutates their contents.
@@ -264,6 +330,11 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
         actions: List[List[float]] = []
         if self._member_groups is not None and len(observations) != len(self._member_groups):
             raise ValueError("Observation count differs from the attached offline layout")
+        fallback_actions = None
+        if self._fallback_members:
+            if self._raw_observations is None:
+                raise RuntimeError("The fallback rule needs the raw observation context")
+            fallback_actions = self._fallback.predict(self._raw_observations, deterministic=True)
         for i, obs_i in enumerate(observations):
             obs_arr = np.asarray(obs_i, dtype=np.float32).reshape(-1)
             if self._member_groups is None:
@@ -275,6 +346,9 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
                 group = candidates[0]
             else:
                 group = self._member_groups[i]
+                if fallback_actions is not None and i in self._fallback_members:
+                    actions.append([float(v) for v in fallback_actions[i]])
+                    continue
                 if obs_arr.size != group[0]:
                     raise ValueError(f"Agent {i} observation dimension differs from the attached layout")
                 if group[1] == 0:
@@ -292,11 +366,47 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
                 act_t = self._policy_map[group].predict_deterministic(obs_t)
                 act_t = act_t.squeeze(0)
             action = act_t.cpu().numpy().astype(np.float64)
+            if self._storage_envelope is not None:
+                action = self._limit_storage_action(group, obs_arr, action)
             if self._action_orders:
                 action = action[self._action_orders[i]]
             actions.append(action.tolist())
 
         return actions
+
+    def _limit_storage_action(self, group: PolicyKey, obs: np.ndarray, action: np.ndarray) -> np.ndarray:
+        """Limit the battery command so the next SoC stays inside the configured range.
+
+        The command is a fraction of the nominal power held for one interval; the range
+        is the one the recorded controller kept, so no state outside the records is reached.
+        """
+        if group not in self._storage_guard_index:
+            names = list(self._standardiser_map[group].feature_names)
+            actions = list(self._architectures[group].get("action_names") or [])
+            wanted = ("electrical_storage_soc", "storage::slot_000::capacity_kwh", "storage::slot_000::nominal_power_kw")
+            if "electrical_storage" in actions and all(name in names for name in wanted):
+                self._storage_guard_index[group] = (actions.index("electrical_storage"), *(names.index(n) for n in wanted))
+            elif "electrical_storage" in actions:
+                raise ValueError(f"Policy {group} controls a battery but lacks {wanted} to apply storage_soc_envelope")
+            else:
+                self._storage_guard_index[group] = None
+        index = self._storage_guard_index[group]
+        if index is None:
+            return action
+        a, soc_i, cap_i, power_i = index
+        envelope = self._storage_envelope
+        soc, capacity, power = float(obs[soc_i]), float(obs[cap_i]), float(obs[power_i])
+        if capacity <= 0.0 or power <= 0.0:
+            return action
+        per_unit = power * float(envelope["interval_hours"]) / capacity  # SoC change of a full command
+        upper = max(0.0, (float(envelope["max_soc"]) - soc) / per_unit)
+        lower = -max(0.0, (soc - float(envelope["min_soc"])) / per_unit)
+        limited = float(np.clip(action[a], lower, upper))
+        if limited != action[a]:
+            self.storage_envelope_limited_steps += 1
+            action = action.copy()
+            action[a] = limited
+        return action
 
     def update(  # type: ignore[override]
         self,
@@ -338,7 +448,7 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
 
         artifacts = []
         for index, policy_key in enumerate(self._member_groups if self._member_groups is not None else sorted(self._policy_map)):
-            if policy_key[1] == 0:
+            if policy_key[1] == 0 or index in self._fallback_members:
                 continue
             group = policy_directory(*policy_key)
             artifacts.append({
@@ -352,11 +462,22 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
             "artifact_type": self.artifact_type,
             "n_groups": len(groups_meta),
             "groups": groups_meta,
+            "fallback_policy": (self._fallback_spec or {}).get("algorithm"),
+            "fallback_members": list(self._fallback_members),
+            "storage_soc_envelope": self._storage_envelope,
+            "storage_envelope_limited_steps": self.storage_envelope_limited_steps,
+            "masked_observation_features": {
+                policy_directory(*group): std.masked_features
+                for group, std in self._standardiser_map.items() if std.masked_features
+            },
         }
         (out_root / "iql_entity_manifest.json").write_text(
             json.dumps(manifest, indent=2)
         )
-        if self._member_groups is not None:
+        masked = any(std.masked_features for std in self._standardiser_map.values())
+        if self._member_groups is not None and not self._fallback_members and self._storage_envelope is None and not masked:
+            # A rule-served member has no ONNX policy, and the storage limit and the feature
+            # mask run outside the network, so any of them keeps the bundle research-only.
             from algorithms.export.offline import export_entity_policies
             executable = export_entity_policies(self, output_dir)
             executable["artifact_type"] = self.artifact_type

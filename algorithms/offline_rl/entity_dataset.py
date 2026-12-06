@@ -33,6 +33,8 @@ Usage example
 
 from __future__ import annotations
 
+import dataclasses
+
 import hashlib
 import json
 import math
@@ -41,6 +43,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
@@ -213,15 +216,117 @@ def _discover_group_cols_from_schema(
 CohortSplit = Tuple[EntityOfflineDataset, EntityOfflineDataset, AgentGroupSpec, ObservationStandardiser]
 
 
+AUX_COLUMNS = (
+    "reward", "base_reward", "building_id", "source_step", "duration_seconds",
+    "ramp_abs_kw", "has_previous_executed_interval", "building_net_energy_kwh",
+)
+NORMALISATION_COLUMNS = ("reward", "building_id", "source_step", "duration_seconds")
+
+
+def _positive_median(values, what) -> float:
+    values = np.asarray(values, dtype=np.float64)
+    positive = values[np.isfinite(values) & (values > 0)]
+    if not len(positive):
+        raise ValueError(f"No positive training {what} to scale the ramping term")
+    return float(np.median(positive))
+
+
+def _cohort_reward_scale(base) -> tuple[float, str]:
+    # Same rule as the Core-30 derivation: median, then P75, then mean of positives.
+    values = np.abs(np.asarray(base, dtype=np.float64))
+    if not len(values) or not np.isfinite(values).all():
+        raise ValueError("Missing or non-finite training reward values")
+    for value, rule in ((np.median(values), "median_absolute"),
+                        (np.quantile(values, 0.75), "p75_absolute_after_zero_median")):
+        if value > 0:
+            return float(value), rule
+    positive = values[values > 0]
+    if len(positive):
+        return float(positive.mean()), "mean_positive_absolute_after_zero_median_and_p75"
+    raise ValueError("Cohort has no non-zero training reward")
+
+
+def _member_power_change(frame):
+    power = frame["building_net_energy_kwh"].to_numpy(np.float64) * 3600.0 / frame["duration_seconds"].to_numpy(np.float64)
+    ordered = frame.assign(_power=power).sort_values(["file", "building_id", "source_step"])
+    keys = [ordered["file"], ordered["building_id"]]
+    change = ordered.groupby(keys)["_power"].diff()
+    adjacent = ordered.groupby(keys)["source_step"].diff().eq(1)
+    change = change.where(adjacent).abs()
+    return change.reindex(frame.index).to_numpy(np.float64)
+
+
+def _ramp_relabel(frames, weight, terms):
+    """r = b - w * s_r * (|dP| / s_d [+ |dp_i| / s_p]) with training-only scales.
+
+    ``dP`` is the community net-power change of the executed interval and ``dp_i``
+    the member's own; the first interval of a window has no change.
+    """
+    train = frames["train"]
+    base_column = "base_reward" if train["base_reward"].notna().all() else "reward"
+    s_r, rule = _cohort_reward_scale(train[base_column])
+    unique = train.drop_duplicates(["file", "source_step"])
+    community = unique["ramp_abs_kw"].where(unique["has_previous_executed_interval"].astype(bool))
+    s_d = _positive_median(community, "community ramp")
+    record = {"weight": float(weight), "terms": terms, "base_column": base_column,
+              "reward_scale": s_r, "reward_scale_rule": rule, "community_ramp_scale_kw": s_d,
+              "community_rule": "median positive |dP| over unique training intervals"}
+    member_scale = None
+    if terms == "community_and_member":
+        member_scale = _positive_median(_member_power_change(train), "member ramp")
+        record["member_ramp_scale_kw"] = member_scale
+        record["member_rule"] = "median positive |dp_i| over this cohort's training rows"
+    out = {}
+    for name, frame in frames.items():
+        ramp = frame["ramp_abs_kw"].to_numpy(np.float64)
+        ramp = np.where(frame["has_previous_executed_interval"].astype(bool).to_numpy(), ramp, 0.0)
+        penalty = ramp / s_d
+        if member_scale is not None:
+            penalty = penalty + np.nan_to_num(_member_power_change(frame), nan=0.0) / member_scale
+        out[name] = frame[base_column].to_numpy(np.float64) - weight * s_r * penalty
+        if not np.isfinite(out[name]).all():
+            raise ValueError("Relabelled reward is non-finite")
+    return out, record
+
+
+def _daily_return_range(rows) -> dict:
+    """Training-only factor H / (max R - min R) over complete member-days."""
+    durations = rows["duration_seconds"].astype(float)
+    if durations.nunique() != 1:
+        raise ValueError("Reward normalisation needs one interval length")
+    steps = int(round(86400.0 / float(durations.iloc[0])))
+    rows = rows.assign(day=rows["source_step"].astype(np.int64) // steps)
+    days = rows.groupby(["file", "building_id", "day"])["reward"].agg(["sum", "size"])
+    complete = days[days["size"] == steps]
+    if len(complete) < 2:
+        raise ValueError("Reward normalisation needs at least two complete training member-days")
+    spread = float(complete["sum"].max() - complete["sum"].min())
+    if not np.isfinite(spread) or spread <= 0:
+        raise ValueError("Training daily returns have no spread")
+    return {
+        "method": "daily_return_range",
+        "factor": steps / spread,
+        "steps_per_day": steps,
+        "complete_member_days": int(len(complete)),
+        "daily_return_min": float(complete["sum"].min()),
+        "daily_return_max": float(complete["sum"].max()),
+        "daily_return_std": float(complete["sum"].std(ddof=0)),
+    }
+
+
 def cohort_dataset_loader(
     data_dir: Path, obs_dim: int, action_dim: int,
     train_data_seeds: Optional[Sequence[int]], val_seeds: Optional[Sequence[int]],
     building_id: Optional[str] = None, time_limits: dict[int, int] | None = None,
+    reward_normalisation: str = "none", ramp_weight: float = 0.0, ramp_terms: str = "community_and_member",
+    masked_features: Sequence[str] = (),
 ) -> Callable[[], CohortSplit]:
     """Read and standardise once per cohort, on the first optimiser seed that needs it."""
     return cache(partial(
         load_entity_dataset, data_dir, obs_dim=obs_dim, action_dim=action_dim,
         train_data_seeds=train_data_seeds, val_seeds=val_seeds, standardise=True, building_id=building_id, time_limits=time_limits,
+        reward_normalisation=reward_normalisation, ramp_weight=ramp_weight, ramp_terms=ramp_terms,
+        masked_features=tuple(masked_features),
     ))
 
 
@@ -307,6 +412,10 @@ def load_entity_dataset(
     reward_scale: float = 1.0,
     standardise: bool = True,
     device: str = "cpu",
+    reward_normalisation: str = "none",
+    ramp_weight: float = 0.0,
+    ramp_terms: str = "community_and_member",
+    masked_features: Sequence[str] = (),
 ) -> Tuple[EntityOfflineDataset, EntityOfflineDataset, AgentGroupSpec, ObservationStandardiser]:
     """Load parquet files and return (train_dataset, val_dataset, spec, standardiser).
 
@@ -322,10 +431,19 @@ def load_entity_dataset(
         Optional explicit training partition. Only the named training and validation files are read.
     reward_scale:
         Multiply rewards by this factor (e.g. to normalise magnitude).
+    reward_normalisation:
+        ``"daily_return_range"`` multiplies rewards by ``H / (max R - min R)``, where R
+        are the undiscounted returns of complete member-days in the training partition
+        of this cohort and H is the number of intervals per day (as the IQL paper does
+        with the return range of 1000-step episodes). Validation rows use the same factor.
     standardise:
         If True, fit ``ObservationStandardiser`` on training obs and apply to both.
     device:
         Torch device for returned tensors.
+    masked_features:
+        Observation features the policy must not use, for example the controller's own
+        previous command. Names absent from this group are ignored. Their standardised
+        value is 0 in training and, through the saved standardiser, in inference.
     """
     parquet_files = select_entity_seed_files(Path(data_dir), train_data_seeds, val_seeds)
 
@@ -370,6 +488,15 @@ def load_entity_dataset(
     }
     positions = dict.fromkeys(sizes, 0)
     cohort_columns = None
+    if reward_normalisation not in {"none", "daily_return_range"}:
+        raise ValueError(f"Unknown reward normalisation {reward_normalisation!r}")
+    if ramp_terms not in {"community", "community_and_member"}:
+        raise ValueError(f"Unknown ramp terms {ramp_terms!r}")
+    if not np.isfinite(ramp_weight) or ramp_weight < 0:
+        raise ValueError("ramp_weight must be finite and non-negative")
+    relabel = ramp_weight > 0
+    aux = {"train": [], "validation": []} if (relabel or reward_normalisation != "none") else None
+    aux_columns = AUX_COLUMNS if relabel else NORMALISATION_COLUMNS
     for path, seed, dataset, rows in sources:
         columns = _discover_group_cols_from_schema([path], obs_dim=obs_dim, action_dim=action_dim, building_id=building_id)
         if cohort_columns is not None and columns != cohort_columns:
@@ -381,6 +508,8 @@ def load_entity_dataset(
         meta = ["seed", "reward", "terminated", "truncated"]
         if horizon is not None:
             meta.append("timestep")
+        if aux is not None:
+            meta += [c for c in aux_columns if c not in meta]
         partition = "validation" if seed in held_out else "train"
         obs, actions, rewards, next_obs, dones = arrays[partition]
         start = positions[partition]
@@ -410,25 +539,47 @@ def load_entity_dataset(
             next_obs[start:end] = frame[next_cols].fillna(0.0).to_numpy(dtype=np.float32)
             actions[start:end] = frame[act_cols].fillna(0.0).to_numpy(dtype=np.float32)
             rewards[start:end] = frame["reward"].to_numpy(dtype=np.float32) * float(reward_scale)
+            if aux is not None:
+                part = frame[list(aux_columns)].copy()
+                part["file"] = str(path)
+                aux[partition].append(part)
             dones[start:end] = frame["terminated"].to_numpy(dtype=np.float32)
             start = end
         if start != expected_end:
             raise ValueError(f"Transition row count changed while reading {path}")
         positions[partition] = start
 
+    normalisation = None
+    if aux is not None:
+        frames = {name: pd.concat(parts, ignore_index=True) for name, parts in aux.items()}
+        record = {}
+        if relabel:
+            relabelled, record["ramp_relabel"] = _ramp_relabel(frames, ramp_weight, ramp_terms)
+            for name, values in relabelled.items():
+                arrays[name][2][:] = values.astype(np.float32) * float(reward_scale)
+                frames[name]["reward"] = values
+        if reward_normalisation != "none":
+            record.update(_daily_return_range(frames["train"]))
+            for partition in arrays.values():
+                partition[2][:] *= np.float32(record["factor"])
+        normalisation = record
     obs_names = [obs_name_from_col(c) for c in obs_cols]
     spec = AgentGroupSpec(
         obs_dim=obs_dim, action_dim=action_dim, obs_names=obs_names,
         action_names=[action_name_from_col(c) for c in act_cols],
+        reward_normalisation=normalisation,
     )
     fit_obs = arrays["train"][0] if standardise else np.zeros((1, obs_dim), dtype=np.float32)
     standardiser = ObservationStandardiser.fit(fit_obs, feature_names=obs_names)
+    standardiser = dataclasses.replace(standardiser, masked_features=[n for n in obs_names if n in set(masked_features)])
+    masked_columns = [obs_names.index(n) for n in standardiser.masked_features]
     splits = []
     for obs, actions, rewards, next_obs, dones in arrays.values():
-        if standardise:
-            for features in (obs, next_obs):
+        for features in (obs, next_obs):
+            if standardise:
                 features -= standardiser.mean
                 features /= standardiser.std
+            features[:, masked_columns] = 0.0
         splits.append(EntityOfflineDataset(*(
             torch.from_numpy(a).to(device) for a in (obs, actions, rewards, next_obs, dones)
         )))
