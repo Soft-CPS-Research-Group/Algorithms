@@ -156,6 +156,7 @@ class OperatingControl:
                 adaptive_reservation_error=self.adaptive_reservation_error,
                 frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
                 initial_demand_kw=getattr(self, "startup_demand", None),
+                rolling_service_reserve=getattr(self.actor, "rolling_service_reserve", False),
             )
 
     def on_episode_start(self, *, episode, training):
@@ -179,6 +180,7 @@ class OperatingControl:
                 adaptive_reservation_error=self.adaptive_reservation_error,
                 frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
                 initial_demand_kw=getattr(self, "startup_demand", None),
+                rolling_service_reserve=getattr(self.actor, "rolling_service_reserve", False),
             )
         if self.manager:
             if self.manager.phase == "coordinator" and training:
@@ -418,6 +420,13 @@ class OperatingControl:
             "thesis_site_attempts": self._thesis_site_attempts,
             "thesis_site_budgets_reached": self._thesis_site_budgets_reached,
             **self._episode_decision_timing(),
+            **{
+                f"thesis_native_net_{side}_{metric}": sum(
+                    int(getattr(meter, metric)[i]) for meter in self.forecasts.net_meters.values()
+                )
+                for i, side in enumerate(("import", "export")) for metric in ("checked", "misses")
+                if self.forecasts is not None and self.forecasts.net_meters is not None
+            },
         }
 
     def _episode_decision_timing(self):

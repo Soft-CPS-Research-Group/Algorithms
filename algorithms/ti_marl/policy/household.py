@@ -17,8 +17,12 @@ from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor
 
 def car_features(group, obs, curves, dt, *, use_partial_outlook=False):
     """Keep the announced departure time and summarise only the issued forecast samples."""
-    n = int(np.ceil(obs.get("hours_until_departure", 0.0) * 4 - 1e-6))
-    if not (obs.get("connected_state") == 1 and n > 0 and curves is not None and dt == 900):
+    hours = obs.get("hours_until_departure")
+    if hours is None or not np.isfinite(hours) or hours < 0:
+        return None
+    n = int(np.ceil(hours * 4 - 1e-6))
+    if not (obs.get("connected_state") == 1 and (n > 0 or use_partial_outlook)
+            and curves is not None and dt == 900):
         return None
     if (
         curves.shape[1] == 0
@@ -31,7 +35,7 @@ def car_features(group, obs, curves, dt, *, use_partial_outlook=False):
         <= obs.keys()
     ):
         return None
-    price, load, pv = curves[:, :n]
+    price, load, pv = curves[:, :max(1, n)]
     charger_eta = obs.get("charge_efficiency_at_max_ratio", obs.get("charger_efficiency_ratio"))
     battery_eta = dict(group.reservation_profile).get("battery_efficiency")
     if charger_eta is None or battery_eta is None:

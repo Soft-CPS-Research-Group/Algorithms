@@ -914,3 +914,53 @@ def test_single_thread_site_models_can_hold_the_scheduler_together():
         futures = [pool.submit(verify_site) for _ in range(2)]
         for future in futures:
             future.result()
+
+
+def test_rolling_charge_reserves_distant_and_elapsed_connected_service(monkeypatch):
+    from types import SimpleNamespace
+    from algorithms.ti_marl.runtime import reservation
+
+    unit = Equipment("car", (IDLE, CHARGE), Battery(50, 20, charge_efficiency=0.8), 172800, 24)
+    inputs = SiteInputs((unit,), ())
+    snapshot = SimpleNamespace(timestamp_seconds=0)
+    monkeypatch.setattr(reservation, "group_order_for", lambda *_: ("car",))
+    for deadline in (172800, 0):
+        case = replace(inputs, equipment=(replace(unit, deadline_seconds=deadline),))
+        monkeypatch.setattr(reservation, "read_site_inputs", lambda *_: case)
+        site = SiteReservation.from_snapshot(snapshot, "site", rolling_service_reserve=True)
+        if deadline:
+            # There are three more decisions before the hourly service floor.
+            assert set(site.admissible_modes("car")) == {"IDLE", "CHARGE_EV"}
+            assert site.rolling_reserve["car"]["protected_kwh"] > 20
+            snapshot.timestamp_seconds = 2700
+            site = SiteReservation.from_snapshot(snapshot, "site", rolling_service_reserve=True)
+        assert site.admissible_modes("car") == ("CHARGE_EV",)
+        site.select_mode("car", "CHARGE_EV")
+        lower, upper = site.fraction_bounds("car")
+        assert 0 < lower <= upper <= 1
+        assert site.ledger["car"] == 4
+        if not deadline:
+            assert lower == pytest.approx(1.0)
+
+
+def test_rolling_prefix_requires_the_entire_cycle_before_the_phase_conflict():
+    washer = Equipment("washer", (IDLE, START), deadline_seconds=3600, programme_kw=(1, 1))
+    phase = PowerLimit("L2", {"washer": 1.0}, "import", 1, (1, 1, -3, 1), scope="phase")
+    options = dict(rolling_service_reserve=True, reserve_programmes_in_certified_window=True)
+    site = SiteReservation.plan(SiteInputs((washer,), (phase,)), **options)
+    assert site.admissible_modes("washer") == ("START",)
+    longer = replace(washer, programme_kw=(1, 1, 1))
+    site = SiteReservation.plan(SiteInputs((longer,), (phase,)), **options)
+    assert site.admissible_modes("washer") == ("IDLE",)
+
+
+def test_highs_budget_uses_cumulative_runtime_on_every_solve(monkeypatch):
+    import highspy
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel
+
+    model = LinearModel(5)
+    col = model.var()
+    monkeypatch.setattr(highspy.Highs, "getRunTime", lambda _: 3.25)
+    monkeypatch.setattr(model, "remaining_seconds", lambda: 1.5)
+    model.solve({col: -1})
+    assert model.solver.getOptionValue("time_limit")[1] == pytest.approx(4.75)

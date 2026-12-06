@@ -1407,3 +1407,23 @@ def test_startup_meter_only_warms_the_site_supervisor(tmp_path):
     source.write_text(json.dumps(record))
     with pytest.raises(ValueError, match="site or readings"):
         load_native_calibration(source)
+
+
+def test_paired_grid_bounds_require_prior_confirmation_and_audit_the_issued_bound():
+    from algorithms.ti_marl.runtime.net_meter import NetMeterBounds
+
+    meter = NetMeterBounds()
+    series = np.full(12, 3.0)
+    for block in range(220):
+        bounds = meter.update(block, -3.0, series, 0.1)
+        if block < 192:
+            assert bounds[0][0] is None
+    assert bounds[0][0] == pytest.approx(3.1)
+    assert bounds[1][0] == 0
+    before = meter.checked.copy()
+    bounds = meter.update(220, -4.0, series, 0.1)
+    assert np.all(meter.checked == before + 12)
+    assert meter.misses.tolist() == [12, 0]
+    assert bounds[0][0] is None
+    assert bounds[1][0] == 0
+    assert meter.update(222, None, series, 0.1)[1][0] is None

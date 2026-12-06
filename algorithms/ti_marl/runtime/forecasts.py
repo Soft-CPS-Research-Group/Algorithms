@@ -25,6 +25,7 @@ from algorithms.ti_marl.runtime.issued_forecasts import (
 from algorithms.ti_marl.runtime.issued_forecasts import (
     IssuedForecastArchive as IssuedForecastArchive,
 )
+from algorithms.ti_marl.runtime.net_meter import NetMeterBounds
 from algorithms.ti_marl.runtime.passive_export import PassiveExportFeedback
 from algorithms.ti_marl.runtime.programme_envelope import ProgrammeMeterEnvelope
 
@@ -98,6 +99,7 @@ class SiteOutlook:
     # Independent demand/PV extrema within each delivery quarter (kW).
     physical_min_kw: tuple[tuple[float, ...], ...] = ()
     physical_max_kw: tuple[tuple[float, ...], ...] = ()
+    native_net_upper_kw: tuple[tuple[float | None, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -206,7 +208,7 @@ class ForecastInputs:
 
     def __init__(
         self, step_seconds: float, *, metered_export_reserve=False, adaptive_reservation_error=None,
-        frozen_calibration=False, initial_demand_kw=None,
+        frozen_calibration=False, initial_demand_kw=None, rolling_service_reserve=False,
     ):
         from algorithms.ti_marl.runtime.forecast_disturbances import ForecastDisturbances
 
@@ -240,6 +242,9 @@ class ForecastInputs:
         )
         self.historical_export_feedback = {}
         self.programme_feedback = defaultdict(ProgrammeMeterEnvelope)
+        self.net_meters = (
+            defaultdict(NetMeterBounds) if rolling_service_reserve and step_seconds == BLOCK_SECONDS else None
+        )
         self.last_timestamp = None
         self.disturbances = ForecastDisturbances()
         self.live = LiveForecasts()
@@ -459,6 +464,15 @@ class ForecastInputs:
                     pv_lag_steps,
                     load_lag_steps=load_lag_steps,
                 )
+            native_net_upper = ()
+            if self.net_meters is not None and now == block * BLOCK_SECONDS and record is None:
+                meter = self.net_meters[site]
+                leads = meter.leads
+                valid = (quality[1, leads] == ESTIMATED) & (quality[2, leads] == ESTIMATED)
+                predicted = np.where(valid, values[1, leads] - values[2, leads], np.nan)
+                native_net_upper = meter.update(
+                    block, feedback.completed_passive_export_kw, predicted, 2 * (error_kw or 0.0)
+                )
             export_errors = ()
             historical_upper = ()
             programme_bounds = ()
@@ -519,6 +533,7 @@ class ForecastInputs:
                     export_errors,
                     historical_upper,
                     programme_bounds,
+                    native_net_upper_kw=native_net_upper,
                     policy_values=tuple(map(tuple, policy_values.tolist())),
                     policy_quality=tuple(map(tuple, policy_quality.tolist())),
                     physical_min_kw=tuple(map(tuple, minimum[1:].tolist())) if minimum is not None else (),
@@ -834,6 +849,13 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
                 # A consuming programme may use certified import headroom. A
                 # less pessimistic export estimate grants no discretionary export.
                 background = min(background, max(rating, upper) if export else upper)
+            if (curve.native_net_upper_kw and constant and load_calibrated and pv_calibrated
+                    and share is not None and lq == pq == ESTIMATED
+                    and 0 < lead <= len(curve.native_net_upper_kw[int(export)])):
+                upper = curve.native_net_upper_kw[int(export)][lead - 1]
+                if upper is not None:
+                    net_bound = share * upper
+                    background = min(background, max(rating, net_bound) if export else net_bound)
             bounds.append(float(rating) - background)
         result[constraint.constraint_id] = tuple(bounds)
     return result

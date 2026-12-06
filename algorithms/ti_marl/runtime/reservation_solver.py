@@ -94,6 +94,8 @@ class LinearModel:
             self.solver.addRow(lo, hi, len(terms), list(terms), list(terms.values()))
 
     def bound(self, col, lo, hi):
+        if self.bounds[col] == (lo, hi):
+            return
         self.bounds[col] = (lo, hi)
         if self.loaded:
             self.solver.changeColBounds(col, lo, hi)
@@ -140,7 +142,9 @@ class LinearModel:
             self.cost = dict(cost)
 
         def optimise():
-            self.solver.setOptionValue("time_limit", self.remaining_seconds())
+            # HiGHS measures this limit cumulatively across runs on the model.
+            limit = self.solver.getRunTime() + self.remaining_seconds()
+            self.solver.setOptionValue("time_limit", limit)
             self.solves += 1
             if self.solver.run() == highspy.HighsStatus.kError:
                 raise ReservationUnavailable("HiGHS failed to run the reservation model")

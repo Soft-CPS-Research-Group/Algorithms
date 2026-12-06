@@ -244,6 +244,7 @@ class JointActor(TypedActor):
         self.independent = self.variant == "V1-Independent"
         self.step_seconds = 900.0
         self.tolerance_soc = 0.05
+        self.rolling_service_reserve = False
         self.departure_margin_seconds = 0.0
         self.reserve_programmes_in_certified_window = False
         self.reservation_failure = "no_action"
@@ -458,7 +459,8 @@ class JointActor(TypedActor):
             departure_margin_seconds=self.departure_margin_seconds,
             reserve_programmes_in_certified_window=self.reserve_programmes_in_certified_window,
             budget_seconds=budget,
-            allow_partial_forecast_horizon=supervised,
+            rolling_service_reserve=self.rolling_service_reserve,
+            allow_partial_forecast_horizon=supervised or self.reserve_programmes_in_certified_window,
             charging_rule_decisions=rule_decisions,
         )
 

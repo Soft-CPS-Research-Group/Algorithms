@@ -1319,6 +1319,7 @@ class TIMARLHyperparameters(BaseModel):
     reference_sites: Optional[int] = Field(default=None, ge=1)
     departure_margin_seconds: float = Field(default=0.0, ge=0, le=86400, allow_inf_nan=False)
     reservation_failure: Literal["no_action", "verified_fallback"] = "no_action"
+    rolling_service_reserve: bool | None = None
     use_partial_ev_outlook: bool = False
     reserve_programmes_in_certified_window: bool = False
     issued_forecasts_path: Optional[str] = Field(default=None, min_length=1)

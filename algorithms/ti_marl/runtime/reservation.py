@@ -94,6 +94,7 @@ class SiteReservation:
         tolerance_soc=0.05,
         departure_margin_seconds=0.0,
         reserve_programmes_in_certified_window=False,
+        rolling_service_reserve=False,
         budget_seconds=5.0,
         envelopes=None,
         allow_partial_forecast_horizon=True,
@@ -101,6 +102,15 @@ class SiteReservation:
     ):
         deadline = monotonic() + budget_seconds
         inputs = read_site_inputs(snapshot, agent_id, step_seconds, tolerance_soc, envelopes)
+        if rolling_service_reserve:
+            # An elapsed estimate does not unplug a car. Only the current held
+            # command is certain while the meter still confirms unmet service.
+            inputs = replace(inputs, equipment=tuple(
+                replace(u, deadline_seconds=step_seconds)
+                if u.deadline_seconds == 0 and u.battery and u.target_kwh is not None
+                and u.target_kwh > u.battery.energy_kwh and not u.unconfirmed_service else u
+                for u in inputs.equipment
+            ))
         order = group_order_for(snapshot, agent_id, order_seed)
         if charging_rule_decisions:
             order = tuple(sorted(order, key=lambda group: group not in charging_rule_decisions))
@@ -112,12 +122,13 @@ class SiteReservation:
             step_seconds=step_seconds,
             departure_margin_seconds=departure_margin_seconds,
             reserve_programmes_in_certified_window=reserve_programmes_in_certified_window,
+            rolling_service_reserve=rolling_service_reserve,
             group_order=order,
             budget_seconds=remaining,
             allow_partial_forecast_horizon=allow_partial_forecast_horizon,
             charging_rule_decisions=charging_rule_decisions,
             block_offset_seconds=getattr(snapshot, "clock_seconds", snapshot.timestamp_seconds)
-            % 900.0,
+            % 3600.0,
         )
 
     @classmethod
@@ -165,6 +176,7 @@ class SiteReservation:
         block_offset_seconds=0.0,
         departure_margin_seconds=0.0,
         reserve_programmes_in_certified_window=False,
+        rolling_service_reserve=False,
         declared_modes=None,
         charging_rule_decisions=None,
         _forecast_alert=None,
@@ -198,6 +210,7 @@ class SiteReservation:
         self.flow = defaultdict(dict)
         self.programmes = defaultdict(dict)
         self.block_offset = float(block_offset_seconds) % 900.0
+        self.next_hour = max(step_seconds, 3600.0 - float(block_offset_seconds) % 3600.0)
         self.dt = step_seconds
         if (
             not math.isfinite(departure_margin_seconds)
@@ -206,6 +219,8 @@ class SiteReservation:
             raise ValueError("Experimental EV departure margin must be in [0, 86400] seconds")
         self.departure_margin = departure_margin_seconds
         self.early_reserve = {}
+        self.rolling_reserve = {}
+        self.rolling_service_reserve = rolling_service_reserve
         self.edges = self._edges(step_seconds)
         self.forecast_alert = _forecast_alert
         self.reserve_programmes_in_certified_window = reserve_programmes_in_certified_window
@@ -290,6 +305,11 @@ class SiteReservation:
         extra = set()
         for u in self.units.values():
             deadline = u.deadline_seconds
+            if (self.rolling_service_reserve and u.target_kwh is not None
+                    and deadline is not None and deadline > 86400):
+                # Reassess a distant departure every command. This short window
+                # does not assume a day of unobserved charger availability.
+                horizon = max(horizon, 3600.0)
             if deadline is not None and 0 < deadline <= 86400:
                 horizon = max(horizon, deadline)
                 if deadline >= step:
@@ -467,7 +487,12 @@ class SiteReservation:
         self.ledger[unit.key] = requested
         service_status = "in_reservation"
         if deadline > self.edges[-1]:
-            if not (
+            if self.rolling_service_reserve and unit.target_kwh is not None:
+                # Its real deadline is outside the proof. Only the hourly
+                # progress target below can be certified on this prefix.
+                self.service_status[unit.key] = "rolling_ev_window"
+                return
+            elif not (
                 self.reserve_programmes_in_certified_window
                 and self.forecast_alert is not None
                 and unit.programme_kw
@@ -532,6 +557,13 @@ class SiteReservation:
                 for boundary in range(900, math.ceil(hi + self.block_offset), 900):
                     bound = min(bound, limit.at(boundary - self.block_offset, self.block_offset))
             upper = bound - operating
+            if (t and self.rolling_service_reserve and bound < 0 and not limit.constant
+                    and limit.scope in {"site", "phase"}):
+                # This relaxation ignores all coupling between devices. Even
+                # its minimum exceeding the bound proves this quarter unusable.
+                minimum = sum(c * self.model.bounds[j][int(c < 0)] for j, c in terms.items())
+                if minimum > upper + 1e-6:
+                    raise _UnavoidableForecastFlow(lo, limit.key, limit.direction)
             self.model.row(terms, hi=upper)
             if (
                 t > 0
@@ -613,6 +645,16 @@ class SiteReservation:
             self.model.bound(col, 0.0, 1.0)
         result = {}
         for cohort, fair in groups:
+            if len(cohort) == 1:
+                key = cohort[0]
+                col = fractions[key]
+                x = self.model.solve({col: -1.0})
+                level = float(np.clip(x[col], 0.0, 1.0))
+                if col in self.model.integer:
+                    level = round(level)
+                result[key] = level
+                self.model.bound(col, level, level)
+                continue
             x = self.model.solve({fair: -1.0})
             self.model.bound(fair, max(0.0, x[fair] - 1e-9), 1.0)
             cost = {fractions[key]: -1.0 for key in cohort}
@@ -653,9 +695,35 @@ class SiteReservation:
             and unit.target_kwh is not None
             and self.service_status.get(key) == "in_reservation"
         }
+        paced = {
+            key: self.model.var()
+            for key, unit in self.units.items()
+            if self.rolling_service_reserve
+            and self.service_status.get(key) in {"rolling_ev_window", "in_reservation"}
+            and unit.battery and unit.target_kwh is not None and self.ledger[key] > 0
+        }
+        pace_groups = self._fair_service_groups(paced)
         nominal_groups = self._fair_service_groups(self.coverage)
         buffer_groups = self._fair_service_groups(eligible)
         self.protected.update(self._maximise_levels(self.coverage, nominal_groups))
+        # Secure an hour's share by the next clock hour, or earlier if the
+        # verified window ends. The actor can wait when later slots suffice.
+        # Site/phase power, efficiency, taper and other protected commitments
+        # already constrain this optimum; never force an unverified setpoint.
+        for key, col in paced.items():
+            unit = self.units[key]
+            slack = max(self.dt, unit.deadline_seconds - max(2700.0, self.departure_margin))
+            at = min(self.next_hour, self.edges[-1], slack)
+            goal = unit.battery.energy_kwh + self.ledger[key] * min(1.0, at / slack)
+            row = self._energy_at(unit, at)
+            row[col] = -goal
+            self.model.row(row, lo=0.0)
+            self.rolling_reserve[key] = {"at_seconds": at, "target_kwh": goal}
+        if paced:
+            levels = self._maximise_levels(paced, pace_groups)
+            for key, level in levels.items():
+                record = self.rolling_reserve[key]
+                record["protected_kwh"] = level * record["target_kwh"]
         if not eligible:
             return
         # All real deadline protections are now fixed. Within that same set,
@@ -981,6 +1049,7 @@ class SiteReservation:
             "requested_service": dict(self.ledger),
             "protected_fractions": dict(self.protected),
             "departure_margin_seconds": self.departure_margin,
+            "rolling_ev_reserve": self.rolling_reserve,
             "ev_early_reserve": self.early_reserve,
             "service_status": dict(self.service_status),
             "witness_calendar": self.calendar,
