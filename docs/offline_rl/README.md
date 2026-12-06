@@ -106,6 +106,17 @@ range into states that are absent from the records. The limit runs outside the n
 so the export stays a research artifact; it records the range and how many commands it
 limited.
 
+`masked_observation_features` (IQL and CQL training parameter) lists observation features
+the policy must not see. Their standardised value is 0 in every training row, and the
+saved standardiser applies the same mask at inference. Use it for features that repeat
+the controller's own previous command, such as
+`storage::slot_000::last_requested_action_normalized`. In records of a rule controller
+the next command is usually close to the previous one, so a cloned policy can learn to
+repeat it: it matches the records offline, but in closed loop it repeats its own
+command and stays idle or keeps charging. Names a group does not observe are ignored.
+The mask runs outside the network, so the export stays a research artifact; the manifest
+lists the masked features per group.
+
 `reward_normalisation: daily_return_range` (IQL and CQL) multiplies rewards by
 `H / (max R - min R)`, where `R` are the undiscounted returns of complete member-days of
 the cohort's training partition and `H` the intervals per day; validation rows use the

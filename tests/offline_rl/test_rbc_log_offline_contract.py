@@ -404,3 +404,64 @@ def test_storage_envelope_is_only_for_entity_offline_policies():
     with pytest.raises(ValueError, match="entity offline policies"):
         OfflineAgentStageConfig(algorithm="IQLAgent", hyperparameters={"model_dir": "x", "storage_soc_envelope": {}})
     OfflineAgentStageConfig(algorithm="IQLEntityAgent", hyperparameters={"model_dir": "x", "storage_soc_envelope": {}})
+
+
+def _echo_rows(seed, steps=24):
+    import pandas as pd
+
+    # The recorded command repeats the previous one, so the echo feature alone predicts it.
+    commands = np.sign(np.sin(np.arange(steps + 1) / 3.0)) * 0.5
+    return pd.DataFrame([{
+        "seed": seed, "reward": -1.0, "terminated": 0, "truncated": 0,
+        "obs_dim": 2, "action_dim": 1, "building_id": "A", "timestep": t,
+        "obs__building::A::load": float(t % 4), "next_obs__building::A::load": float((t + 1) % 4),
+        "obs__storage::slot_000::last_requested_action_normalized": commands[t],
+        "next_obs__storage::slot_000::last_requested_action_normalized": commands[t + 1],
+        "action__electrical_storage": commands[t + 1],
+    } for t in range(steps)])
+
+
+def test_masked_features_are_hidden_in_training_and_in_inference(tmp_path):
+    from algorithms.configuration.offline import IQLTrainingConfig
+    from algorithms.offline_rl.iql_entity_trainer import train_entity_single_seed
+
+    echo = "storage::slot_000::last_requested_action_normalized"
+    _echo_rows(1).to_parquet(tmp_path / "seed_1_a.parquet")
+    _echo_rows(2).to_parquet(tmp_path / "seed_2_a.parquet")
+    train, val, spec, scaler = load_entity_dataset(
+        tmp_path, obs_dim=2, action_dim=1, train_data_seeds=[1], val_seeds=[2],
+        masked_features=[echo, "charger::slot_000::last_requested_action_normalized"],
+    )
+    column = spec.obs_names.index(echo)
+    assert scaler.masked_features == [echo]  # a feature this group does not observe is ignored
+    for split in (train, val):
+        assert float(split._obs[:, column].abs().max()) == 0.0
+        assert float(split._next_obs[:, column].abs().max()) == 0.0
+        assert float(split._obs[:, 1 - column].abs().max()) > 0.0
+
+    config = IQLTrainingConfig(
+        hidden_layers=[8], gradient_steps=20, eval_every_n_steps=20, batch_size=4,
+        checkpoint="final", checkpoint_every_n_steps=0, beta_advantage=0.0,
+        masked_observation_features=[echo],
+    )
+    summary = train_entity_single_seed(
+        tmp_path, tmp_path / "out", obs_dim=2, action_dim=1, seed=3,
+        train_data_seeds=[1], val_seeds=[2], config=config,
+    )
+    assert summary["training_objective"]["masked_observation_features"] == [echo]
+    assert ObservationStandardiser.load(tmp_path / "out" / "obs_standardiser.npz").masked_features == [echo]
+    agent = IQLEntityAgent.from_model_dir(tmp_path / "out")
+    state = np.zeros(2)
+    state[1 - column] = 2.0
+    (low,) = agent.predict([state])
+    state[column] = 1.0
+    (high,) = agent.predict([state])
+    assert low == high
+    exported = agent.export_artifacts(str(tmp_path / "export"))
+    assert exported["format"] == "research_torch"
+    assert exported["masked_observation_features"] == {"obs2_act1": [echo]}
+
+
+def test_masked_features_must_be_observation_features():
+    with pytest.raises(ValueError, match="not observation features"):
+        ObservationStandardiser(np.zeros(1), np.ones(1), ["load"], masked_features=["other"])

@@ -466,13 +466,18 @@ class IQLEntityAgent(OfflineTrainingPreparation, BaseAgent):
             "fallback_members": list(self._fallback_members),
             "storage_soc_envelope": self._storage_envelope,
             "storage_envelope_limited_steps": self.storage_envelope_limited_steps,
+            "masked_observation_features": {
+                policy_directory(*group): std.masked_features
+                for group, std in self._standardiser_map.items() if std.masked_features
+            },
         }
         (out_root / "iql_entity_manifest.json").write_text(
             json.dumps(manifest, indent=2)
         )
-        if self._member_groups is not None and not self._fallback_members and self._storage_envelope is None:
-            # A rule-served member has no ONNX policy, and the storage limit runs outside
-            # the network, so either keeps the bundle research-only.
+        masked = any(std.masked_features for std in self._standardiser_map.values())
+        if self._member_groups is not None and not self._fallback_members and self._storage_envelope is None and not masked:
+            # A rule-served member has no ONNX policy, and the storage limit and the feature
+            # mask run outside the network, so any of them keeps the bundle research-only.
             from algorithms.export.offline import export_entity_policies
             executable = export_entity_policies(self, output_dir)
             executable["artifact_type"] = self.artifact_type

@@ -44,6 +44,8 @@ class ObservationStandardiser:
     std: np.ndarray
     feature_names: List[str]
     eps: float = 1e-6
+    # Features the policy must not see: their standardised value is always 0.
+    masked_features: List[str] = dataclasses.field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.mean = np.asarray(self.mean, dtype=np.float32).reshape(-1)
@@ -58,6 +60,11 @@ class ObservationStandardiser:
             )
         # Floor std.
         self.std = np.maximum(self.std, self.eps).astype(np.float32)
+        self.masked_features = list(self.masked_features)
+        unknown = sorted(set(self.masked_features) - set(self.feature_names))
+        if unknown:
+            raise ValueError(f"Masked features are not observation features: {unknown}")
+        self._keep = np.asarray([name not in set(self.masked_features) for name in self.feature_names], dtype=np.float32)
 
     @classmethod
     def fit(
@@ -91,9 +98,9 @@ class ObservationStandardiser:
     def transform(self, obs: np.ndarray) -> np.ndarray:
         obs = np.asarray(obs, dtype=np.float32)
         if obs.ndim == 1:
-            return ((obs - self.mean) / self.std).astype(np.float32)
+            return ((obs - self.mean) / self.std * self._keep).astype(np.float32)
         if obs.ndim == 2:
-            return ((obs - self.mean[None, :]) / self.std[None, :]).astype(np.float32)
+            return ((obs - self.mean[None, :]) / self.std[None, :] * self._keep[None, :]).astype(np.float32)
         raise ValueError(f"obs must be 1-D or 2-D, got shape {obs.shape}")
 
     # --- I/O ---------------------------------------------------------------
@@ -106,6 +113,7 @@ class ObservationStandardiser:
             std=self.std,
             feature_names=np.asarray(self.feature_names),
             eps=np.asarray([self.eps], dtype=np.float64),
+            masked_features=np.asarray(self.masked_features, dtype=str),
         )
 
     @classmethod
@@ -116,6 +124,7 @@ class ObservationStandardiser:
             std=data["std"],
             feature_names=[str(n) for n in data["feature_names"]],
             eps=float(data["eps"][0]),
+            masked_features=[str(n) for n in data["masked_features"]] if "masked_features" in data.files else [],
         )
 
 

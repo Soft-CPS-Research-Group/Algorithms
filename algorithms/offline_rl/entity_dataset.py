@@ -33,6 +33,8 @@ Usage example
 
 from __future__ import annotations
 
+import dataclasses
+
 import hashlib
 import json
 import math
@@ -317,12 +319,14 @@ def cohort_dataset_loader(
     train_data_seeds: Optional[Sequence[int]], val_seeds: Optional[Sequence[int]],
     building_id: Optional[str] = None, time_limits: dict[int, int] | None = None,
     reward_normalisation: str = "none", ramp_weight: float = 0.0, ramp_terms: str = "community_and_member",
+    masked_features: Sequence[str] = (),
 ) -> Callable[[], CohortSplit]:
     """Read and standardise once per cohort, on the first optimiser seed that needs it."""
     return cache(partial(
         load_entity_dataset, data_dir, obs_dim=obs_dim, action_dim=action_dim,
         train_data_seeds=train_data_seeds, val_seeds=val_seeds, standardise=True, building_id=building_id, time_limits=time_limits,
         reward_normalisation=reward_normalisation, ramp_weight=ramp_weight, ramp_terms=ramp_terms,
+        masked_features=tuple(masked_features),
     ))
 
 
@@ -411,6 +415,7 @@ def load_entity_dataset(
     reward_normalisation: str = "none",
     ramp_weight: float = 0.0,
     ramp_terms: str = "community_and_member",
+    masked_features: Sequence[str] = (),
 ) -> Tuple[EntityOfflineDataset, EntityOfflineDataset, AgentGroupSpec, ObservationStandardiser]:
     """Load parquet files and return (train_dataset, val_dataset, spec, standardiser).
 
@@ -435,6 +440,10 @@ def load_entity_dataset(
         If True, fit ``ObservationStandardiser`` on training obs and apply to both.
     device:
         Torch device for returned tensors.
+    masked_features:
+        Observation features the policy must not use, for example the controller's own
+        previous command. Names absent from this group are ignored. Their standardised
+        value is 0 in training and, through the saved standardiser, in inference.
     """
     parquet_files = select_entity_seed_files(Path(data_dir), train_data_seeds, val_seeds)
 
@@ -562,12 +571,15 @@ def load_entity_dataset(
     )
     fit_obs = arrays["train"][0] if standardise else np.zeros((1, obs_dim), dtype=np.float32)
     standardiser = ObservationStandardiser.fit(fit_obs, feature_names=obs_names)
+    standardiser = dataclasses.replace(standardiser, masked_features=[n for n in obs_names if n in set(masked_features)])
+    masked_columns = [obs_names.index(n) for n in standardiser.masked_features]
     splits = []
     for obs, actions, rewards, next_obs, dones in arrays.values():
-        if standardise:
-            for features in (obs, next_obs):
+        for features in (obs, next_obs):
+            if standardise:
                 features -= standardiser.mean
                 features /= standardiser.std
+            features[:, masked_columns] = 0.0
         splits.append(EntityOfflineDataset(*(
             torch.from_numpy(a).to(device) for a in (obs, actions, rewards, next_obs, dones)
         )))

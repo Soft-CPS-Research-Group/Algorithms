@@ -57,6 +57,9 @@ class IQLTrainingConfig:
     # Ramping penalty relabelled from the records: r = b - w*s_r*(|dP|/s_d [+ |dp_i|/s_p]).
     ramp_weight: Annotated[float, Field(ge=0)] = 0.0
     ramp_terms: Literal["community", "community_and_member"] = "community_and_member"
+    # Observation features hidden from the policy (standardised value fixed at 0), such as
+    # the controller's own previous command. Names a group does not observe are ignored.
+    masked_observation_features: List[str] = dataclasses.field(default_factory=list)
     checkpoint_every_n_steps: Annotated[int, Field(ge=0)] = 5_000
     """Persist ``checkpoint_latest.pt`` every N gradient steps (Phase 2 resume)."""
     val_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.1
