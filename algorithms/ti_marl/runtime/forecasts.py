@@ -813,6 +813,10 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
         rated_load = spec.get("non_controllable_demand", {}).get("max")
         if rated_load is not None and (not math.isfinite(rated_load) or rated_load < 0):
             raise ValueError(f"{site}: invalid non-controllable demand limit")
+        share = 1.0
+        if phase:
+            weights = spec.get("background_phase_weights", {})
+            share = weights.get(phase[1]) if isinstance(weights, Mapping) else None
         bounds = []
         for load, pv, lq, pq in zip(
             curve.values[1], curve.values[2], curve.quality[1], curve.quality[2]
@@ -832,19 +836,31 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
             # become a calibrated lower bound on demand or future solar.
             load_calibrated = margin is not None and lq not in (MISSING, PERSISTENCE)
             pv_calibrated = margin is not None and pq not in (MISSING, PERSISTENCE)
-            if not export and not load_calibrated and rated_load is None:
-                break
-            if export and not pv_calibrated and rated_pv is None:
+            # These are independently validated meter readings by delivery
+            # quarter. They remain available during gaps in load/PV forecasts,
+            # including the first day before daily persistence has any history.
+            meter_upper = None
+            if (curve.programme_meter_bounds and constant and share is not None
+                    and 0 < lead <= len(curve.programme_meter_bounds[int(export)])):
+                meter_upper = max(0.0, share * curve.programme_meter_bounds[int(export)][lead - 1])
+                if export:
+                    meter_upper = max(rating, meter_upper)
+            if ((not export and not load_calibrated and rated_load is None)
+                    or (export and not pv_calibrated and rated_pv is None)):
+                if meter_upper is not None:
+                    bounds.append(float(rating) - meter_upper)
+                    continue
+                if lead == 0 and curve.programme_meter_bounds and share is not None:
+                    # Slot zero is enforced by the live meter. Retain its index
+                    # so a valid future quarter cannot be shifted into the present.
+                    bounds.append(0.0)
+                    continue
                 break
             # Independent physical envelopes cannot cross zero. Split passive
             # demand and PV by their declared electrical connection if available.
             load_lo = max(0.0, load_min - margin[0]) if load_calibrated else 0.0
             pv_lo = max(0.0, pv_min - margin[1]) if pv_calibrated else 0.0
             pv_hi = pv_max + margin[1] if pv_calibrated else rated_pv
-            share = 1.0
-            if phase:
-                weights = spec.get("background_phase_weights", {})
-                share = weights.get(phase[1]) if isinstance(weights, Mapping) else None
             if export:
                 background = pv_hi if share is None else share * (pv_hi - load_lo)
                 lead = len(bounds)
@@ -865,17 +881,8 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
                 load_hi = load_max + margin[0] if load_calibrated else rated_load
                 background = load_hi if share is None else share * (load_hi - pv_lo)
             lead = len(bounds)
-            if (
-                curve.programme_meter_bounds and constant
-                and load_calibrated and lq == ESTIMATED
-                and (pv_calibrated and pq == ESTIMATED or rated_pv == 0.0)
-                and share is not None
-                and 0 < lead <= len(curve.programme_meter_bounds[int(export)])
-            ):
-                upper = max(0.0, share * curve.programme_meter_bounds[int(export)][lead - 1])
-                # A consuming programme may use certified import headroom. A
-                # less pessimistic export estimate grants no discretionary export.
-                background = min(background, max(rating, upper) if export else upper)
+            if meter_upper is not None:
+                background = min(background, meter_upper)
             if (curve.native_net_upper_kw and constant and load_calibrated and pv_calibrated
                     and share is not None and lq == pq == ESTIMATED
                     and 0 < lead <= len(curve.native_net_upper_kw[int(export)])):

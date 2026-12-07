@@ -1496,3 +1496,33 @@ def test_signed_programme_calibration_checks_origin_and_settled_slot(tmp_path):
     file.write_text(json.dumps(record))
     with pytest.raises(ValueError, match="calibration"):
         load_native_calibration(file)
+
+
+def test_commissioned_meter_covers_missing_cold_start_quarters(tmp_path):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook, reservation_envelopes
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    limits = tuple(
+        LocalConstraint(key, site, kind, nameplate_kw=4.0, rating_source="fixed_contract")
+        for key, kind in (
+            ("main", "charging_headroom_kw"),
+            ("export", "export_headroom_kw"),
+            ("wired_phase_L1_in", "charging_phase_headroom_kw"),
+            ("unknown_phase_L2_in", "charging_phase_headroom_kw"),
+        )
+    )
+    cold = SiteOutlook(site, ((0.0,) * 4,) * 3, ((0,) * 4,) * 3,
+                       programme_meter_bounds=((1.5, 2.0), (3.0, 5.0)))
+    frame = replace(ForecastInputs(900).snapshot(base, {}, 0), constraints=limits,
+                    outlooks=(cold,), observation_parts=())
+    registry = SimpleNamespace(for_agent=lambda _: SimpleNamespace(
+        constraints={"background_phase_weights": {"L1": 0.5}}))
+    bounds = reservation_envelopes(frame, registry, None)
+    assert bounds["main"] == (0.0, 2.5, 2.0)
+    assert bounds["export"] == (0.0, 0.0, -1.0)
+    assert bounds["wired_phase_L1_in"] == (0.0, 3.25, 3.0)
+    assert bounds["unknown_phase_L2_in"] == ()

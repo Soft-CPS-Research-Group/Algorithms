@@ -728,7 +728,14 @@ class SiteReservation:
             unit = self.units[key]
             slack = max(self.dt, unit.deadline_seconds - max(2700.0, self.departure_margin))
             at = min(self.next_hour, self.edges[-1], slack)
-            goal = unit.battery.energy_kwh + self.ledger[key] * min(1.0, at / slack)
+            # Deadline priorities already protect the contractual SOC floor. Pace
+            # the connected EV toward its announced setpoint while it is below
+            # that floor. This allows for the last command being curtailed.
+            departure_goal = unit.requested_departure_kwh
+            if departure_goal is None:
+                departure_goal = unit.target_kwh
+            deficit = max(0.0, departure_goal - unit.battery.energy_kwh)
+            goal = unit.battery.energy_kwh + deficit * min(1.0, at / slack)
             row = self._energy_at(unit, at)
             row[col] = -goal
             self.model.row(row, lo=0.0)
@@ -888,8 +895,7 @@ class SiteReservation:
             else:
                 col, bounds = self._fix_earliest_energy(key)
                 completion_bounds[col] = bounds
-        # Positional base-3 chunks implement exact lexicographic tie breaking
-        # without ill-conditioned powers across the full reservation.
+        # Each digit belongs to one equipment in one future interval.
         groups = []
         for t in range(1, self.n):
             for key in sorted(self.units):
@@ -900,45 +906,31 @@ class SiteReservation:
                         ranks[bit] = 2 if mode.direction == -1 else 1
                 if ranks:
                     groups.append(ranks)
-        if self.model.try_relaxation:
-            # Lexicographic minimisation can be resolved one digit at a time.
-            # An independently verified continuation proves that digit attainable.
-            # Each smaller rank is ruled out before accepting a larger one.
-            for ranks in groups:
-                if self.model.verify(self.witness) and all(self.witness[j] < 0.5 for j in ranks):
-                    for bit in ranks:
-                        self.model.bound(bit, 0.0, 0.0)
-                    continue
-                possible = [
-                    enabled for enabled in (None, *sorted(ranks, key=ranks.get))
-                    if all(self.model.bounds[bit][0] <= float(bit == enabled) <= self.model.bounds[bit][1]
-                           for bit in ranks)
-                ]
-                for enabled in possible:
-                    for bit in ranks:
-                        value = float(bit == enabled)
-                        self.model.bound(bit, value, value)
-                    try:
-                        if not self.model.verify(self.witness):
-                            self.witness = self.model.solve()
-                        break
-                    except ReservationInfeasible:
-                        continue
-                else:
-                    raise ReservationInfeasible("No continuation for the selected future modes")
-        else:
-            for start in range(0, len(groups), 8):
-                chunk = groups[start : start + 8]
-                costs = {
-                    bit: rank * 3 ** (len(chunk) - i - 1)
-                    for i, ranks in enumerate(chunk)
-                    for bit, rank in ranks.items()
-                }
-                if not self.model.verify(self.witness) or any(self.witness[j] > 0.5 for j in costs):
-                    self.witness = self.model.solve(costs)
-                for bit in costs:
-                    value = round(self.witness[bit])
-                    self.model.bound(bit, value, value)
+        # The largest place value caps the numerical range. A two-mode port
+        # consumes a base-2 digit, so long coupled EV/storage windows need
+        # fewer integer solves without changing their lexicographic order.
+        max_weight = 2_000_000 if self.model.try_relaxation else 3**7
+        start = 0
+        while start < len(groups):
+            end = start + 1
+            weight = 1
+            while end < len(groups):
+                radix = 1 + max(groups[end].values())
+                if weight * radix > max_weight:
+                    break
+                weight *= radix
+                end += 1
+            costs = {}
+            weight = 1
+            for ranks in reversed(groups[start:end]):
+                costs.update({bit: rank * weight for bit, rank in ranks.items()})
+                weight *= 1 + max(ranks.values())
+            if not self.model.verify(self.witness) or any(self.witness[j] > 0.5 for j in costs):
+                self.witness = self.model.solve(costs, known_feasible=self.witness)
+            for bit in costs:
+                value = round(self.witness[bit])
+                self.model.bound(bit, value, value)
+            start = end
         if not self.model.verify(self.witness):
             self.witness = self.model.solve()
         # Earliest-completion restrictions select a discrete calendar. After

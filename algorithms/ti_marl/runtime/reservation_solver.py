@@ -145,8 +145,20 @@ class LinearModel:
         if status != highspy.HighsModelStatus.kOptimal:
             return None
         bound = lp.getObjectiveValue()
-        if cost and all(j in self.integer and float(v).is_integer() for j, v in cost.items()):
+        discrete = bool(cost) and all(j in self.integer and float(v).is_integer() for j, v in cost.items())
+        if discrete:
             bound = math.ceil(bound - 1e-7)
+
+        def certifies(x):
+            if x is None:
+                return False
+            # Rank actual binary decisions. With large place values even a
+            # feasible solver tolerance can otherwise hide a whole rank.
+            value = sum(v * (round(x[j]) if discrete else x[j]) for j, v in cost.items())
+            return value <= bound + 1e-8 and self.verify(x)
+        if certifies(known_feasible):
+            self.remaining_seconds()
+            return known_feasible
         x = np.asarray(lp.getSolution().col_value)
         free = [j for j in self.integer if self.bounds[j][0] != self.bounds[j][1]]
         for j in free:
@@ -167,7 +179,7 @@ class LinearModel:
             finally:
                 lows, highs = zip(*(self.bounds[j] for j in free))
                 lp.changeColsBounds(len(free), free, lows, highs)
-        if sum(v * x[j] for j, v in cost.items()) <= bound + 1e-8 and self.verify(x):
+        if certifies(x):
             self.remaining_seconds()
             return x
         return None
@@ -182,6 +194,10 @@ class LinearModel:
                 return x
             raise ReservationInfeasible("Unavoidable load exceeds the bound")
         if not self.loaded:
+            if self.try_relaxation:
+                # The same long mixed EV/storage model changes bounds many
+                # times. Repeated MIP presolve dominates these prefix proofs.
+                self.solver.setOptionValue("presolve", "off")
             lower, upper = np.array(self.bounds, dtype=float).T
             self.solver.addVars(len(lower), lower, upper)
             if self.integer:

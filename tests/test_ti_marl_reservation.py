@@ -1022,3 +1022,30 @@ def test_joint_ev_storage_preserves_integer_calendar_and_power_range(monkeypatch
     levels, early, calendar, bounds = resolve()
     assert expected[:3] == (levels, early, calendar)
     assert expected[3] == pytest.approx(bounds)
+
+
+def test_binary_calendar_certificate_compares_discrete_ranks():
+    import numpy as np
+
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel
+
+    model = LinearModel(5)
+    high = model.var(binary=True)
+    low = model.var(binary=True)
+    model.row({high: 1}, lo=1)
+    model.try_relaxation = True
+    candidate = np.array([1 - 6e-7, 1.0])
+    assert model.verify(candidate)
+    optimal = model.solve({high: 2_000_000, low: 1}, known_feasible=candidate)
+    assert tuple(np.rint(optimal)) == (1, 0)
+
+
+def test_announced_ev_soc_paces_charge_after_contractual_floors_are_fixed():
+    car = Equipment("car", (IDLE, CHARGE), Battery(50, 20), 8 * 900, 24,
+                    requested_departure_kwh=26.5)
+    other = Equipment("other", (IDLE, CHARGE), Battery(50, 20), 900, 21.5)
+    limit = PowerLimit("site", {"car": 1.0, "other": 1.0}, "import", 7.0, constant=True)
+    site = SiteReservation(SiteInputs((car, other), (limit,)), rolling_service_reserve=True)
+    assert site.protected == {"car": 1.0, "other": 1.0}
+    assert site.ledger["car"] == pytest.approx(4.0)
+    assert site.rolling_reserve["car"]["target_kwh"] == pytest.approx(20 + 6.5 * 3600 / 4500)

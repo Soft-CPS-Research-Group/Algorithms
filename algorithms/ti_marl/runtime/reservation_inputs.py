@@ -67,6 +67,7 @@ class Equipment:
     start_now_lower_kw: tuple[float, ...] | None = None
     unconfirmed_service_reason: str = "actuation_unconfirmed"
     local_charge_max_kw: float | None = None
+    requested_departure_kwh: float | None = None
 
 
 @dataclass(frozen=True)
@@ -415,6 +416,7 @@ def _profiles(group, values, dt, tolerance, diagnostics):
                 ),
                 deadline_seconds=hours * 3600.0,
                 target_kwh=max(0.0, target - tolerance) * capacity,
+                requested_departure_kwh=target * capacity,
             )
     elif any(m.direction for m in modes) and not group.output_unconfirmed:
         capacity = values.get("degraded_capacity_kwh", values.get("capacity_kwh"))
