@@ -64,6 +64,7 @@ class Equipment:
     running_tail_max_kw: float | None = None
     # A pending device advertises this tighter shape for a start issued now.
     start_now_upper_kw: tuple[float, ...] | None = None
+    start_now_lower_kw: tuple[float, ...] | None = None
     unconfirmed_service_reason: str = "actuation_unconfirmed"
     local_charge_max_kw: float | None = None
 
@@ -158,8 +159,9 @@ def _running_tail_max_kw(values, steps, dt, first_kw, peak_kw):
     return upper if upper < peak_kw else None
 
 
-def _pending_programme_upper_kw(upper, first, peak, values, dt):
+def _pending_programme_bounds(upper, first, peak, values, dt):
     """Bound each unmeasured slot by the energy left after the start and the peak."""
+    lower = (first or 0.0,) + (0.0,) * (len(upper) - 1)
     steps = len(upper)
     offset = values.get("cycle_peak_step_offset_ratio")
     energy = values.get("cycle_energy_kwh")
@@ -173,7 +175,7 @@ def _pending_programme_upper_kw(upper, first, peak, values, dt):
         or energy < 0
         or not 0 <= first <= peak
     ):
-        return upper
+        return lower, upper
 
     position = offset * (steps - 1)
     index = round(position)
@@ -181,9 +183,9 @@ def _pending_programme_upper_kw(upper, first, peak, values, dt):
     # An ambiguous or non-grid peak position cannot certify individual slots.
     offset_error = (steps - 1) * 6e-8
     if offset_error >= 0.5 or abs(position - index) > offset_error:
-        return upper
+        return lower, upper
     if index == 0 and not math.isclose(first, peak, rel_tol=1e-6, abs_tol=1e-6):
-        return upper
+        return lower, upper
 
     hours = dt / 3600
     # Allow for the simulator's tolerance between declared kWh and the sum of
@@ -192,9 +194,16 @@ def _pending_programme_upper_kw(upper, first, peak, values, dt):
     total = energy / hours
     known = first if index == 0 else first + peak
     if total < known - slack or total > first + (steps - 1) * peak + slack:
-        return upper
+        return lower, upper
     remaining = min(peak, max(0.0, total - known + slack))
-    return tuple(power if i in (0, index) else remaining for i, power in enumerate(upper))
+    upper = tuple(power if i in (0, index) else remaining for i, power in enumerate(upper))
+    # A consuming slot guarantees absorption only to the extent that the
+    # cycle's declared energy cannot fit into the other occupied slots.
+    lower = [max(0.0, total - (sum(upper) - hi) - slack) for hi in upper]
+    lower[0] = first
+    if index:
+        lower[index] = max(0.0, peak - slack)
+    return tuple(lower), upper
 
 
 def _idle_modes(modes):
@@ -302,7 +311,8 @@ def _profiles(group, values, dt, tolerance, diagnostics):
                 finish = min(finish, latest * 3600.0 + steps * dt)
             upper = (peak if first is None else first,) + (peak,) * (steps - 1)
             if pending and not running and not group.output_unconfirmed:
-                observed = _pending_programme_upper_kw(upper, first, peak, values, dt)
+                lower, observed = _pending_programme_bounds(upper, first, peak, values, dt)
+                kwargs["start_now_lower_kw"] = lower
                 if observed != upper:
                     kwargs["start_now_upper_kw"] = observed
             kwargs.update(

@@ -19,8 +19,20 @@ class NetMeterBounds:
         self.confirmed = np.zeros((2, shape[1]), dtype=int)
         self.checked = np.zeros(2, dtype=int)
         self.misses = np.zeros(2, dtype=int)
+        self.programme_curves = None
+        self.programme_misses = np.zeros((2, self.day))
         self.last = None
         self.bounds = ()
+
+    def programme_bounds(self, block, measured_export, floor):
+        """Use only the site's prior training bounds and completed meter quarters."""
+        if measured_export is not None and np.isfinite(measured_export):
+            slot = (block - 1) % self.day
+            error = np.array([-measured_export, measured_export]) - self.programme_curves[:, slot]
+            self.programme_misses[:, slot] = np.maximum(self.programme_misses[:, slot], error)
+        slots = (block + np.arange(1, self.day)) % self.day
+        bounds = self.programme_curves + 1.1 * self.programme_misses + floor
+        return tuple(map(tuple, bounds[:, slots]))
 
     def update(self, block, measured_export, forecast_import, floor):
         if block == self.last:

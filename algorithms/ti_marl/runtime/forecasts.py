@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
-import json
 from collections import defaultdict
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -40,9 +40,9 @@ def causal_native_forecast(signal, config):
     return config.get("load_pv_method") == "daily_persistence"
 
 
-def load_native_calibration(path):
+def load_native_calibration(path, *, include_programme_bounds=False):
     if not path:
-        return None, {}
+        return (None, {}, {}) if include_programme_bounds else (None, {})
     record = json.loads(Path(path).read_text(encoding="utf-8"))
     values = record["margins_kw"]
     if not values or any(len(pair) != 2 or any(
@@ -63,7 +63,26 @@ def load_native_calibration(path):
                     type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in row
                 ) for row in demand.values())):
             raise ValueError("Invalid site or readings in startup demand history")
-    return {site: tuple(pair) for site, pair in values.items()}, demand
+    curves = {}
+    if "programme_meter" in record:
+        cfg = record["programme_meter"]
+        stop = record.get("start_step")
+        if (not isinstance(cfg, dict) or type(stop) is not int or stop < 14 * HORIZON
+                or cfg.get("cutoff_step") != stop or cfg.get("unit") != "kW"
+                or cfg.get("seconds_per_step") != BLOCK_SECONDS
+                or not isinstance(cfg.get("sites"), dict) or not cfg["sites"].keys() <= values.keys()):
+            raise ValueError("Invalid native programme meter calibration")
+        for site, pair in cfg["sites"].items():
+            if (not isinstance(pair, list) or len(pair) != 2
+                    or any(not isinstance(row, list) or len(row) != HORIZON
+                           or any(type(v) not in (int, float) for v in row) for row in pair)):
+                raise ValueError(f"{site}: invalid signed programme meter bounds")
+            array = np.asarray(pair, dtype=float)
+            if not np.isfinite(array).all() or np.any(array.sum(axis=0) < -1e-8):
+                raise ValueError(f"{site}: invalid signed programme meter bounds")
+            curves[site] = np.roll(array, -(stop % HORIZON), axis=1)
+    result = {site: tuple(pair) for site, pair in values.items()}, demand
+    return (*result, curves) if include_programme_bounds else result
 
 
 def native_calibration(path):
@@ -209,6 +228,7 @@ class ForecastInputs:
     def __init__(
         self, step_seconds: float, *, metered_export_reserve=False, adaptive_reservation_error=None,
         frozen_calibration=False, initial_demand_kw=None, rolling_service_reserve=False,
+        programme_meter_curves=None,
     ):
         from algorithms.ti_marl.runtime.forecast_disturbances import ForecastDisturbances
 
@@ -245,6 +265,9 @@ class ForecastInputs:
         self.net_meters = (
             defaultdict(NetMeterBounds) if rolling_service_reserve and step_seconds == BLOCK_SECONDS else None
         )
+        if self.net_meters is not None:
+            for site, curves in (programme_meter_curves or {}).items():
+                self.net_meters[site].programme_curves = curves
         self.last_timestamp = None
         self.disturbances = ForecastDisturbances()
         self.live = LiveForecasts()
@@ -464,9 +487,14 @@ class ForecastInputs:
                     pv_lag_steps,
                     load_lag_steps=load_lag_steps,
                 )
+            programme_bounds = ()
             native_net_upper = ()
             if self.net_meters is not None and now == block * BLOCK_SECONDS and record is None:
                 meter = self.net_meters[site]
+                if meter.programme_curves is not None:
+                    programme_bounds = meter.programme_bounds(
+                        block, feedback.completed_passive_export_kw, 2 * (error_kw or 0.0)
+                    )
                 leads = meter.leads
                 valid = (quality[1, leads] == ESTIMATED) & (quality[2, leads] == ESTIMATED)
                 predicted = np.where(valid, values[1, leads] - values[2, leads], np.nan)
@@ -475,7 +503,6 @@ class ForecastInputs:
                 )
             export_errors = ()
             historical_upper = ()
-            programme_bounds = ()
             if not self.frozen_calibration and self.export_feedback is not None and now == block * BLOCK_SECONDS:
                 paired = self.export_feedback[site]
                 eligible = self._paired_slots(record, now, paired.LEADS)
@@ -840,9 +867,9 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
             lead = len(bounds)
             if (
                 curve.programme_meter_bounds and constant
-                and pv_calibrated and load_calibrated
+                and load_calibrated and lq == ESTIMATED
+                and (pv_calibrated and pq == ESTIMATED or rated_pv == 0.0)
                 and share is not None
-                and lq == pq == ESTIMATED
                 and 0 < lead <= len(curve.programme_meter_bounds[int(export)])
             ):
                 upper = max(0.0, share * curve.programme_meter_bounds[int(export)][lead - 1])

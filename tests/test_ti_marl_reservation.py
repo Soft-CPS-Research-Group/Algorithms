@@ -350,9 +350,12 @@ def test_oracle_and_reservation_share_the_native_thread_pool():
 def test_continuous_completion_tiebreak_is_released_after_fixing_modes():
     _, b, _ = example().equipment
     site = SiteReservation(SiteInputs((b,), ()))
+    physical_bounds = tuple(site.model.bounds)
     site.select_mode("B", "CHARGE_EV")
     first = site.edges.index(site.diagnostics["earliest_completion_seconds"]["B"])
-    assert site.model.bounds[site.energy["B", first]][0] == 0.0
+    col = site.energy["B", first]
+    assert site.model.bounds[col] == physical_bounds[col]
+    assert site.model.bounds[col][0] < b.target_kwh
     assert site.diagnostics["protected_fractions"]["B"] == pytest.approx(1.0)
 
 
@@ -811,12 +814,14 @@ def test_running_programme_can_certify_its_tail_from_metered_energy():
 
 
 def test_pending_programme_reserves_energy_for_the_announced_peak():
-    from algorithms.ti_marl.runtime.reservation_inputs import _pending_programme_upper_kw
+    from algorithms.ti_marl.runtime.reservation_inputs import _pending_programme_bounds
 
     # Same 15-minute first sample and peak, very little energy in the other slots.
     upper = (1.6, 2.0, 2.0, 2.0)
     summary = dict(cycle_peak_step_offset_ratio=2 / 3, cycle_energy_kwh=0.925)
-    bounded = _pending_programme_upper_kw(upper, 1.6, 2, summary, 900)
+    bounded = _pending_programme_bounds(upper, 1.6, 2, summary, 900)[1]
+    lower, _ = _pending_programme_bounds(upper, 1.6, 2, summary, 900)
+    assert lower[0] == 1.6 and 1.999 < lower[2] <= 2 and lower[1] == lower[3] == 0
     assert bounded[0] == 1.6 and bounded[2] == 2
     assert 0.1 <= bounded[1] == bounded[3] < 0.101
     for other in (
@@ -825,13 +830,13 @@ def test_pending_programme_reserves_energy_for_the_announced_peak():
         dict(summary, cycle_peak_step_offset_ratio=0.5),
         dict(summary, cycle_peak_step_offset_ratio=0),
     ):
-        assert _pending_programme_upper_kw(upper, 1.6, 2, other, 900) == upper
-    assert _pending_programme_upper_kw(upper, None, 2, summary, 900) == upper
+        assert _pending_programme_bounds(upper, 1.6, 2, other, 900)[1] == upper
+    assert _pending_programme_bounds(upper, None, 2, summary, 900)[1] == upper
 
     # When the peak is at the start its energy can be counted only once.
     upper = (2.0, 2.0, 2.0)
     peak_first = dict(cycle_peak_step_offset_ratio=0, cycle_energy_kwh=0.6)
-    bounded = _pending_programme_upper_kw(upper, 2, 2, peak_first, 900)
+    bounded = _pending_programme_bounds(upper, 2, 2, peak_first, 900)[1]
     assert bounded[0] == 2 and 0.4 <= bounded[1] == bounded[2] < 0.401
 
 
@@ -918,6 +923,7 @@ def test_single_thread_site_models_can_hold_the_scheduler_together():
 
 def test_rolling_charge_reserves_distant_and_elapsed_connected_service(monkeypatch):
     from types import SimpleNamespace
+
     from algorithms.ti_marl.runtime import reservation
 
     unit = Equipment("car", (IDLE, CHARGE), Battery(50, 20, charge_efficiency=0.8), 172800, 24)
@@ -956,6 +962,7 @@ def test_rolling_prefix_requires_the_entire_cycle_before_the_phase_conflict():
 
 def test_highs_budget_uses_cumulative_runtime_on_every_solve(monkeypatch):
     import highspy
+
     from algorithms.ti_marl.runtime.reservation_solver import LinearModel
 
     model = LinearModel(5)
@@ -964,3 +971,54 @@ def test_highs_budget_uses_cumulative_runtime_on_every_solve(monkeypatch):
     monkeypatch.setattr(model, "remaining_seconds", lambda: 1.5)
     model.solve({col: -1})
     assert model.solver.getOptionValue("time_limit")[1] == pytest.approx(4.75)
+
+
+def test_continuous_ev_witness_must_obey_modes_and_certify_objective():
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel
+
+    # A fractional switch can supply the requested load below the technical
+    # charging minimum. The true answer is 2 kW with the switch fully on.
+    model = LinearModel(5.0)
+    bit = model.var(binary=True)
+    power = model.var(0, 4)
+    model.row({power: 1, bit: -4}, hi=0)
+    model.row({power: 1, bit: -2}, lo=0)
+    model.row({power: 1}, lo=1)
+    model.mode_powers[bit] = power
+    model.try_relaxation = True
+    result = model.solve({power: 1})
+    assert model.verify(result) and result[bit] == 1 and result[power] == pytest.approx(2)
+    # A new objective cannot reuse an old optimum as proof.
+    result = model.solve({power: -1})
+    assert model.verify(result) and result[power] == pytest.approx(4)
+
+
+def test_joint_ev_storage_preserves_integer_calendar_and_power_range(monkeypatch):
+    charge = PowerMode("CHARGE_STATIONARY", 1, 0.0, 3.0, 3.0)
+    discharge = PowerMode("DISCHARGE_STATIONARY", -1, 0.0, 3.0, 3.0)
+    disabled = PowerMode("DISCHARGE_EV", -1, 0.0, 0.0, 0.0, available_now=False)
+    battery = Equipment("battery", (IDLE, charge, discharge),
+                        Battery(10, 4, hourly_loss=0.001, discharge_reserve_kwh=1))
+    car = Equipment("car", (IDLE, CHARGE, disabled), Battery(50, 20), 8 * 900, 24)
+    washer = Equipment("washer", (IDLE, START), deadline_seconds=7 * 900, programme_kw=(1.0, 2.0))
+    limit = PowerLimit("site", {"battery": 1.0, "car": 1.0, "washer": 1.0}, "import",
+                       4.0, constant=True)
+    inputs = SiteInputs((battery, car, washer), (limit,))
+
+    def resolve():
+        site = SiteReservation(inputs, rolling_service_reserve=True)
+        for key, name in (("battery", "IDLE"), ("car", "CHARGE_EV"), ("washer", "IDLE")):
+            site.select_mode(key, name)
+        return site.protected, site.early, site.calendar, site.fraction_bounds("car")
+
+    expected = resolve()
+    prioritise = SiteReservation._prioritise
+
+    def integer_model(site):
+        site.model.try_relaxation = False
+        return prioritise(site)
+
+    monkeypatch.setattr(SiteReservation, "_prioritise", integer_model)
+    levels, early, calendar, bounds = resolve()
+    assert expected[:3] == (levels, early, calendar)
+    assert expected[3] == pytest.approx(bounds)

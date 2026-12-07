@@ -1431,6 +1431,7 @@ def test_paired_grid_bounds_require_prior_confirmation_and_audit_the_issued_boun
 
 def test_native_net_bounds_use_wired_share_and_do_not_create_export_capacity(tmp_path):
     from types import SimpleNamespace
+
     from algorithms.ti_marl.contracts.models import LocalConstraint
     from algorithms.ti_marl.runtime.forecasts import reservation_envelopes
 
@@ -1462,3 +1463,36 @@ def test_native_net_bounds_use_wired_share_and_do_not_create_export_capacity(tmp
     assert after["test_phase_L2_import"] == before["test_phase_L2_import"]
     assert before["site_export"][1] < 0 and after["site_export"][1] == 0
     assert all(after[k][0] == before[k][0] and after[k][2:] == before[k][2:] for k in before)
+
+
+def test_signed_programme_calibration_checks_origin_and_settled_slot(tmp_path):
+    import json
+
+    from algorithms.ti_marl.runtime.forecasts import load_native_calibration
+    from algorithms.ti_marl.runtime.net_meter import NetMeterBounds
+
+    record = dict(start_step=15 * 96 + 1, margins_kw={"site": [2, 1]})
+    curves = np.ones((2, 96))
+    curves[0, 2] = 3.0
+    record["programme_meter"] = dict(unit="kW", seconds_per_step=900,
+                                     cutoff_step=record["start_step"], sites={"site": curves.tolist()})
+    file = tmp_path / "calibration.json"
+    file.write_text(json.dumps(record))
+    _, _, initial = load_native_calibration(file, include_programme_bounds=True)
+    meter = NetMeterBounds()
+    meter.programme_curves = initial["site"]
+    initial_bound = meter.programme_bounds(0, None, 0.1)
+    assert initial_bound[0][0] == pytest.approx(3.1)
+    # At block 2 the settled meter belongs to block 1. Its miss is
+    # available for the same delivery slot the following day.
+    bound = meter.programme_bounds(2, -4.0, 0.1)
+    assert bound[0][-1] == pytest.approx(4.2)
+    assert bound[1][-1] == pytest.approx(1.1)
+    record["programme_meter"]["sites"]["site"][0][0] = "1.5"
+    file.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="signed programme meter"):
+        load_native_calibration(file)
+    record["programme_meter"]["cutoff_step"] += 1
+    file.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="calibration"):
+        load_native_calibration(file)

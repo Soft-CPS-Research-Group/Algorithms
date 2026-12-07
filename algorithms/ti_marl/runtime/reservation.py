@@ -202,6 +202,7 @@ class SiteReservation:
         self.fixed_modes = {}
         self.fixed_fractions = {}
         self.mode_cache = {}
+        self.mode_witnesses = {}
         self.interval_cache = {}
         self.witness = None
         self.ledger = {}
@@ -238,6 +239,9 @@ class SiteReservation:
                 raise ReservationInfeasible("Forecast conflict within a committed interval")
             self.edges = self.edges[: self.edges.index(cut) + 1]
         self.n = len(self.edges) - 1
+        self.model.try_relaxation = self.n >= 8 and any(
+            u.battery and u.target_kwh is not None for u in inputs.equipment
+        ) and any(u.battery and u.target_kwh is None for u in inputs.equipment)
         self.charging_rule_decisions = charging_rule_decisions
         for unit in inputs.equipment:
             self._build_equipment(unit)
@@ -396,6 +400,7 @@ class SiteReservation:
                     power = m.var(0.0, upper)
                     m.row({power: 1.0, bit: -upper}, hi=0.0)
                     m.row({power: 1.0, bit: -lower}, lo=0.0)
+                    self.model.mode_powers[bit] = power
                     self.controls[key, t, name] = power
                     self.flow[key, t][power] = float(mode.direction)
                     if mode.direction == 1:
@@ -424,6 +429,8 @@ class SiteReservation:
         if start == 0.0 and bit is not None and unit.start_now_upper_kw is not None:
             upper = unit.start_now_upper_kw
         lower = unit.programme_kw if unit.programme_min_kw is None else unit.programme_min_kw
+        if start == 0.0 and bit is not None and unit.start_now_lower_kw is not None:
+            lower = unit.start_now_lower_kw
         if len(lower) != len(upper) or any(not 0 <= lo <= hi for lo, hi in zip(lower, upper)):
             raise ReservationUnavailable(f"{unit.key}: invalid programme power envelope")
         end = start + len(lower) * unit.programme_step_seconds
@@ -442,19 +449,26 @@ class SiteReservation:
         key, b = unit.key, unit.battery
         before = self.energy[key, t]
         keep = (1.0 - b.hourly_loss) ** hours
-        after = self.model.var(0.0, keep * b.capacity_kwh)
+        max_power = max((self.model.bounds[col][1] for col in charge), default=0.0)
+        reachable = self.model.bounds[before][1] + hours * b.charge_efficiency * max_power
+        guaranteed = self.model.bounds[before][0]
+        if discharge:
+            guaranteed = min(guaranteed, b.discharge_reserve_kwh)
+        after = self.model.var(keep * guaranteed, keep * min(b.capacity_kwh, reachable))
         self.energy[key, t + 1] = after
         balance = {after: 1.0, before: -keep}
         _sum_terms(balance, charge, -keep * hours * b.charge_efficiency)
         _sum_terms(balance, discharge, keep * hours / b.discharge_efficiency)
         self.model.row(balance, lo=0.0, hi=0.0)
         if b.discharge_reserve_kwh > 0 and discharge:
+            # Even an idle battery retains its previously guaranteed energy
+            # after standing loss. Include that floor in the discharge disjunction.
             reserve = {after: 1.0}
             for mode in unit.modes:
                 bit = self.binary.get((key, t, mode.name))
                 if bit is not None and mode.direction == -1:
-                    reserve[bit] = -keep * b.discharge_reserve_kwh
-            self.model.row(reserve, lo=0.0)
+                    reserve[bit] = -keep * (b.discharge_reserve_kwh - guaranteed)
+            self.model.row(reserve, lo=keep * guaranteed)
         if b.taper_rating_kw is not None and charge:
             rate = b.taper_rating_kw
             self.model.row(charge, hi=rate)
@@ -668,7 +682,7 @@ class SiteReservation:
                     level = round(level)
                 result[key] = level
                 self.model.bound(col, level, level)
-        self.witness = self.model.solve()
+        self.witness = x if self.model.verify(x) else self.model.solve()
         return result
 
     def _energy_at(self, unit, seconds):
@@ -830,6 +844,7 @@ class SiteReservation:
                 if not self.model.verify(self.witness):
                     self.witness = self.model.solve()
                 allowed.append(name)
+                self.mode_witnesses[key, name] = self.witness
             except ReservationInfeasible:
                 pass
             finally:
@@ -845,6 +860,7 @@ class SiteReservation:
             raise ValueError(f"Invalid mode {key}:{mode}")
         self.fixed_modes[key] = mode
         self._fix_mode(key, mode)
+        self.witness = self.mode_witnesses.get((key, mode), self.witness)
         if len(self.fixed_modes) == len(self.units):
             self._fix_witness()
 
@@ -884,18 +900,45 @@ class SiteReservation:
                         ranks[bit] = 2 if mode.direction == -1 else 1
                 if ranks:
                     groups.append(ranks)
-        for start in range(0, len(groups), 8):
-            chunk = groups[start : start + 8]
-            costs = {
-                bit: rank * 3 ** (len(chunk) - i - 1)
-                for i, ranks in enumerate(chunk)
-                for bit, rank in ranks.items()
-            }
-            if not self.model.verify(self.witness) or any(self.witness[j] > 0.5 for j in costs):
-                self.witness = self.model.solve(costs)
-            for bit in costs:
-                value = round(self.witness[bit])
-                self.model.bound(bit, value, value)
+        if self.model.try_relaxation:
+            # Lexicographic minimisation can be resolved one digit at a time.
+            # An independently verified continuation proves that digit attainable.
+            # Each smaller rank is ruled out before accepting a larger one.
+            for ranks in groups:
+                if self.model.verify(self.witness) and all(self.witness[j] < 0.5 for j in ranks):
+                    for bit in ranks:
+                        self.model.bound(bit, 0.0, 0.0)
+                    continue
+                possible = [
+                    enabled for enabled in (None, *sorted(ranks, key=ranks.get))
+                    if all(self.model.bounds[bit][0] <= float(bit == enabled) <= self.model.bounds[bit][1]
+                           for bit in ranks)
+                ]
+                for enabled in possible:
+                    for bit in ranks:
+                        value = float(bit == enabled)
+                        self.model.bound(bit, value, value)
+                    try:
+                        if not self.model.verify(self.witness):
+                            self.witness = self.model.solve()
+                        break
+                    except ReservationInfeasible:
+                        continue
+                else:
+                    raise ReservationInfeasible("No continuation for the selected future modes")
+        else:
+            for start in range(0, len(groups), 8):
+                chunk = groups[start : start + 8]
+                costs = {
+                    bit: rank * 3 ** (len(chunk) - i - 1)
+                    for i, ranks in enumerate(chunk)
+                    for bit, rank in ranks.items()
+                }
+                if not self.model.verify(self.witness) or any(self.witness[j] > 0.5 for j in costs):
+                    self.witness = self.model.solve(costs)
+                for bit in costs:
+                    value = round(self.witness[bit])
+                    self.model.bound(bit, value, value)
         if not self.model.verify(self.witness):
             self.witness = self.model.solve()
         # Earliest-completion restrictions select a discrete calendar. After
@@ -932,7 +975,11 @@ class SiteReservation:
             finally:
                 self.model.bound(col, lo, hi)
 
-        if unit.battery.hourly_loss or any(m.direction == -1 for m in unit.modes):
+        can_discharge = any(
+            group == key and self.modes[key][mode].direction < 0
+            for group, _, mode in self.controls
+        )
+        if unit.battery.hourly_loss or can_discharge:
             first = next((t for t in range(1, end + 1) if possible(t)), None)
             if first is None:
                 raise ReservationUnavailable("Earliest completion could not be verified")

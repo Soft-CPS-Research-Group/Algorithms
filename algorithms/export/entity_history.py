@@ -5,12 +5,14 @@ from dataclasses import asdict
 from algorithms.export.portable import decode, encode
 from algorithms.ti_marl.compiler.compiler import _ChargerCommitment
 from algorithms.ti_marl.contracts.models import ActionGroupInstance, ActionPortInstance
-from algorithms.ti_marl.runtime.issued_forecasts import DeliveryWindow
 from algorithms.ti_marl.runtime.forecasts import PhysicalForecastFeedback
+from algorithms.ti_marl.runtime.issued_forecasts import DeliveryWindow
+from algorithms.ti_marl.runtime.net_meter import NetMeterBounds
 from algorithms.ti_marl.runtime.passive_export import PassiveExportFeedback
 from algorithms.ti_marl.runtime.programme_envelope import ProgrammeMeterEnvelope
 
 METERS = {
+    "net_meters": NetMeterBounds,
     "feedback": PhysicalForecastFeedback,
     "export_feedback": PassiveExportFeedback,
     "historical_export_feedback": PassiveExportFeedback,
