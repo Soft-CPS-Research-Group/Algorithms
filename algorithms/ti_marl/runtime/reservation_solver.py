@@ -52,6 +52,7 @@ class LinearModel:
             raise ValueError("Reservation time budget must be finite and positive")
         self.finish = monotonic() + budget_seconds
         self.solver = highspy.Highs()
+        _, self.lp_primal_tolerance = self.solver.getOptionValue("primal_feasibility_tolerance")
         self.solver.setOptionValue("output_flag", False)
         self.solver.setOptionValue("threads", 1)
         self.solver.setOptionValue("mip_rel_gap", 0.0)
@@ -281,6 +282,9 @@ class LinearModel:
             )
         if len(fixed) != len(self.integer):
             raise ReservationUnavailable("A discrete choice remained free in the power pass")
+        # HiGHS can retain the MIP primal tolerance after solving the calendar.
+        # Restore the LP setting before minimising or maximising a continuous setpoint.
+        self.solver.setOptionValue("primal_feasibility_tolerance", self.lp_primal_tolerance)
 
     def verification_problem(self):
         # Updating the model creates a new CSR matrix when rows are added;

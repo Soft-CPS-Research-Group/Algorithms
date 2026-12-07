@@ -993,6 +993,30 @@ def test_continuous_ev_witness_must_obey_modes_and_certify_objective():
     assert model.verify(result) and result[power] == pytest.approx(4)
 
 
+def test_fixed_charger_calendar_preserves_continuous_power_tolerance():
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel, ReservationInfeasible
+
+    model = LinearModel(5.0)
+    charging = model.var(binary=True)
+    power = model.var(0.0, 3.68)
+    model.row({power: 1.0, charging: -3.68}, hi=0.0)
+    calendar = model.solve({power: -1.0})
+    assert calendar[charging] == pytest.approx(1.0)
+    model.bound(charging, 1.0, 1.0)
+    model.relax_fixed_integers()
+
+    # Round-off in the February EV's protected energy implied another 1.7e-8 kW.
+    model.row({power: 1.0}, lo=3.68 + 1.7e-8)
+    for sign in (-1.0, 1.0):
+        endpoint = model.solve({power: sign})
+        assert model.verify(endpoint)
+        assert endpoint[power] == pytest.approx(3.68, abs=1e-7)
+
+    model.row({power: 1.0}, lo=3.6802)
+    with pytest.raises(ReservationInfeasible):
+        model.solve({power: 1.0})
+
+
 def test_joint_ev_storage_preserves_integer_calendar_and_power_range(monkeypatch):
     charge = PowerMode("CHARGE_STATIONARY", 1, 0.0, 3.0, 3.0)
     discharge = PowerMode("DISCHARGE_STATIONARY", -1, 0.0, 3.0, 3.0)
