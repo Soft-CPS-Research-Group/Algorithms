@@ -22,6 +22,9 @@ from .reservation_inputs import SiteInputs, read_site_inputs
 from .reservation_solver import LinearModel, ReservationInfeasible, ReservationUnavailable
 
 
+_EV_PACING_MARGIN_SECONDS = 45 * 60
+
+
 def _mode_index(name):
     for profile in ACTION_PROFILES.values():
         modes = profile["modes"]
@@ -646,6 +649,50 @@ class SiteReservation:
             groups.append((cohort, fair))
         return groups
 
+    def _reserve_shared_charge(self, first, later):
+        """Protect the earlier EV's last small charge against proportional clipping."""
+        early, late = self.units[first], self.units[later]
+        if (not self.rolling_service_reserve or self.charging_rule_decisions
+                or not early.battery or not late.battery
+                or early.deadline_seconds > _EV_PACING_MARGIN_SECONDS):
+            return
+        keys = (first, later)
+        columns = [self.controls.get((key, 0, "CHARGE_EV")) for key in keys]
+        if None in columns:
+            return
+        modes = [self.modes[key]["CHARGE_EV"] for key in keys]
+        if any(m.min_kw <= 0 or m.forced_fraction is not None for m in modes):
+            return
+        # The later EV must be short even if it charged at full power until
+        # departure. Never trade away an achievable second departure.
+        last_packet = modes[0].min_kw * early.battery.charge_efficiency * self.dt / 3600
+        peak_kw = max(modes[1].rating_kw, modes[1].current_max_kw)
+        best_case = peak_kw * late.battery.charge_efficiency * late.deadline_seconds / 3600
+        if self.ledger[first] > last_packet or self.ledger[later] <= best_case:
+            return
+        shared = [
+            limit.current_kw for limit in self.limits
+            if limit.direction == "import" and limit.scope == "phase"
+            and all(limit.coefficients.get(key) == 1.0 for key in keys)
+        ]
+        if not shared:
+            return
+        # Equal relative margins maximise the common reduction both can
+        # survive. Keep these bounds only if all other commitments still fit.
+        ratio = min(shared) / sum(m.min_kw for m in modes)
+        bounds = [self.model.bounds[col] for col in columns]
+        if ratio <= 1 or any(ratio * m.min_kw > hi for m, (_, hi) in zip(modes, bounds)):
+            return
+        for col, mode, (lo, hi) in zip(columns, modes, bounds):
+            self.model.bound(col, max(lo, ratio * mode.min_kw), hi)
+        try:
+            self.model.solve()
+        except ReservationInfeasible:
+            for col, old in zip(columns, bounds):
+                self.model.bound(col, *old)
+        else:
+            self.notes += (f"{first}:{later}:shared_phase_charge_reserve",)
+
     def _maximise_levels(self, fractions, groups):
         for col in fractions.values():
             self.model.bound(col, 1.0, 1.0)
@@ -668,6 +715,10 @@ class SiteReservation:
                     level = round(level)
                 result[key] = level
                 self.model.bound(col, level, level)
+                if (fractions is self.coverage and level >= 1.0 - 1e-8
+                        and len(fractions) == 2 and len(result) == 1):
+                    later, = fractions.keys() - {key}
+                    self._reserve_shared_charge(key, later)
                 continue
             x = self.model.solve({fair: -1.0})
             self.model.bound(fair, max(0.0, x[fair] - 1e-9), 1.0)
@@ -726,7 +777,7 @@ class SiteReservation:
         # already constrain this optimum; never force an unverified setpoint.
         for key, col in paced.items():
             unit = self.units[key]
-            slack = max(self.dt, unit.deadline_seconds - max(2700.0, self.departure_margin))
+            slack = max(self.dt, unit.deadline_seconds - max(_EV_PACING_MARGIN_SECONDS, self.departure_margin))
             at = min(self.next_hour, self.edges[-1], slack)
             # Deadline priorities already protect the contractual SOC floor. Pace
             # the connected EV toward its announced setpoint while it is below

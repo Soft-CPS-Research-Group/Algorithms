@@ -1073,3 +1073,55 @@ def test_announced_ev_soc_paces_charge_after_contractual_floors_are_fixed():
     assert site.protected == {"car": 1.0, "other": 1.0}
     assert site.ledger["car"] == pytest.approx(4.0)
     assert site.rolling_reserve["car"]["target_kwh"] == pytest.approx(20 + 6.5 * 3600 / 4500)
+
+
+def _shared_chargers(*, gap=0.27563, second_gap=7.32905, deadline=2700,
+                     phase=3.54862, site_limit=4.0, shared=True, reverse=False,
+                     rolling=True, other_min=1.38):
+    charger = PowerMode("CHARGE_EV", 1, 1.38, 3.68, 3.68)
+    a = Equipment("early", (IDLE, charger), Battery(95, 39, 0.9308), deadline, 39 + gap)
+    b = Equipment("late", (IDLE, replace(charger, min_kw=other_min)),
+                  Battery(82, 55, 0.9308), 5400, 55 + second_gap)
+    members = {"early": 1.0, "late": 1.0}
+    limits = (
+        PowerLimit("site", members, "import", site_limit, constant=True, scope="site"),
+        PowerLimit("phase", members if shared else {"early": 1.0}, "import",
+                   phase, constant=True, scope="phase"),
+    )
+    return SiteReservation(SiteInputs((b, a) if reverse else (a, b), limits),
+                           rolling_service_reserve=rolling)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other_min", [1.38, 1.6])
+def test_shared_phase_final_charge_survives_small_passive_load_increase(reverse, other_min):
+    site = _shared_chargers(reverse=reverse, other_min=other_min)
+    assert site.protected["early"] == pytest.approx(1.0)
+    assert 0 < site.protected["late"] < 1
+    for key in ("early", "late"):
+        assert site.admissible_modes(key) == ("CHARGE_EV",)
+        site.select_mode(key, "CHARGE_EV")
+    total = 3.54862
+    for key, floor in (("early", 1.38), ("late", other_min)):
+        lo, hi = site.fraction_bounds(key)
+        assert lo * 3.68 == pytest.approx(total * floor / (1.38 + other_min))
+        assert hi == pytest.approx(lo)
+        assert lo * 3.68 * (total - 0.024) / total > floor
+        site.select_fraction(key, lo)
+    assert site.diagnostics["verified"]
+
+
+@pytest.mark.parametrize("change", [
+    {"rolling": False}, {"shared": False}, {"gap": 0.5}, {"gap": 0},
+    {"second_gap": 5.0}, {"deadline": 3600}, {"deadline": 5400},
+    {"phase": 2.75}, {"site_limit": 2.7},
+])
+def test_shared_reserve_respects_service_and_electrical_constraints(change):
+    site = _shared_chargers(**change)
+    assert not any("shared_phase_charge_reserve" in note for note in site.notes)
+    assert site.diagnostics["verified"]
+    if "site_limit" in change:
+        # A tighter site constraint invalidates the tentative simultaneous
+        # charge. Restore both bounds so the original schedule remains legal.
+        assert site.protected["early"] == pytest.approx(1.0)
+        assert site.protected["late"] > 0
