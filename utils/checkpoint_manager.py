@@ -1,6 +1,7 @@
 """Versioned, transactional checkpoint publication around agent-owned serializers."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -106,13 +107,21 @@ class CheckpointManager:
             index["latest"] = identity
             atomic_json(index_path, index)
             self.latest_entry = entry
-            # Legacy file readers retain a relative alias; the index is authoritative.
+            # Keep the legacy filename usable on workers that only allow regular files.
             target = published / relative
             if target.is_file():
                 alias = root / target.name
                 temporary_alias = root / f".{target.name}.{uuid.uuid4().hex}.link"
-                temporary_alias.symlink_to(target.relative_to(root))
-                temporary_alias.replace(alias)
+                try:
+                    try:
+                        temporary_alias.symlink_to(target.relative_to(root))
+                    except OSError as error:
+                        if error.errno not in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.ENOSYS):
+                            raise
+                        shutil.copy2(target, temporary_alias)
+                    temporary_alias.replace(alias)
+                finally:
+                    temporary_alias.unlink(missing_ok=True)
             if self.log_to_mlflow and mlflow.active_run():
                 mlflow.log_artifacts(str(published), artifact_path=f"checkpoints/{identity}")
                 mlflow.log_artifact(str(index_path), artifact_path="checkpoints")
