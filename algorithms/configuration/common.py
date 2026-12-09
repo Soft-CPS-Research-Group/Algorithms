@@ -460,6 +460,11 @@ class CommunityMarketConfig(BaseModel):
 class SimulatorConfig(BaseModel):
     dataset_name: str
     dataset_path: str
+    dataset_paths: Optional[List[str]] = Field(
+        default=None,
+        description="Additional registered dataset paths to stage on remote workers. "
+        "Each episode still selects its scenario through its own dataset_path.",
+    )
     data_contract_path: Optional[str] = None
     building_ids: Optional[List[str]] = None
     electrical_service_overrides_path: Optional[str] = None
