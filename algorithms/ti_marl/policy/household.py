@@ -90,21 +90,31 @@ class HouseholdActor(JointActor):
     def _contexts(self, snapshot):
         contexts = JointActor._contexts(self, snapshot)
         curves = {}
+        partial_ev_curves = {}
         for curve in snapshot.outlooks:
             values, quality = policy_forecast_series(curve)
-            if all(min(channel) > 0 for channel in quality):
+            valid = np.all(np.asarray(quality) > 0, axis=0)
+            if not valid.size:
+                continue
+            if valid.all():
                 curves[curve.site] = np.asarray(values)
+            elif self.use_partial_ev_outlook and valid[0]:
+                # The last issued tariff may expire after the EV's departure.
+                # Keep only consecutive, admitted samples from this decision.
+                stop = np.flatnonzero(~valid)[0]
+                partial_ev_curves[curve.site] = np.asarray(values)[:, :stop]
         self.household_inputs = {}
         for site in snapshot.agent_ids:
             obs = _parts_by_sensor(snapshot, site)
             groups = snapshot.groups_for(site)
-            curve = curves.get(site)
+            household_curve = curves.get(site)
+            ev_curve = partial_ev_curves.get(site, household_curve)
             outstanding = []
             for g in groups:
                 reading = obs.get(g.module_id, {})
                 if g.group_type == "ev_session":
                     x = car_features(
-                        g, reading, curve, self.step_seconds,
+                        g, reading, ev_curve, self.step_seconds,
                         use_partial_outlook=self.use_partial_ev_outlook,
                     )
                     if x is not None:
@@ -112,6 +122,7 @@ class HouseholdActor(JointActor):
             by_port = dict(outstanding)
             for g in groups:
                 z = obs.get(g.module_id, {})
+                curve = ev_curve if g.group_id in by_port else household_curve
                 inputs = None
                 if curve is not None:
                     duration = min(24, curve.shape[1])
