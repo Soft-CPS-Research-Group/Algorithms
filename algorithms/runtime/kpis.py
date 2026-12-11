@@ -187,21 +187,25 @@ def write_scorecard(context, wrapper):
                     )
         if export.get("include_district_import_peak"):
             manifest_path = candidates[0].with_suffix(".manifest.json")
-            sources.append({
-                "path": manifest_path.relative_to(paths["job_dir"]).as_posix(),
-                "sha256": file_digest(manifest_path),
-            })
+            sources.append(
+                {
+                    "path": manifest_path.relative_to(paths["job_dir"]).as_posix(),
+                    "sha256": file_digest(manifest_path),
+                }
+            )
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            records.append({
-                "name": "district_metered_import_peak_kw",
-                "entity": "District",
-                "level": "community",
-                "value": _district_import_peak(wrapper, manifest),
-                "valid": True,
-                "missing_reason": None,
-                "unit": "kW",
-                "unit_source": "native_community_meter",
-            })
+            records.append(
+                {
+                    "name": "district_metered_import_peak_kw",
+                    "entity": "District",
+                    "level": "community",
+                    "value": _district_import_peak(wrapper, manifest),
+                    "valid": True,
+                    "missing_reason": None,
+                    "unit": "kW",
+                    "unit_source": "native_community_meter",
+                }
+            )
     result = {
         "schema_version": "algorithms.kpis.v1",
         "eligible_for_scorecard": reason is None,

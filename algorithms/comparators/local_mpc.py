@@ -219,7 +219,9 @@ class SiteMPC(MILPPolicy):
             reason = row.get("reason")
             status = solver.get("status")
             if status is None:
-                status = "no_active_controls" if reason == "no active controls" else "neutral_request"
+                status = (
+                    "no_active_controls" if reason == "no active controls" else "neutral_request"
+                )
             self.decision_counts[status] += 1
             if row.get("failed") or (solver and not solver.get("has_solution")):
                 self.failed_solves += 1
@@ -447,7 +449,9 @@ class SiteMPC(MILPPolicy):
         """Use the latest settled load when a single mandatory start is near its phase limit."""
         if running or len(problem.electrical_services) != 1:
             return problem
-        ready = [c for c in problem.deferrable_cycles if c.must_run and c.earliest_start_time_step == 0]
+        ready = [
+            c for c in problem.deferrable_cycles if c.must_run and c.earliest_start_time_step == 0
+        ]
         if len(ready) != 1:
             return problem
         observed = self.live.read("building", self.site, "non_shiftable_load")
@@ -455,16 +459,18 @@ class SiteMPC(MILPPolicy):
         if observed is None or observed < 0 or len(profile) > problem.horizon:
             return problem
         lo, hi = _net_energy_bounds(problem.electrical_services[0], 0, problem.timestep_hours)
-        prior = problem.base_net_load_kwh[0, :len(profile)] + profile
+        prior = problem.base_net_load_kwh[0, : len(profile)] + profile
         candidate = observed + profile
         if np.max(prior) <= hi or np.max(candidate) > hi or np.min(candidate) < lo:
             return problem
         base = problem.base_net_load_kwh.copy()
-        base[0, :len(profile)] = observed
+        base[0, : len(profile)] = observed
         # The persistence check applies to a start now. A later start must
         # pass its own check against the measurements then available.
-        cycles = tuple(replace(c, latest_start_time_step=0) if c is ready[0] else c
-                       for c in problem.deferrable_cycles)
+        cycles = tuple(
+            replace(c, latest_start_time_step=0) if c is ready[0] else c
+            for c in problem.deferrable_cycles
+        )
         return replace(problem, base_net_load_kwh=base, deferrable_cycles=cycles)
 
     def _build_problem(
@@ -690,8 +696,11 @@ class SiteMPC(MILPPolicy):
             read_data=reader,
             physics=self.settings.physics,
         ).problem
-        if (stage.use_recent_load_for_programmes and live.settled_meters
-                and not (charger or pv_active or problem.stationary_storage)):
+        if (
+            stage.use_recent_load_for_programmes
+            and live.settled_meters
+            and not (charger or pv_active or problem.stationary_storage)
+        ):
             problem = self._programme_only_nowcast(problem, running)
         self._started = running  # Reconciled from measured execution, including after faults.
 
@@ -771,7 +780,10 @@ class SiteMPC(MILPPolicy):
             error_load, error_pv = (max(float(x), stage.forecast_error_kw or 0.0) for x in margin)
             if not pv_active:
                 error_pv = 0.0
-            load = np.asarray(passive_frame["non_shiftable_load"], dtype=float) / problem.timestep_hours
+            load = (
+                np.asarray(passive_frame["non_shiftable_load"], dtype=float)
+                / problem.timestep_hours
+            )
             pv = np.asarray(passive_frame["solar_generation"], dtype=float) / problem.timestep_hours
             import_reserve = error_load + np.minimum(pv, error_pv)
             export_reserve = error_pv + np.minimum(load, error_load)
@@ -799,13 +811,15 @@ class SiteMPC(MILPPolicy):
                     latest = max(s.end_time_step for s in sessions)
                     floors = service_protection["ev_service_floor_kwh"]
                     service_protection["ev_service_floor_weights"] = {
-                        s.session_id: 6.0 for s in sessions
+                        s.session_id: 6.0
+                        for s in sessions
                         if s.session_id in floors and s.end_time_step < latest
                     }
                     for session in sessions:
                         if session.session_id in service_protection["ev_service_floor_weights"]:
                             floors[session.session_id] = min(
-                                session.required_final_energy_kwh, floors[session.session_id] + 0.25,
+                                session.required_final_energy_kwh,
+                                floors[session.session_id] + 0.25,
                             )
             service_protection["programme_deadline_buffer_steps"] = 2
         return replace(
@@ -937,7 +951,9 @@ class LocalMPC(BaseAgent):
         if self.settings.mpc_operating_profile_path:
             root = _dataset_root(self.forecast.schema_path, self.forecast.schema)
             origin = calendar_origin(self.forecast.schema, root)
-            self.operating_profiles = OperatingProfiles(self.settings.mpc_operating_profile_path, origin)
+            self.operating_profiles = OperatingProfiles(
+                self.settings.mpc_operating_profile_path, origin
+            )
         self.order: tuple[str, ...] = ()
         self.tables: dict[str, Any] = {}
         self.indices: EntityIndices = {}
@@ -1124,13 +1140,19 @@ class LocalMPC(BaseAgent):
 
     def on_episode_end(self, *, episode: int, training: bool) -> None:
         if self.settings.decision_log == "summary" and self.log_dir is not None and not training:
-            atomic_json(self.log_dir / "mpc-decision-summary.json", {
-                "episode": episode,
-                "sites": {
-                    name: {"outcomes": dict(unit.decision_counts), "failed_solves": unit.failed_solves}
-                    for name, unit in self.sites.items()
+            atomic_json(
+                self.log_dir / "mpc-decision-summary.json",
+                {
+                    "episode": episode,
+                    "sites": {
+                        name: {
+                            "outcomes": dict(unit.decision_counts),
+                            "failed_solves": unit.failed_solves,
+                        }
+                        for name, unit in self.sites.items()
+                    },
                 },
-            })
+            )
 
     def predict(
         self,

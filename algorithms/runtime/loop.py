@@ -443,7 +443,9 @@ def run_episodes(
                         audit_record["sites"].get(site, {})
                         if audit
                         else {
-                            "applied_electrical": read_applied_meter(annual_meters[site], annual_step_seconds)
+                            "applied_electrical": read_applied_meter(
+                                annual_meters[site], annual_step_seconds
+                            )
                         }
                     )
                     replay.observe(time_step, self.env.time_step, check)
