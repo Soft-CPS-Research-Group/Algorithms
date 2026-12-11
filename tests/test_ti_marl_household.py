@@ -207,7 +207,8 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
-    actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True)
+    actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True,
+                            observe_programme_start_solar=True, stationary_export_solar_gain=0.1)
     ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session",
                          max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     battery = SimpleNamespace(module_id="battery", group_id="A:battery", group_type="stationary_storage",
@@ -216,9 +217,14 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
                connected_ev_soc=0.7, connected_ev_battery_capacity_kwh=20, charger_efficiency_ratio=1)
     readings = [SimpleNamespace(valid=True, values=(value,), sensor_id="port", observation_id=name)
                 for name, value in car.items()]
+    for name, value in (("pv_power_kw", 5.0), ("non_shiftable_load_power_kw", 1.0)):
+        readings.append(SimpleNamespace(valid=True, values=(value,), sensor_id="self",
+                                        observation_id=name, owner_agent_id="A", unit="kW",
+                                        policy_input=True))
     state = SimpleNamespace(agent_ids=("A",), parts_for=lambda site: readings,
-                            groups_for=lambda site: (ev, battery))
-    values = np.array([[0.2, 0.1, 900, -900], [1, 1, 900, -900], [0, 0, 900, -900]])
+                            groups_for=lambda site: (ev, battery),
+                            electrical_declarations={"A": {"grid_export": {"max": 4.15, "unit": "kW"}}})
+    values = np.array([[0.2, 0.1, 900, -900], [1, 1, 900, -900], [5, 5, 900, -900]])
 
     def evaluate(mask):
         state.outlooks = (SiteOutlook("A", values, np.ones_like(values), policy_values=values,
@@ -229,12 +235,15 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
     state.outlooks = (SiteOutlook("A", values[:, :2], np.ones((3, 2))),)
     HouseholdActor._contexts(actor, state)
     short = actor.household_inputs[ev.group_id]
+    assert short[3] == 0
+    assert actor.household_inputs[battery.group_id][3] == pytest.approx(0.1)
     mask = np.ones_like(values)
     mask[missing_channel, 2] = 0
     result = evaluate(mask)
     assert result[ev.group_id] == short
     assert short[0][1] == 2  # announced departure, even with only two quarter hours published
     assert result[battery.group_id][1] is None
+    assert result[battery.group_id][3] == 0
     actor.use_partial_ev_outlook = False
     assert evaluate(mask)[ev.group_id][:2] == (None, None)
     actor.use_partial_ev_outlook = True
