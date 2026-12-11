@@ -86,6 +86,20 @@ def _kpi_rows(path):
             yield from reader
 
 
+def _district_import_peak(wrapper, manifest):
+    """Measure community import over completed transitions, in kW."""
+    completed = manifest["completed_intervals"]
+    seconds = manifest["seconds_per_time_step"]
+    env = wrapper.env.unwrapped
+    grid_kwh = env.net_electricity_consumption
+    if not 0 < completed <= len(grid_kwh) or seconds <= 0 or seconds != env.seconds_per_time_step:
+        raise ValueError("The KPI manifest differs from the native community meter")
+    measured = grid_kwh[:completed]
+    if not all(math.isfinite(value) for value in measured):
+        raise ValueError("The native community meter is incomplete")
+    return max(0.0, float(max(measured))) * 3600.0 / seconds
+
+
 def write_scorecard(context, wrapper):
     paths = context.paths
     export = context.config["simulator"]["export"]
@@ -171,6 +185,23 @@ def write_scorecard(context, wrapper):
                             "unit_source": "simulator_metric_suffix" if unit else "undeclared",
                         }
                     )
+        if export.get("include_district_import_peak"):
+            manifest_path = candidates[0].with_suffix(".manifest.json")
+            sources.append({
+                "path": manifest_path.relative_to(paths["job_dir"]).as_posix(),
+                "sha256": file_digest(manifest_path),
+            })
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            records.append({
+                "name": "district_metered_import_peak_kw",
+                "entity": "District",
+                "level": "community",
+                "value": _district_import_peak(wrapper, manifest),
+                "valid": True,
+                "missing_reason": None,
+                "unit": "kW",
+                "unit_source": "native_community_meter",
+            })
     result = {
         "schema_version": "algorithms.kpis.v1",
         "eligible_for_scorecard": reason is None,

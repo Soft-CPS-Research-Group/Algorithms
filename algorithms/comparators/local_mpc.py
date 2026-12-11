@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -29,6 +31,8 @@ from algorithms.comparators.mpc_inventory import (
     site_schema,
     unavailable_devices,
 )
+from algorithms.comparators.mpc_operating_profile import OperatingProfiles
+from algorithms.comparators.nominal_forecasts import build_nominal_mpc_archive
 from algorithms.comparators.observed_view import announced_runtime_status
 from algorithms.configuration.comparators import LocalMPCSettings
 from algorithms.oracles.citylearn_contract import UnsupportedEquipmentModel
@@ -38,6 +42,7 @@ from algorithms.oracles.citylearn_total_energy import (
     _phase,
     build_citylearn_total_energy_problem,
 )
+from algorithms.oracles.programme_admission import _net_energy_bounds
 from algorithms.oracles.rolling_energy import BoundedDatasetForecast
 from algorithms.oracles.total_energy_milp import (
     DeferrableCycle,
@@ -45,6 +50,7 @@ from algorithms.oracles.total_energy_milp import (
     StorageAsset,
     TotalEnergyProblem,
 )
+from algorithms.runtime.atomic import atomic_json
 from algorithms.ti_marl.runtime.forecasts import IssuedForecastArchive
 from algorithms.ti_marl.runtime.issued_forecasts import JoinedForecast
 
@@ -67,9 +73,13 @@ class SiteMPC(MILPPolicy):
         site_forecast: Callable[[str, int], dict[str, Any] | None],
         forecast: BoundedDatasetForecast,
         boundary: ForecastBoundary,
+        operating_profiles: OperatingProfiles | None = None,
     ) -> None:
         self.site, self.forecast, self.boundary = site, forecast, boundary
         self.local_settings, self.site_forecast = settings, site_forecast
+        self.operating_profiles = operating_profiles
+        self.decision_counts: Counter[str] = Counter()
+        self.failed_solves = 0
         super().__init__(
             {
                 **config,
@@ -83,6 +93,7 @@ class SiteMPC(MILPPolicy):
                 },
             }
         )
+        self.options = replace(self.options, warm_start_economic=settings.warm_start_economic)
         if self.forecast.timestep_hours != 0.25:
             raise ValueError("The thesis LocalMPC requires 15-minute CityLearn intervals")
 
@@ -203,6 +214,16 @@ class SiteMPC(MILPPolicy):
             return self._neutral(str(exc))
 
     def _record(self, row: dict[str, Any]) -> None:
+        if self.local_settings.decision_log == "summary":
+            solver = row.get("solver") or {}
+            reason = row.get("reason")
+            status = solver.get("status")
+            if status is None:
+                status = "no_active_controls" if reason == "no active controls" else "neutral_request"
+            self.decision_counts[status] += 1
+            if row.get("failed") or (solver and not solver.get("has_solution")):
+                self.failed_solves += 1
+            return
         super()._record(
             {
                 **row,
@@ -316,12 +337,16 @@ class SiteMPC(MILPPolicy):
         schedule = self._source(root, declaration["flexibility_schedule_file"])
         settled_meters = getattr(getattr(self, "live", None), "settled_meters", False)
         step_hours = 0.25
+        duration = read("cycle_duration_steps")
+        remaining = int(read("remaining_duration_steps")) if is_running else 0
         if settled_meters and is_running:
-            latest = round(read("hours_until_latest_start") / step_hours)
+            # Running rows report zero time to latest start, even for an early
+            # start. Recover the actual start from the announced running tail.
+            started = now - (duration - remaining)
             deadline = round(read("hours_until_deadline") / step_hours)
             match = schedule.loc[
-                (schedule.earliest_start_time_step <= now)
-                & ((schedule.latest_start_time_step - now).clip(lower=0) == latest)
+                (schedule.earliest_start_time_step <= started)
+                & (schedule.latest_start_time_step >= started)
                 & ((schedule.deadline_time_step - now).clip(lower=0) == deadline)
             ]
         else:
@@ -333,10 +358,18 @@ class SiteMPC(MILPPolicy):
                 last = int(read("latest_start_time_step"))
             if not is_running and (first > now or last < now):
                 return empty
-            match = schedule.loc[
-                (schedule.earliest_start_time_step == first)
-                & (schedule.latest_start_time_step == last)
-            ]
+            same_start = schedule.earliest_start_time_step == first
+            if settled_meters:
+                deadline = now + round(read("hours_until_deadline") / step_hours)
+                # The public window ends at the last feasible start in this
+                # episode. Its catalogue entry can have a later start limit.
+                match = schedule.loc[
+                    same_start
+                    & (schedule.deadline_time_step == deadline)
+                    & (schedule.latest_start_time_step >= last)
+                ]
+            else:
+                match = schedule.loc[same_start & (schedule.latest_start_time_step == last)]
         trace = getattr(self, "serving_evidence", None)
         if trace is not None:
             key = declaration["flexibility_schedule_file"]
@@ -357,12 +390,11 @@ class SiteMPC(MILPPolicy):
         if len(match_profile) != 1:
             raise SiteUnavailable(f"missing declared load profile for {aid}")
         profile = _parse_profile(match_profile.iloc[0].load_profile)
-        if len(profile) != read("cycle_duration_steps") or not math.isclose(
+        if len(profile) != duration or not math.isclose(
             sum(profile), read("cycle_energy_kwh"), rel_tol=1e-5, abs_tol=1e-5
         ):
             raise SiteUnavailable(f"observed cycle differs from the declared model for {aid}")
         if is_running:
-            remaining = int(read("remaining_duration_steps"))
             tail = profile[-remaining:] if 0 < remaining <= len(profile) else ()
             energy_now = (
                 read("current_step_power_kw") * step_hours
@@ -410,6 +442,30 @@ class SiteMPC(MILPPolicy):
             ],
             columns=columns,
         )
+
+    def _programme_only_nowcast(self, problem, running):
+        """Use the latest settled load when a single mandatory start is near its phase limit."""
+        if running or len(problem.electrical_services) != 1:
+            return problem
+        ready = [c for c in problem.deferrable_cycles if c.must_run and c.earliest_start_time_step == 0]
+        if len(ready) != 1:
+            return problem
+        observed = self.live.read("building", self.site, "non_shiftable_load")
+        profile = np.asarray(ready[0].load_profile_kwh)
+        if observed is None or observed < 0 or len(profile) > problem.horizon:
+            return problem
+        lo, hi = _net_energy_bounds(problem.electrical_services[0], 0, problem.timestep_hours)
+        prior = problem.base_net_load_kwh[0, :len(profile)] + profile
+        candidate = observed + profile
+        if np.max(prior) <= hi or np.max(candidate) > hi or np.min(candidate) < lo:
+            return problem
+        base = problem.base_net_load_kwh.copy()
+        base[0, :len(profile)] = observed
+        # The persistence check applies to a start now. A later start must
+        # pass its own check against the measurements then available.
+        cycles = tuple(replace(c, latest_start_time_step=0) if c is ready[0] else c
+                       for c in problem.deferrable_cycles)
+        return replace(problem, base_net_load_kwh=base, deferrable_cycles=cycles)
 
     def _build_problem(
         self, now: int, end: int, observations: ObservationRows
@@ -590,9 +646,9 @@ class SiteMPC(MILPPolicy):
                         )
                     until = meter("connected_ev_departure_time_step")
                     if until < 0:
-                        raise SiteUnavailable(
-                            f"Cannot identify the announced EV and departure on {identifier}"
-                        )
+                        # A connected vehicle can have a departure outside the visible
+                        # schedule. Keep this port idle and optimise the other assets.
+                        return data
                     remaining_steps = int(math.ceil(until))
                     final = min(size - 1, remaining_steps - 1)
                     final = max(0, final)
@@ -634,6 +690,9 @@ class SiteMPC(MILPPolicy):
             read_data=reader,
             physics=self.settings.physics,
         ).problem
+        if (stage.use_recent_load_for_programmes and live.settled_meters
+                and not (charger or pv_active or problem.stationary_storage)):
+            problem = self._programme_only_nowcast(problem, running)
         self._started = running  # Reconciled from measured execution, including after faults.
 
         # SoftCPS available_* already incorporates latent SOC and grid headroom.
@@ -686,27 +745,69 @@ class SiteMPC(MILPPolicy):
                     ),
                 )
             )
-        # A separate nonnegative envelope for each primitive matches the
-        # reservation constructor. In darkness PV cannot fall below zero.
-        margin = forecast.get("calibration_error_kw")
-        if margin is None:
-            if stage.forecast_error_kw is None:
-                raise ValueError("LocalMPC needs frozen preparation errors for load and PV")
-            margin = (stage.forecast_error_kw, stage.forecast_error_kw)
         if passive_frame is None:
             raise RuntimeError("The site problem did not request its passive load")
-        error_load, error_pv = (max(float(x), stage.forecast_error_kw or 0.0) for x in margin)
-        if not pv_active:
-            error_pv = 0.0
-        load = np.asarray(passive_frame["non_shiftable_load"], dtype=float) / problem.timestep_hours
-        pv = np.asarray(passive_frame["solar_generation"], dtype=float) / problem.timestep_hours
-        import_reserve = error_load + np.minimum(pv, error_pv)
-        export_reserve = error_pv + np.minimum(load, error_load)
-        if live.settled_meters:
-            self.current_pv_bounds_kw = (max(0.0, pv[0] - error_pv), pv[0] + error_pv)
+        profiles = self.operating_profiles
+        operating_limits = {}
+        if profiles is not None:
+            import_reserve, export_reserve, budget = profiles.curves(self.site, now, size)
+            operating_limits = {
+                "reserve_slack_eur_per_kwh": profiles.reserve_penalty,
+                "protect_first_reserve": not live.settled_meters,
+                "import_budget_kw": tuple(budget),
+                "import_excess_eur_per_kwh": profiles.peak_penalty,
+                "import_excess_bands_kw": profiles.peak_bands,
+            }
+            if live.settled_meters:
+                # The calibrated residual refers to net load, not PV alone.
+                self.current_pv_bounds_kw = None
         else:
+            # The legacy profile reserves simultaneous primitive errors.
+            margin = forecast.get("calibration_error_kw")
+            if margin is None:
+                if stage.forecast_error_kw is None:
+                    raise ValueError("LocalMPC needs frozen preparation errors for load and PV")
+                margin = (stage.forecast_error_kw, stage.forecast_error_kw)
+            error_load, error_pv = (max(float(x), stage.forecast_error_kw or 0.0) for x in margin)
+            if not pv_active:
+                error_pv = 0.0
+            load = np.asarray(passive_frame["non_shiftable_load"], dtype=float) / problem.timestep_hours
+            pv = np.asarray(passive_frame["solar_generation"], dtype=float) / problem.timestep_hours
+            import_reserve = error_load + np.minimum(pv, error_pv)
+            export_reserve = error_pv + np.minimum(load, error_load)
+            if live.settled_meters:
+                self.current_pv_bounds_kw = (max(0.0, pv[0] - error_pv), pv[0] + error_pv)
+            if stage.reserve_slack_eur_per_kwh is not None:
+                operating_limits = {
+                    "reserve_slack_eur_per_kwh": stage.reserve_slack_eur_per_kwh,
+                    "protect_first_reserve": not live.settled_meters,
+                }
+        if not live.settled_meters:
             import_reserve[0] = 0.0
             export_reserve[0] = self.current_pv_bounds_kw[1] - self.current_pv_bounds_kw[0]
+        service_protection = {}
+        if stage.protect_service_deadlines:
+            if len(sessions) > 1:
+                # Value the accepted minimum when simultaneously connected EVs
+                # compete. Credit any charging still possible beyond the horizon.
+                service_protection["ev_service_floor_kwh"] = {
+                    s.session_id: s.required_final_energy_kwh - 0.05 * s.capacity_kwh
+                    for s in sessions
+                    if s.required_final_energy_kwh - 0.05 * s.capacity_kwh > s.minimum_energy_kwh
+                }
+                if stage.prioritize_earlier_ev_departures:
+                    latest = max(s.end_time_step for s in sessions)
+                    floors = service_protection["ev_service_floor_kwh"]
+                    service_protection["ev_service_floor_weights"] = {
+                        s.session_id: 6.0 for s in sessions
+                        if s.session_id in floors and s.end_time_step < latest
+                    }
+                    for session in sessions:
+                        if session.session_id in service_protection["ev_service_floor_weights"]:
+                            floors[session.session_id] = min(
+                                session.required_final_energy_kwh, floors[session.session_id] + 0.25,
+                            )
+            service_protection["programme_deadline_buffer_steps"] = 2
         return replace(
             problem,
             stationary_storage=storage,
@@ -719,7 +820,9 @@ class SiteMPC(MILPPolicy):
                 "source_end_time_step_exclusive": end,
                 "forecast": self._describe_forecast(),
                 "forecast_candidate": stage.forecast_candidate,
+                **service_protection,
             },
+            **operating_limits,
         )
 
 
@@ -802,11 +905,8 @@ class LocalMPC(BaseAgent):
         super().__init__()
         self.config = config
         self.settings = LocalMPCSettings.model_validate(config["algorithm"]["hyperparameters"])
-        self.archive = (
-            archive
-            if archive is not None
-            else IssuedForecastArchive(self.settings.issued_forecasts_path)
-        )
+        self._forecast_workspace = None
+        self.archive = archive if archive is not None else self._load_forecast_archive()
         self.calendar_origin: str | None = None
         self._issue_time: int | None = None
         self._calibration_cutoff: int | None = None
@@ -833,10 +933,31 @@ class LocalMPC(BaseAgent):
             self.settings,
             serving_lengths=serving_lengths,
         )
+        self.operating_profiles = None
+        if self.settings.mpc_operating_profile_path:
+            root = _dataset_root(self.forecast.schema_path, self.forecast.schema)
+            origin = calendar_origin(self.forecast.schema, root)
+            self.operating_profiles = OperatingProfiles(self.settings.mpc_operating_profile_path, origin)
         self.order: tuple[str, ...] = ()
         self.tables: dict[str, Any] = {}
         self.indices: EntityIndices = {}
         self.episode = 0
+
+    def _load_forecast_archive(self):
+        path = Path(self.settings.issued_forecasts_path)
+        if not path.name.endswith(".nominal-mpc-forecasts.json"):
+            return IssuedForecastArchive(path)
+
+        workspace = TemporaryDirectory(prefix="nominal-mpc-forecasts-")
+        try:
+            target = Path(workspace.name) / "mpc-issued.jsonl"
+            build_nominal_mpc_archive(path, target, self.settings.forecast_candidate)
+            archive = IssuedForecastArchive(target)
+        except BaseException:
+            workspace.cleanup()
+            raise
+        self._forecast_workspace = workspace
+        return archive
 
     def _site_forecast(self, site: str, now: int) -> dict[str, Any] | None:
         # A delivery lookup scans all site timelines. All decisions at this clock share it.
@@ -881,6 +1002,8 @@ class LocalMPC(BaseAgent):
         self, output_dir: str | Path, context: dict[str, Any] | None = None
     ) -> None:
         self.log_dir = Path(output_dir)
+        if self.settings.decision_log == "summary":
+            return
         for index, unit in enumerate(self.sites.values()):
             unit.prepare_training(self.log_dir / f"site-{index}")
 
@@ -910,6 +1033,10 @@ class LocalMPC(BaseAgent):
             for k, spec in tables.items()
         }
         sites = dict(self.sites)
+        if self.operating_profiles is not None:
+            missing = set(names) - self.operating_profiles.sites.keys()
+            if missing:
+                raise ValueError(f"Missing MPC operating profiles for {sorted(missing)}")
         for i, name in enumerate(names):
             if name in sites:
                 unit = copy(sites[name])
@@ -921,8 +1048,9 @@ class LocalMPC(BaseAgent):
                     self._site_forecast,
                     self.forecast,
                     self.boundary,
+                    self.operating_profiles,
                 )
-                if self.log_dir is not None:
+                if self.log_dir is not None and self.settings.decision_log == "full":
                     unit.prepare_training(self.log_dir / f"site-{len(sites)}")
             unit.attach_environment(
                 **{k: [v[i]] for k, v in kwargs.items()},
@@ -990,7 +1118,19 @@ class LocalMPC(BaseAgent):
         self._issued_records.clear()
         for unit in self.sites.values():
             unit.live = None
+            unit.decision_counts.clear()
+            unit.failed_solves = 0
             unit.on_episode_start(episode=episode, training=training)
+
+    def on_episode_end(self, *, episode: int, training: bool) -> None:
+        if self.settings.decision_log == "summary" and self.log_dir is not None and not training:
+            atomic_json(self.log_dir / "mpc-decision-summary.json", {
+                "episode": episode,
+                "sites": {
+                    name: {"outcomes": dict(unit.decision_counts), "failed_solves": unit.failed_solves}
+                    for name, unit in self.sites.items()
+                },
+            })
 
     def predict(
         self,

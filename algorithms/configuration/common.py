@@ -103,6 +103,7 @@ DEFAULT_PROGRESS_UPDATE_INTERVAL = 25
 
 class TrackingConfig(BaseModel):
     action_audit: Optional[ActionAuditConfig] = None
+    action_audit_step_export: Literal["full", "corrections", "summary"] = "full"
     metrics_enabled: bool = True
     mlflow_enabled: bool = Field(default=False, description="If false, skips MLflow tracking")
     tags: Dict[str, Any] = Field(
@@ -381,6 +382,7 @@ class SimulatorExportConfig(BaseModel):
     profile: Literal["final", "diagnostic"] = "final"
     mode: Literal["none", "during", "end"] = "none"
     export_kpis_on_episode_end: bool = True
+    include_district_import_peak: bool = False
     final_episode_only: bool = True
     kpis_final_episode_only: Optional[bool] = None
     timeseries_final_episode_only: Optional[bool] = None
@@ -393,6 +395,8 @@ class SimulatorExportConfig(BaseModel):
 
     @model_validator(mode="after")
     def resolve_export_policy(self):
+        if self.include_district_import_peak and not self.export_kpis_on_episode_end:
+            raise ValueError("The district import peak requires the final KPI export")
         # Historical false flags require an explicit diagnostic profile now.
         # None inherits the common flag instead of silently becoming False.
         for name in ("kpis_final_episode_only", "timeseries_final_episode_only"):

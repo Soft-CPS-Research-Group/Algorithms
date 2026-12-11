@@ -176,14 +176,14 @@ def test_only_first_interval_has_measured_device_limits(monkeypatch):
         milp.solve_total_energy_schedule(problem, options=SolveOptions())
 
 
-@pytest.mark.parametrize("settled_meters", [False, True])
-def test_running_appliance_is_restored_from_confirmed_tail(monkeypatch, settled_meters):
+@pytest.mark.parametrize(("settled_meters", "latest_start"), [(False, 10), (True, 10), (True, 12)])
+def test_running_appliance_is_restored_from_confirmed_tail(monkeypatch, settled_meters, latest_start):
     unit = SiteMPC.__new__(SiteMPC)
     unit.site = "A"
     observations = {
         "running": 1,
         "earliest_start_time_step": 8,
-        "latest_start_time_step": 10,
+        "latest_start_time_step": latest_start,
         "cycle_duration_steps": 3,
         "cycle_energy_kwh": 1.0,
         "remaining_duration_steps": 2,
@@ -196,7 +196,9 @@ def test_running_appliance_is_restored_from_confirmed_tail(monkeypatch, settled_
         observations.pop("latest_start_time_step")
         observations.pop("current_step_energy_kwh")
         observations.update(
-            hours_until_latest_start=0.0, hours_until_deadline=0.25, current_step_power_kw=2.0
+            hours_until_latest_start=0.0,
+            hours_until_deadline=(latest_start + 2 - 11) * 0.25,
+            current_step_power_kw=2.0,
         )
     monkeypatch.setattr(unit, "_value", lambda *args: observations[args[-1]])
     frames = {
@@ -204,8 +206,8 @@ def test_running_appliance_is_restored_from_confirmed_tail(monkeypatch, settled_
             [
                 dict(
                     earliest_start_time_step=8,
-                    latest_start_time_step=10,
-                    deadline_time_step=12,
+                    latest_start_time_step=latest_start,
+                    deadline_time_step=latest_start + 2,
                     cycle_id="week1",
                     profile_id="p",
                 )
@@ -229,6 +231,66 @@ def test_running_appliance_is_restored_from_confirmed_tail(monkeypatch, settled_
     observations["remaining_energy_kwh"] = 0.4
     with pytest.raises(SiteUnavailable, match="unconfirmed"):
         unit._request_frame(*inputs, {})
+
+
+def test_pending_appliance_uses_the_announced_terminal_start_limit(monkeypatch):
+    unit = SiteMPC.__new__(SiteMPC)
+    unit.site = "A"
+    unit.live = SimpleNamespace(settled_meters=True)
+    observations = {
+        "pending": 1,
+        "running": 0,
+        "can_start": 1,
+        "hours_until_latest_start": 1.0,
+        "start_window_width_hours": 1.0,
+        "hours_until_deadline": 9.5,
+        "cycle_duration_steps": 4,
+        "cycle_energy_kwh": 1.0,
+        "must_run": 1,
+    }
+    frames = {
+        "requests": pd.DataFrame(
+            [
+                dict(
+                    cycle_id="expected",
+                    profile_id="p",
+                    earliest_start_time_step=3928,
+                    latest_start_time_step=3963,
+                    deadline_time_step=3966,
+                ),
+                dict(
+                    cycle_id="other",
+                    profile_id="p",
+                    earliest_start_time_step=3928,
+                    latest_start_time_step=3964,
+                    deadline_time_step=3967,
+                ),
+            ]
+        ),
+        "profiles": pd.DataFrame([dict(profile_id="p", load_profile=[0.25] * 4)]),
+    }
+    monkeypatch.setattr(unit, "_value", lambda *args: observations[args[-1]])
+    monkeypatch.setattr(unit, "_source", lambda root, name: frames[name])
+    inputs = (
+        "d",
+        {"cycle_profiles_file": "profiles", "flexibility_schedule_file": "requests"},
+        {},
+        None,
+        3928,
+        None,
+        {},
+    )
+    request, = unit._request_frame(*inputs, end=3936).to_dict(orient="records")
+    assert request == {
+        "cycle_id": "expected",
+        "profile_id": "p",
+        "earliest_start_time_step": 0,
+        "latest_start_time_step": 4,
+        "must_run": True,
+    }
+    observations["hours_until_deadline"] = 10.0
+    with pytest.raises(SiteUnavailable, match="no unique model"):
+        unit._request_frame(*inputs, end=3936)
 
 
 def test_dynamic_attachment_fault_and_recovery(tmp_path, monkeypatch):
@@ -467,6 +529,14 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     assert (problem.settlement, problem.horizon) == ("individual", 96)
     assert problem.export_reserve_kw[1] == 0.5  # Only the load can vary with no PV installed.
     assert problem.electrical_services[0].total_import_kw == 9
+    original_settings = unit.local_settings
+    unit.local_settings = original_settings.model_copy(update={"reserve_slack_eur_per_kwh": 1.0})
+    elastic = unit._build_problem(0, 96, [[]])
+    unit.local_settings = original_settings
+    assert elastic.reserve_slack_eur_per_kwh == 1.0 and elastic.protect_first_reserve
+    assert elastic.electrical_services == problem.electrical_services
+    assert elastic.import_reserve_kw == problem.import_reserve_kw
+    assert elastic.export_reserve_kw == problem.export_reserve_kw
     assert problem.stationary_storage[0].first_charge_kw == 1
     (ev,) = problem.ev_sessions
     assert ev.end_time_step == 7 and ev.first_charge_kw == 2
@@ -509,12 +579,12 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     if demand_and_solar == "issued":
         # Export an issued-forecast decision, then remove access to the dataset
         # before replay. Both the current measurements and the forecast are needed.
-        from algorithms.export.references import begin_capture, set_capture_step
         from algorithms.export.bundle import export_tree
         from algorithms.export.consumer import BundleRuntime
         from algorithms.export.portable import decode
-        from algorithms.runtime.interaction import decide
+        from algorithms.export.references import begin_capture, set_capture_step
         from algorithms.registry import agent_spec
+        from algorithms.runtime.interaction import decide
 
         policy.agent_name = "LocalMPC"
         policy.capabilities = agent_spec(policy.agent_name).capabilities

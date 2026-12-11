@@ -46,13 +46,30 @@ class LocalMPCSettings(StrictModel):
     horizon_boundary: Literal["full_24h", "shorten_at_dataset_end"] = "full_24h"
     perfect_continuation_path: str | None = None
     forecast_error_kw: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    reserve_slack_eur_per_kwh: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    mpc_operating_profile_path: str | None = None
     time_limit_seconds: float = Field(gt=0, allow_inf_nan=False)
     mip_relative_gap: float = Field(ge=0, le=0.01, allow_inf_nan=False)
     terminal_storage_soc: float = Field(default=0.10, ge=0, le=0.99)
     solver_threads: Literal[1] = 1
+    decision_log: Literal["full", "summary"] = "full"
+    warm_start_economic: bool = False
+    protect_service_deadlines: bool = False
+    prioritize_earlier_ev_departures: bool = False
+    use_recent_load_for_programmes: bool = False
 
     @model_validator(mode="after")
     def check_continuation(self):
+        if self.prioritize_earlier_ev_departures and not self.protect_service_deadlines:
+            raise ValueError("EV departure priority requires service deadline protection")
+        if self.mpc_operating_profile_path and self.reserve_slack_eur_per_kwh is not None:
+            raise ValueError("The MPC operating profile already defines the reserve slack penalty")
+        if self.mpc_operating_profile_path and (
+            self.forecast_candidate != "previous_day"
+            or self.demand_and_solar != "issued"
+            or self.forecast_error_kw is not None
+        ):
+            raise ValueError("The MPC operating profile requires issued previous-day forecasts")
         if self.perfect_continuation_path and (
             self.demand_and_solar != "perfect" or self.horizon_boundary != "full_24h"
         ):

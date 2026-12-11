@@ -28,6 +28,45 @@ def test_requested_power_precedes_charger_minimum():
     assert measured["exceedance_kwh"] == pytest.approx(0.125)
 
 
+def test_compact_action_exports_preserve_counts_and_recovery_evidence(tmp_path, monkeypatch):
+    from algorithms.runtime import action_audit
+
+    monkeypatch.setattr(action_audit, "read_applied_meter", lambda *args: {"exceedance_kwh": 0.0})
+    monkeypatch.setattr(action_audit, "_corrections", lambda *args: "corrected")
+    summaries = {}
+    for mode in ("full", "corrections", "summary"):
+        job = tmp_path / mode
+        results = job / "results"
+        trace = results / "action-audit/evaluation-0.jsonl"
+        if mode == "summary":
+            trace.parent.mkdir(parents=True)
+            trace.write_text("stale\n")
+        controller = NS(config={"runtime": {"job_dir": str(job)}, "pipeline": [{"algorithm": "LocalMPC"}],
+                                "tracking": {"action_audit_step_export": mode}}, env=NS(seconds_per_time_step=900))
+        audit = action_audit.RequestedActionAudit(controller, NS(on_episode_start=lambda **kwargs: None), 0, True)
+        for step in (0, 1):
+            audit.live["site"] = (None, step, {}, ())
+            record = {"step": step, "period": "episode", "sites": {"site": {
+                "continuation": "admissible", "requested_exceedance_kwh": 0.125, "changed_by_controller": False,
+                "reconciliation": "not_applicable", "clipped_by_wrapper": False, "requested": {"ev": 0.5},
+            }}}
+            audit.after(record, {"entity_action_execution": {"time_step": step, "entries": []}} if step == 0 else {})
+        audit.finish()
+        summaries[mode] = json.loads(trace.with_suffix(".summary.json").read_text())
+        if mode == "summary":
+            assert not trace.exists()
+        else:
+            row, missing = (json.loads(line) for line in trace.read_text().splitlines())
+            assert row["execution_available"] is True
+            assert row["sites"]["site"]["correction"] == "corrected"
+            assert missing["execution_available"] is False
+            if mode == "corrections":
+                assert row == {"step": 0, "execution_available": True, "sites": {"site": {"correction": "corrected"}}}
+            else:
+                assert row["sites"]["site"]["requested"] == {"ev": 0.5}
+    assert summaries["full"] == summaries["corrections"] == summaries["summary"]
+
+
 def test_policy_identity_preserves_configuration_and_stage_order():
     def signal(multiplier):
         return FixedPriceSignalAgent({"algorithm": {"hyperparameters": {"multiplier": multiplier}}})
@@ -117,3 +156,31 @@ def test_weekly_scorecard_excludes_prefix_and_follow_up(tmp_path):
     from scripts.collect_remote_results import _community_cost_value, _runtime_kpi_matrix
 
     assert _community_cost_value(_runtime_kpi_matrix(data)) == 25.0
+
+
+def test_kpi_only_scorecard_measures_peak_over_completed_intervals(tmp_path):
+    results = tmp_path / "results"
+    results.mkdir()
+    native = results / "exported_kpis.csv"
+    native.write_text("KPI,District\ndistrict_cost_eur,1.5\n")
+    native.with_suffix(".manifest.json").write_text(json.dumps({
+        "completed_intervals": 3,
+        "seconds_per_time_step": 900,
+    }))
+    config = {"simulator": {"export": {
+        "mode": "none",
+        "include_business_as_usual": False,
+        "include_district_import_peak": True,
+    }}}
+    context = NS(paths={"results_dir": results, "simulation_data_dir": results, "job_dir": tmp_path},
+                 config=config)
+    env = NS(net_electricity_consumption=[-4.0, 0.5, 1.25, 30.0], seconds_per_time_step=900)
+    wrapper = NS(env=NS(unwrapped=env), evaluated_policy={"window": [0, 3]})
+
+    report = write_scorecard(context, wrapper)
+
+    assert {row["name"]: row["value"] for row in report["metrics"]} == {
+        "district_cost_eur": 1.5,
+        "district_metered_import_peak_kw": 5.0,
+    }
+    assert report["sources"][-1]["path"] == "results/exported_kpis.manifest.json"

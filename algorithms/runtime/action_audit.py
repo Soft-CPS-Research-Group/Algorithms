@@ -212,6 +212,18 @@ def _service_limits_at(building):
     return {**limits, "total": total_limits_at(building, limits.get("total", {}))}
 
 
+def capture_applied_meter(building):
+    """Keep the interval's ratings before dispatch can change them."""
+    limits = {}
+    if building.electrical_service_enabled:
+        source = _service_limits_at(building)
+        limits = {
+            "total": dict(source.get("total", {})),
+            "per_phase": {p: dict(row) for p, row in source.get("per_phase", {}).items()},
+        }
+    return building, building.time_step, limits, tuple(building._ops_service._current_phase_names())
+
+
 def measure_requested_exceedance(env, snapshot, building_names, action_names, actions):
     """Measure the submitted SoftCPS slots before the simulator advances."""
     by_name = {building.name: building for building in env.buildings}
@@ -276,6 +288,14 @@ def _applied_measurement(building, step, limits, seconds, phase_names):
             else "missing reconciled post-execution phase balances or applicable ratings"
         )
     return result
+
+
+def read_applied_meter(captured, seconds):
+    building, step, limits, phase_names = captured
+    try:
+        return _applied_measurement(building, step, limits, seconds, phase_names)
+    except ReservationUnavailable as exc:
+        return {"reason": str(exc), "exceedance_kwh": None}
 
 
 def _corrections(check, entries, building, step, seconds):
@@ -383,6 +403,9 @@ class RequestedActionAudit:
         )
         self.folder.mkdir(parents=True, exist_ok=True)
         self.path = self.folder / f"{stream}-{episode}.jsonl"
+        self.step_export = controller.config.get("tracking", {}).get("action_audit_step_export", "full")
+        if self.step_export == "summary":
+            self.path.unlink(missing_ok=True)
         self.first = True
 
     def _site(self, site, building, actions, limits):
@@ -493,20 +516,8 @@ class RequestedActionAudit:
         ):
             actions = dict(zip(names, map(float, request_row), strict=True))
             building = buildings[site]
-            # Preserve the interval's ratings even if a topology event changes them after dispatch.
-            limits = {}
-            if building.electrical_service_enabled:
-                source = _service_limits_at(building)
-                limits = {
-                    "total": dict(source.get("total", {})),
-                    "per_phase": {p: dict(row) for p, row in source.get("per_phase", {}).items()},
-                }
-            self.live[site] = (
-                building,
-                building.time_step,
-                limits,
-                tuple(building._ops_service._current_phase_names()),
-            )
+            self.live[site] = capture_applied_meter(building)
+            _, _, limits, _ = self.live[site]
             checked = self._site(site, building, actions, limits)
             declaration = (getattr(self.view.snapshot, "electrical_declarations", None) or {}).get(
                 site, {}
@@ -594,11 +605,8 @@ class RequestedActionAudit:
                     entries[site][key] = None if key in entries[site] else item
         record["execution_available"] = ledger is not None
         for site, check in record["sites"].items():
-            building, step, limits, phases = self.live[site]
-            try:
-                applied = _applied_measurement(building, step, limits, self.seconds, phases)
-            except ReservationUnavailable as exc:
-                applied = {"reason": str(exc), "exceedance_kwh": None}
+            building, step, _, _ = self.live[site]
+            applied = read_applied_meter(self.live[site], self.seconds)
             check["applied_electrical"] = applied
             check["applied_exceedance_kwh"] = (
                 None if check.get("contract_rating_issue") else applied["exceedance_kwh"]
@@ -630,6 +638,14 @@ class RequestedActionAudit:
             counts["reconciliation_" + check["reconciliation"]] += 1
             counts["clipped_by_wrapper"] += int(check["clipped_by_wrapper"])
         self.live.clear()
+        if self.step_export == "summary":
+            return
+        if self.step_export == "corrections":
+            record = {
+                "step": record["step"],
+                "execution_available": record["execution_available"],
+                "sites": {site: {"correction": check["correction"]} for site, check in record["sites"].items()},
+            }
         with self.path.open("w" if self.first else "a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
         self.first = False

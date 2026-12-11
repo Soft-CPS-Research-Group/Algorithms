@@ -1,10 +1,13 @@
-"""One continuous minimum-service MILP for each restricted Stage 4 site."""
+"""A minimum-service calculation over the full year for each restricted Stage 4 site."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
+from importlib.metadata import version
+from pathlib import Path
+from time import monotonic
 
 import numpy as np
 import pandas as pd
@@ -14,10 +17,18 @@ from algorithms.oracles.citylearn_total_energy import (
     _dataset_root,
     build_citylearn_total_energy_problem,
 )
+from algorithms.oracles.perfect_foresight_milp import SemanticSchedule
 from algorithms.oracles.rolling_energy import update_measured_problem
 from algorithms.oracles.total_energy_milp import solve_minimum_service_schedule
 from algorithms.runtime.annual_service_replay import AnnualServiceReplay
 from algorithms.runtime.atomic import atomic_json, file_hash
+
+_DAILY_SERVICE_BLOCK_STEPS = 96
+_SOLVE_FIELDS = (
+    "service_phase_status", "solver_message", "model_minimum_certified",
+    "minimum_service_shortfall_kwh", "service_shortfall_incumbent_kwh",
+    "service_lower_bound_kwh", "independent_service_blocks",
+)
 
 
 def _annual_inputs(policy):
@@ -172,8 +183,214 @@ def _site_replay(policy, site, problem, schedule, running):
     return converter
 
 
+def _independent_service_blocks(problem, block_steps=_DAILY_SERVICE_BLOCK_STEPS):
+    """Split only where no session, programme or stationary state crosses the cut."""
+    if problem.stationary_storage or problem.horizon <= block_steps:
+        return [(0, problem.horizon)]
+    crosses_cut = np.zeros(problem.horizon + 1, dtype=bool)
+    for session in problem.ev_sessions:
+        crosses_cut[session.start_time_step + 1 : session.end_time_step + 1] = True
+    for cycle in problem.deferrable_cycles:
+        end = cycle.latest_start_time_step + len(cycle.load_profile_kwh)
+        crosses_cut[cycle.earliest_start_time_step + 1 : end] = True
+    safe = np.flatnonzero(~crosses_cut)
+    proposed = np.arange(block_steps, problem.horizon, block_steps)
+    cuts = sorted({0, problem.horizon, *map(int, safe[np.searchsorted(safe, proposed)])})
+    return list(zip(cuts[:-1], cuts[1:]))
+
+
+def _service_block(problem, start, stop):
+    return replace(
+        problem,
+        price_eur_per_kwh=problem.price_eur_per_kwh[start:stop],
+        base_net_load_kwh=problem.base_net_load_kwh[:, start:stop],
+        ev_sessions=tuple(
+            replace(
+                session, start_time_step=session.start_time_step - start,
+                end_time_step=session.end_time_step - start,
+            )
+            for session in problem.ev_sessions if start <= session.start_time_step < stop
+        ),
+        deferrable_cycles=tuple(
+            replace(
+                cycle, earliest_start_time_step=cycle.earliest_start_time_step - start,
+                latest_start_time_step=cycle.latest_start_time_step - start,
+            )
+            for cycle in problem.deferrable_cycles if start <= cycle.earliest_start_time_step < stop
+        ),
+        electrical_services=tuple(
+            replace(service, available_grid_power_kw=service.available_grid_power_kw[start:stop])
+            for service in problem.electrical_services
+        ),
+        import_reserve_kw=problem.import_reserve_kw[start:stop],
+        export_reserve_kw=problem.export_reserve_kw[start:stop],
+        import_budget_kw=problem.import_budget_kw[start:stop],
+    )
+
+
+def _join_site_schedule(problem, plans):
+    series = {}
+    power = {}
+    for start, stop, schedule in plans:
+        for action in schedule.series:
+            key = action.building_id, action.action_name
+            if key not in series:
+                series[key] = action, np.zeros(problem.horizon)
+            series[key][1][start:stop] = action.values
+        for building, actions in schedule.metadata["action_power_limits_kw"].items():
+            for action, limits in actions.items():
+                combined = power.setdefault(building, {}).setdefault(action, {})
+                for name, value in limits.items():
+                    combined[name] = max(combined.get(name, 0.0), value)
+    return SemanticSchedule(
+        problem_id=problem.problem_id,
+        horizon=problem.horizon,
+        timestep_hours=problem.timestep_hours,
+        series=tuple(replace(action, values=tuple(values)) for action, values in series.values()),
+        metadata={
+            **problem.metadata,
+            "formulation": "minimum_site_service_milp",
+            "requires_citylearn_replay": True,
+            "action_power_limits_kw": power,
+        },
+    )
+
+
+def _solve_site_service(problem, options, record, *, block_steps=_DAILY_SERVICE_BLOCK_STEPS):
+    blocks = _independent_service_blocks(problem, block_steps)
+    record["independent_service_blocks"] = blocks
+    if len(blocks) == 1:
+        result = solve_minimum_service_schedule(problem, options)
+        record.update(
+            service_phase_status=result.service_phase_status,
+            solver_message=result.solver.message,
+            model_minimum_certified=result.minimum_service_shortfall_kwh is not None,
+            minimum_service_shortfall_kwh=result.minimum_service_shortfall_kwh,
+            service_shortfall_incumbent_kwh=result.service_phase_shortfall_incumbent_kwh,
+            service_lower_bound_kwh=result.service_phase_lower_bound_kwh,
+        )
+        return result.schedule
+
+    deadline = None if options.time_limit_seconds is None else monotonic() + options.time_limit_seconds
+    lower_bound = 0.0
+    incumbent = 0.0
+    status = "optimal"
+    plans = []
+    for start, stop in blocks:
+        remaining = None if deadline is None else max(0.0, deadline - monotonic())
+        if remaining == 0:
+            status = "limit_reached"
+            break
+        result = solve_minimum_service_schedule(
+            _service_block(problem, start, stop),
+            replace(options, time_limit_seconds=remaining),
+        )
+        if result.service_phase_status == "infeasible":
+            record.update(service_phase_status="infeasible", solver_message=result.solver.message)
+            return None
+        if status == "optimal" and result.minimum_service_shortfall_kwh is None:
+            status = result.service_phase_status
+        lower_bound += max(0.0, result.service_phase_lower_bound_kwh or 0.0)
+        if result.schedule is not None:
+            plans.append((start, stop, result.schedule))
+            incumbent += result.service_phase_shortfall_incumbent_kwh
+
+    full_plan = len(plans) == len(blocks)
+    certified = status == "optimal" and full_plan
+    record.update(
+        service_phase_status=status,
+        solver_message=f"Solved {len(plans)} of {len(blocks)} independent blocks with a feasible plan",
+        model_minimum_certified=certified,
+        minimum_service_shortfall_kwh=incumbent if certified else None,
+        service_shortfall_incumbent_kwh=incumbent if full_plan else None,
+        service_lower_bound_kwh=lower_bound,
+    )
+    return _join_site_schedule(problem, plans) if full_plan else None
+
+
+def _json_digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _plan_runtime():
+    from citylearn import __version__ as simulator_version
+
+    from algorithms.export.entity_policy import runtime_digest
+
+    return {"algorithms": runtime_digest(), "simulator": simulator_version,
+            "highspy": version("highspy"), "scipy": version("scipy"), "numpy": version("numpy")}
+
+
+def _cached_site_plan(problem, options, record, directory, runtime):
+    """Keep a complete incumbent and its original solver evidence for a restarted native replay."""
+    from fcntl import LOCK_EX, flock
+
+    key = _json_digest({
+        "format": "annual-site-service-plan-v1", "runtime": runtime, "options": asdict(options),
+        "problem_sha256": record["problem_sha256"],
+    })
+    path = directory / f"{key}.json"
+    # A terminated process releases the lock, leaving only complete atomic entries.
+    try:
+        lock = path.with_suffix(".lock").open("a")
+        try:
+            flock(lock, LOCK_EX)
+        except OSError:
+            lock.close()
+            raise
+    except OSError as exc:
+        record["plan_cache_error"] = str(exc)
+        return _solve_site_service(problem, options, record)
+    with lock:
+        if path.exists():
+            try:
+                envelope = json.loads(path.read_text())
+                payload = envelope["payload"]
+                if envelope["key"] != key or envelope["sha256"] != _json_digest(payload):
+                    raise ValueError("Invalid annual plan cache checksum")
+                schedule = SemanticSchedule.from_dict(payload["schedule"])
+                solver = payload["solver"]
+                if (
+                    set(solver) != set(_SOLVE_FIELDS)
+                    or schedule.problem_id != problem.problem_id
+                    or schedule.horizon != problem.horizon
+                    or schedule.timestep_hours != problem.timestep_hours
+                    or any(series.building_id not in problem.building_ids for series in schedule.series)
+                ):
+                    raise ValueError("Cached plan does not match the annual service problem")
+            except (ValueError, KeyError, TypeError):
+                record["replaced_invalid_plan_cache"] = True
+            except OSError as exc:
+                record["plan_cache_error"] = str(exc)
+            else:
+                record.update(solver, plan_source="cache", plan_cache_sha256=envelope["sha256"])
+                return schedule
+        schedule = _solve_site_service(problem, options, record)
+        if schedule is not None:
+            payload = {"schedule": schedule.to_dict(), "solver": {name: record[name] for name in _SOLVE_FIELDS}}
+            digest = _json_digest(payload)
+            record["plan_source"] = "solver"
+            try:
+                atomic_json(path, {"key": key, "sha256": digest, "payload": payload})
+            except OSError as exc:
+                record["plan_cache_error"] = str(exc)
+            else:
+                record["plan_cache_sha256"] = digest
+        return schedule
+
+
 def plan_year(policy, observations):
     root, sites, source = _annual_inputs(policy)
+    cache_dir = policy.settings.annual_plan_cache_dir
+    cache = Path(cache_dir).expanduser() if cache_dir else None
+    if cache is not None:
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            source["plan_cache_error"] = str(exc)
+            cache = None
+        else:
+            runtime = _plan_runtime()
     for site in sites:
         record = {
             **source,
@@ -190,19 +407,14 @@ def plan_year(policy, observations):
         }
         try:
             problem, running = _site_problem(policy, observations, root, site, record)
-            result = solve_minimum_service_schedule(problem, policy.options)
-            record.update(
-                service_phase_status=result.service_phase_status,
-                solver_message=result.solver.message,
-                model_minimum_certified=result.minimum_service_shortfall_kwh is not None,
-                minimum_service_shortfall_kwh=result.minimum_service_shortfall_kwh,
-                service_shortfall_incumbent_kwh=result.service_phase_shortfall_incumbent_kwh,
-                service_lower_bound_kwh=result.service_phase_lower_bound_kwh,
-            )
-            if result.schedule is not None:
+            if cache is None:
+                schedule = _solve_site_service(problem, policy.options, record)
+            else:
+                schedule = _cached_site_plan(problem, policy.options, record, cache, runtime)
+            if schedule is not None:
                 # Replay binding can fail even when the mathematical minimum is certified.
                 policy.annual_plans[site] = _site_replay(
-                    policy, site, problem, result.schedule, running
+                    policy, site, problem, schedule, running
                 )
                 record["replay_policy"] = "service_incumbent"
         except (ValueError, KeyError, OSError) as exc:

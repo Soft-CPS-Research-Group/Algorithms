@@ -271,6 +271,11 @@ class ComparisonWeek:
         )
         adjustment = -self.price * (self.final - self.initial)
         deficit_cost = ev_service["deficit_cost_eur"] if not ev_service["pending_count"] else None
+        net = env.net_electricity_consumption
+        scored_net = net[self.start : self.start + WEEK] if net is not None else []
+        if len(scored_net) != WEEK or not all(math.isfinite(value) for value in scored_net):
+            raise ValueError("Missing or non-finite grid exchange in the scored week")
+        scored_import_peak = max(0.0, max(scored_net)) * 3600 / env.seconds_per_time_step
         records = env.get_deferrable_service_audit()["records"]
         due = (
             {
@@ -300,6 +305,7 @@ class ComparisonWeek:
             "boundary_sha256": self.boundary,
             "reference_eur_per_kwh": self.price,
             "billed_eur": billed,
+            "scored_import_peak_kw": scored_import_peak,
             "initial_stationary_kwh": self.initial,
             "final_stationary_kwh": self.final,
             "adjusted_eur": billed + adjustment,

@@ -2,6 +2,8 @@
 
 The oracle plans one week of battery flows, EV charging and appliance starts using the realized demand, PV, prices and arrivals. It minimizes EV shortfall first, then the community energy bill at that service level. The reported peak is an outcome. A separate research controller, `MILP`, replans with at most 24 hours of forecasts.
 
+A paired `perfect_week` evaluation with a 24-hour service follow-up can set `community_import_limit_kw` to compare against a measured controller peak. The limit applies to community grid import during the scored week. The local electrical limits and service obligations apply throughout the follow-up.
+
 ## Chain weeks in one simulator episode
 
 The [Core30 weekly configuration](../../configs/templates/baselines/core30/weekly_oracle.yaml) runs two weeks from 1 January 2024 UTC. The ordinary job runner builds a new plan every 672 transitions from the start of the episode. A shorter final block solves just the remaining intervals. For the whole of 2024 use the half-open interval `[35040, 70176)`, 35137 observations, terminal observation padding and one evaluation episode.
@@ -10,6 +12,8 @@ The [Core30 weekly configuration](../../configs/templates/baselines/core30/weekl
 algorithms-job --config configs/templates/baselines/core30/weekly_oracle.yaml --job_id weekly-pilot
 python scripts/audit_weekly_oracle.py --job-dir runs/jobs/weekly-pilot
 ```
+
+The weekly policy confirms each planned programme start in the simulator's applied-action ledger. The causal `can_start` observation uses the previous interval's settled electrical headroom. The simulator checks the actual electrical conditions when applying the start.
 
 At a cut, the next plan reads stationary battery SOC and connected EV energy from the live simulator. It applies the stationary battery’s standby loss once before the next action. A running appliance keeps its remaining load profile, including zero-power phases, without a second start command. A pending request keeps its original deadline. Completed requests cannot be scheduled again.
 

@@ -219,6 +219,7 @@ def test_week_boundaries_bill_stock_and_same_service_cohort(tmp_path, monkeypatc
         + [[{"settled_cost_eur": 0.5}]] * week.WEEK
         + [[{"settled_cost_eur": 999}]] * 96
     )
+    env.net_electricity_consumption = [25.0] * 96 + [2.0] * week.WEEK + [41.0] * 96
     for step in range(96, 96 + week.WEEK + 96):
         env.time_step = step + 1
         if step == 96 + week.WEEK - 1:
@@ -232,6 +233,7 @@ def test_week_boundaries_bill_stock_and_same_service_cohort(tmp_path, monkeypatc
     path = tmp_path / "results/comparison-week.json"
     result = json.loads(path.read_text())
     assert result["billed_eur"] == 336
+    assert result["scored_import_peak_kw"] == 8.0
     assert result["adjusted_eur"] == pytest.approx(336.4)
     assert result["programme_service_at_week_end"]["pending"] == 1
     assert result["same_programmes_after_continuation"]["completed"] == 1
