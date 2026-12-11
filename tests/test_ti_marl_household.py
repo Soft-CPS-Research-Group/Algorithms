@@ -134,6 +134,57 @@ def test_ev_head_receives_power_interval_in_its_original_nominal_units():
     assert dose_bounds(interval, 2.0) == (0.5, 1.0)
 
 
+def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch):
+    import torch
+    from torch.distributions import Categorical
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook
+
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    monkeypatch.setattr(JointActor, "_distribution", lambda *args: Categorical(logits=torch.zeros(3)))
+    actor = SimpleNamespace(
+        step_seconds=900, stationary_export_solar_gain=0.1, observe_programme_start_solar=False,
+        coordination=torch.zeros(5, 8),
+        group_modes={"stationary_storage": ["IDLE", "CHARGE_STATIONARY", "DISCHARGE_STATIONARY"]},
+    )
+    group = SimpleNamespace(module_id="battery", group_id="A:battery", group_type="stationary_storage",
+                            max_charge_power_kw=2.5)
+    choice = SimpleNamespace(group_id=group.group_id, group_type=group.group_type,
+                             stage="mode", allowed=(0, 1, 2))
+    def part(name, value):
+        return SimpleNamespace(observation_id=name, values=(value,), sensor_id="self",
+                               owner_agent_id="A", policy_input=True, valid=True, unit="kW")
+
+    pv, load = part("pv_power_kw", 4.1), part("non_shiftable_load_power_kw", 0.1)
+    quality = ((1,),) * 3
+    state = SimpleNamespace(
+        agent_ids=("A",), parts_for=lambda site: [pv, load], groups_for=lambda site: [group],
+        electrical_declarations={"A": {"grid_export": {"max": 4.15, "unit": "kW"}}},
+    )
+    def log_odds(pv_forecast=4.0):
+        state.outlooks = (SiteOutlook("A", ((0.1,), (0.0,), (pv_forecast,)), quality),)
+        HouseholdActor._contexts(actor, state)
+        logits = HouseholdActor._distribution(actor, torch.zeros(1), None, choice).logits
+        return (logits - logits[0]).tolist()
+
+    assert log_odds() == pytest.approx([0, 0.1, -0.1])
+    assert log_odds(0) == [0, 0, 0]
+    pv.values = (2.0,)
+    assert log_odds() == [0, 0, 0]
+    pv.values = (4.1,)
+    for field, rejected in (("policy_input", False), ("owner_agent_id", "B"),
+                            ("unit", "kWh"), ("valid", False)):
+        with monkeypatch.context() as change:
+            change.setattr(pv, field, rejected)
+            assert log_odds() == [0, 0, 0]
+    with monkeypatch.context() as change:
+        change.setattr(pv, "age_seconds", 900, raising=False)
+        assert log_odds() == [0, 0, 0]
+    actor.stationary_export_solar_gain = 0.0
+    assert log_odds() == [0, 0, 0]
+
+
 def test_partial_ev_forecast_uses_announced_departure_and_only_issued_prices():
     group = SimpleNamespace(max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     car = dict(connected_state=1, hours_until_departure=48, connected_ev_required_soc_departure=0.8,

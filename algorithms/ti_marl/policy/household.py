@@ -12,7 +12,28 @@ from torch.distributions import Beta, Categorical
 from algorithms.ti_marl.policy.ev_dose import FEATURES, ContinuousDose, scalar_head
 from algorithms.ti_marl.policy.joint import JointActor
 from algorithms.ti_marl.runtime.forecasts import policy_forecast_series
-from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor
+from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor, physical_reading
+
+
+def near_site_export_limit(snapshot, site):
+    """Compare settled passive solar surplus with the site's declared export rating."""
+    declarations = getattr(snapshot, "electrical_declarations", None) or {}
+    rating = declarations.get(site, {}).get("grid_export", {})
+    limit = rating.get("max")
+    if rating.get("unit") != "kW" or limit is None or not np.isfinite(limit) or limit < 0:
+        return False
+    fields = {"pv_power_kw", "non_shiftable_load_power_kw"}
+    meters = {
+        part.observation_id: part.values[0]
+        for part in snapshot.parts_for(site)
+        if part.observation_id in fields and part.sensor_id == "self"
+        and part.owner_agent_id == site and part.unit == "kW" and part.policy_input
+        and physical_reading(part)
+    }
+    if meters.keys() != fields:
+        return False
+    surplus = meters["pv_power_kw"] - meters["non_shiftable_load_power_kw"]
+    return surplus > 0 and surplus >= 0.9 * limit
 
 
 def car_features(group, obs, curves, dt, *, use_partial_outlook=False):
@@ -79,8 +100,9 @@ def dose_bounds(choice, rated_kw):
 class HouseholdActor(JointActor):
     """Per-port continuous EV head and learned adjustments for joint household decisions."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, stationary_export_solar_gain=0.0, **kwargs):
         super().__init__(*args, **kwargs)
+        self.stationary_export_solar_gain = stationary_export_solar_gain
         self.ev_gate = scalar_head(FEATURES + 4, self.d_model)
         self.ev_watts = ContinuousDose(scalar_head(FEATURES + 6, self.d_model))
         self.observe_programme_start_solar = False
@@ -113,6 +135,7 @@ class HouseholdActor(JointActor):
             for g in groups:
                 z = obs.get(g.module_id, {})
                 inputs = None
+                solar_bonus = 0.0
                 if curve is not None:
                     duration = min(24, curve.shape[1])
                     p, load, pv = curve[:, :duration]
@@ -144,16 +167,20 @@ class HouseholdActor(JointActor):
                         urgency,
                         z.get("urgency_ratio", 0.0),
                     )
+                    if (g.group_type == "stationary_storage" and self.stationary_export_solar_gain
+                            and inputs[4] > 0 and near_site_export_limit(snapshot, site)):
+                        solar_bonus = self.stationary_export_solar_gain * inputs[4]
                 self.household_inputs[g.group_id] = (
                     by_port.get(g.group_id),
                     inputs,
                     g.max_charge_power_kw,
+                    solar_bonus,
                 )
         return contexts
 
     def _distribution(self, context, state, c):
         base = JointActor._distribution(self, context, state, c)
-        ev, inputs, rated_kw = self.household_inputs[c.group_id]
+        ev, inputs, rated_kw, solar_bonus = self.household_inputs[c.group_id]
         if inputs is None:
             return base
         x = context.new_tensor(inputs)
@@ -184,6 +211,8 @@ class HouseholdActor(JointActor):
             return base
         storage = c.group_type == "stationary_storage"
         score = self.coordination[1 if storage else 2] @ x
+        if solar_bonus:
+            score = score + solar_bonus
         direction = {"START": 1, "CHARGE_STATIONARY": 1, "DISCHARGE_STATIONARY": -1}
         adjustments = x.new_tensor([direction.get(modes[i], 0) for i in c.allowed]) * score
         if storage:
