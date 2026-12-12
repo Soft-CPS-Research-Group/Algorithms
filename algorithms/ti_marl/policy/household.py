@@ -11,12 +11,27 @@ from torch.distributions import Beta, Categorical
 
 from algorithms.ti_marl.policy.ev_dose import FEATURES, ContinuousDose, scalar_head
 from algorithms.ti_marl.policy.joint import JointActor
-from algorithms.ti_marl.runtime.forecasts import policy_forecast_series
+from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED, policy_forecast_series
 from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor, physical_reading
 
 
-def near_site_export_limit(snapshot, site):
-    """Compare settled passive solar surplus with the site's declared export rating."""
+def solar_peak_threshold(values, quality):
+    """Use only the site's admitted six-hour load and PV outlook."""
+    if values.shape[1] < 24:
+        return None
+    # Slot zero may be the current meter. Flat fallback at future leads
+    # cannot establish whether a larger surplus is expected later.
+    if not np.isin(quality[1:3, 1:24], (ESTIMATED, PUBLISHED)).all():
+        return None
+    surplus = values[2, :24] - values[1, :24]
+    threshold = 0.9 * surplus.max()
+    if threshold > 0 and surplus[0] >= threshold:
+        return threshold
+    return None
+
+
+def solar_charge_window(snapshot, site, peak_threshold_kw):
+    """Require metered surplus near the export limit or the forecast peak."""
     declarations = getattr(snapshot, "electrical_declarations", None) or {}
     rating = declarations.get(site, {}).get("grid_export", {})
     limit = rating.get("max")
@@ -33,7 +48,10 @@ def near_site_export_limit(snapshot, site):
     if meters.keys() != fields:
         return False
     surplus = meters["pv_power_kw"] - meters["non_shiftable_load_power_kw"]
-    return surplus > 0 and surplus >= 0.9 * limit
+    threshold = 0.9 * limit
+    if peak_threshold_kw is not None:
+        threshold = min(threshold, peak_threshold_kw)
+    return surplus > 0 and surplus >= threshold
 
 
 def car_features(group, obs, curves, dt, *, use_partial_outlook=False):
@@ -100,9 +118,10 @@ def dose_bounds(choice, rated_kw):
 class HouseholdActor(JointActor):
     """Per-port continuous EV head and learned adjustments for joint household decisions."""
 
-    def __init__(self, *args, stationary_export_solar_gain=0.0, **kwargs):
+    def __init__(self, *args, stationary_export_solar_gain=0.0, stationary_solar_peak=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.stationary_export_solar_gain = stationary_export_solar_gain
+        self.stationary_solar_peak = stationary_solar_peak
         self.ev_gate = scalar_head(FEATURES + 4, self.d_model)
         self.ev_watts = ContinuousDose(scalar_head(FEATURES + 6, self.d_model))
         self.observe_programme_start_solar = False
@@ -113,13 +132,17 @@ class HouseholdActor(JointActor):
         contexts = JointActor._contexts(self, snapshot)
         curves = {}
         partial_ev_curves = {}
+        peak_thresholds = {}
         for curve in snapshot.outlooks:
             values, quality = policy_forecast_series(curve)
-            valid = np.all(np.asarray(quality) > 0, axis=0)
+            quality = np.asarray(quality)
+            valid = np.all(quality > 0, axis=0)
             if not valid.size:
                 continue
             if valid.all():
                 curves[curve.site] = np.asarray(values)
+                if self.stationary_solar_peak:
+                    peak_thresholds[curve.site] = solar_peak_threshold(curves[curve.site], quality)
             elif self.use_partial_ev_outlook and valid[0]:
                 # The last issued tariff may expire after the EV's departure.
                 # Keep only consecutive, admitted samples from this decision.
@@ -179,7 +202,9 @@ class HouseholdActor(JointActor):
                         z.get("urgency_ratio", 0.0),
                     )
                     if (g.group_type == "stationary_storage" and self.stationary_export_solar_gain
-                            and inputs[4] > 0 and near_site_export_limit(snapshot, site)):
+                            and inputs[4] > 0 and solar_charge_window(
+                                snapshot, site, peak_thresholds.get(site)
+                            )):
                         solar_bonus = self.stationary_export_solar_gain * inputs[4]
                 self.household_inputs[g.group_id] = (
                     by_port.get(g.group_id),

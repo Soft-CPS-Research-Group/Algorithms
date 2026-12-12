@@ -102,7 +102,8 @@ def test_appliance_distinguishes_solar_at_start_from_same_energy_later(monkeypat
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
-    actor = SimpleNamespace(step_seconds=900, observe_programme_start_solar=True)
+    actor = SimpleNamespace(step_seconds=900, observe_programme_start_solar=True,
+                            stationary_solar_peak=False)
     group = SimpleNamespace(
         module_id="washer", group_id="A:washer", group_type="deferrable", max_charge_power_kw=0.0
     )
@@ -145,6 +146,7 @@ def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch
     monkeypatch.setattr(JointActor, "_distribution", lambda *args: Categorical(logits=torch.zeros(3)))
     actor = SimpleNamespace(
         step_seconds=900, stationary_export_solar_gain=0.1, observe_programme_start_solar=False,
+        stationary_solar_peak=False,
         coordination=torch.zeros(5, 8),
         group_modes={"stationary_storage": ["IDLE", "CHARGE_STATIONARY", "DISCHARGE_STATIONARY"]},
     )
@@ -185,6 +187,62 @@ def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch
     assert log_odds() == [0, 0, 0]
 
 
+def test_solar_peak_requires_both_site_meter_and_admitted_forecast(monkeypatch):
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PERSISTENCE, SiteOutlook
+
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True,
+                            stationary_export_solar_gain=0.1, stationary_solar_peak=True,
+                            observe_programme_start_solar=False)
+    group = SimpleNamespace(module_id="storage", group_id="A:storage", group_type="stationary_storage",
+                            max_charge_power_kw=5)
+    readings = [
+        SimpleNamespace(observation_id=name, values=(value,), sensor_id="self",
+                        owner_agent_id="A", policy_input=True, valid=True, unit="kW")
+        for name, value in (("pv_power_kw", 3.0), ("non_shiftable_load_power_kw", 1.0))
+    ]
+    state = SimpleNamespace(
+        agent_ids=("A",), parts_for=lambda site: readings, groups_for=lambda site: [group],
+        electrical_declarations={"A": {"grid_export": {"max": 5.0, "unit": "kW"}}},
+    )
+    values = np.ones((3, 25))
+    values[2, :] = 3.0
+    values[2, 24] = 9.0  # outside the six-hour window
+    quality = np.full_like(values, ESTIMATED)
+
+    def bonus():
+        state.outlooks = (SiteOutlook("A", np.zeros_like(values), np.zeros_like(quality),
+                                     policy_values=values, policy_quality=quality),)
+        HouseholdActor._contexts(actor, state)
+        return actor.household_inputs[group.group_id][3]
+
+    assert bonus() == pytest.approx(0.05)
+    actor.stationary_solar_peak = False
+    assert bonus() == 0
+    actor.stationary_solar_peak = True
+    readings[0].values = (2.5,)
+    assert bonus() == 0
+    readings[0].values = (4.0,)
+    values[2, 23] = 4.0
+    assert bonus() == 0
+    values[2, 23] = 3.0
+    quality[1, 23] = PERSISTENCE
+    assert bonus() == 0
+    readings[0].values = (5.6,)  # export pressure still applies independently
+    assert bonus() == pytest.approx(0.05)
+    quality[1, 23] = 0
+    assert bonus() == 0
+
+
+def test_solar_peak_requires_a_positive_gain():
+    from algorithms.configuration.agents import TIMARLActorConfig
+
+    with pytest.raises(ValueError, match="positive export solar gain"):
+        TIMARLActorConfig(readout="household_start", stationary_solar_peak=True)
+
+
 def test_partial_ev_forecast_uses_announced_departure_and_only_issued_prices():
     group = SimpleNamespace(max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     car = dict(connected_state=1, hours_until_departure=48, connected_ev_required_soc_departure=0.8,
@@ -207,7 +265,7 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
-    actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True,
+    actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True, stationary_solar_peak=False,
                             observe_programme_start_solar=True, stationary_export_solar_gain=0.1)
     ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session",
                          max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
