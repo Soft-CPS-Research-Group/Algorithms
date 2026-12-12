@@ -1026,6 +1026,60 @@ def test_dishwasher_admission_after_ev_charge_uses_the_previous_quarter():
     assert next_site.admissible_modes("washer") == ("START",)
 
 
+@pytest.mark.parametrize("scope, share", [("site", 1.0), ("phase", 1 / 3)])
+def test_last_start_does_not_depend_on_the_previous_solar_surplus(scope, share):
+    # At the last wash opportunity the simulator will assess the *settled*
+    # reading. The prior 0.428 kW of net PV fell to 0.231 kW before admission.
+    car = Equipment("car", (IDLE, CHARGE), Battery(60, 50), 900, 50)
+    washer = Equipment("washer", (IDLE, replace(START, available_now=False)),
+                       deadline_seconds=8100, programme_kw=(1.941,) * 8)
+    supply = PowerLimit("supply", {"car": 1.0, "washer": share}, "import",
+                        3.49 + 0.428, (3.49,) * 10, scope=scope, previous_surplus_kw=0.428)
+
+    def ceiling(device, limit):
+        site = SiteReservation(SiteInputs((car, device), (limit,)), rolling_service_reserve=True)
+        site.select_mode("car", "CHARGE_EV")
+        site.select_mode("washer", "IDLE")
+        fraction = site.fraction_bounds("car")[1]
+        site.select_fraction("car", fraction)
+        assert site.diagnostics["verified"]
+        return fraction * 7
+
+    guarded = ceiling(washer, supply)
+    assert guarded == pytest.approx(3.49 - 1.941 * share)
+    assert guarded - 0.231 + 1.941 * share < 3.49
+    unguarded = ceiling(washer, replace(supply, previous_surplus_kw=0.0))
+    assert unguarded - 0.231 + 1.941 * share > 3.49
+    assert ceiling(replace(washer, deadline_seconds=9000), supply) == pytest.approx(3.918)
+
+
+def test_start_headroom_discounts_only_lagged_passive_export():
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs
+
+    limit = SimpleNamespace(
+        constraint_id="house:charging_headroom_kw", constraint_type="charging_headroom_kw",
+        active=True, owner_agent_id="house", upper_bound=3.918, nameplate_kw=3.49,
+        directional_meter_kw=-0.428, member_group_ids=(), member_group_coefficients=(),
+    )
+    snapshot = SimpleNamespace(
+        groups_for=lambda _: (), parts_for=lambda _: (), constraints=(limit,),
+    )
+
+    def read():
+        return read_site_inputs(snapshot, "house", 900, 0.05).limits[0]
+
+    assert read().previous_surplus_kw == pytest.approx(0.428)
+    assert read().current_kw == pytest.approx(3.918)
+    limit.directional_meter_kw = 0.5
+    assert read().previous_surplus_kw == 0.0
+    assert read().current_kw == pytest.approx(2.99)
+    snapshot.decision_background_kw = {"house": {"total": -0.428}}
+    assert read().previous_surplus_kw == 0.0
+    assert read().current_kw == pytest.approx(3.918)
+
+
 def test_highs_budget_uses_cumulative_runtime_on_every_solve(monkeypatch):
     import highspy
 
