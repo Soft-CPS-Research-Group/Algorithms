@@ -960,6 +960,72 @@ def test_rolling_prefix_requires_the_entire_cycle_before_the_phase_conflict():
     assert site.admissible_modes("washer") == ("IDLE",)
 
 
+@pytest.mark.parametrize("scope, share", [("site", 1.0), ("phase", 1.0), ("phase", 1 / 3)])
+def test_last_start_reserves_the_previous_meter_reading(scope, share):
+    # The EV leaves before the next command. Its power can saturate the meter
+    # and invalidate a dishwasher start even though it will then be unplugged.
+    car = Equipment("car", (IDLE, CHARGE), Battery(60, 50), 900, 50)
+    washer = Equipment(
+        "washer", (IDLE, replace(START, available_now=False)),
+        deadline_seconds=9 * 900, programme_kw=(1.412,) * 8,
+    )
+    limit = PowerLimit("supply", {"washer": share, "car": 1.0}, "import",
+                       3.49, (3.49,) * 10, scope=scope)
+
+    def cap(device, *, rolling=True, supply=limit):
+        site = SiteReservation(SiteInputs((car, device), (supply,)), rolling_service_reserve=rolling)
+        site.select_mode("car", "CHARGE_EV")
+        assert site.admissible_modes("washer") == ("IDLE",)
+        site.select_mode("washer", "IDLE")
+        upper = site.fraction_bounds("car")[1]
+        site.select_fraction("car", upper)
+        assert site.diagnostics["verified"]
+        return upper * 7
+
+    assert cap(washer) == pytest.approx(3.49 - share * 1.412)
+    known = replace(washer, programme_kw=(0.297884,) + (1.412,) * 7)
+    assert cap(known) == pytest.approx(3.49 - share * 0.297884)
+    assert cap(washer, rolling=False) == pytest.approx(3.49)
+    assert cap(replace(washer, deadline_seconds=10 * 900)) == pytest.approx(3.49)
+    assert cap(washer, supply=replace(limit, scope="group", constant=True)) == pytest.approx(3.49)
+
+
+def test_last_start_headroom_is_conditional_on_the_protected_programme():
+    car = Equipment("car", (IDLE, CHARGE), Battery(60, 50), 900, 50.85)
+    washer = Equipment("washer", (IDLE, START), deadline_seconds=1800, programme_kw=(1.0,))
+    limit = PowerLimit("supply", {"washer": 1.0, "car": 1.0}, "import", 3.4, (3.4,) * 2, scope="site")
+    site = SiteReservation(SiteInputs((car, washer), (limit,)), rolling_service_reserve=True)
+    site.select_mode("car", "CHARGE_EV")
+    assert site.admissible_modes("washer") == ("IDLE",)
+    assert site.protected["car"] == pytest.approx(1.0)
+    assert site.protected["washer"] == 0
+
+
+def test_dishwasher_admission_after_ev_charge_uses_the_previous_quarter():
+    # Observed single-phase limit and published programme peak. At the
+    # penultimate decision the pending programme cannot yet be activated.
+    peak = 1.411755
+    first = 0.297884
+    car = Equipment("car", (IDLE, CHARGE), Battery(60, 50), 900, 50)
+    washer = Equipment("washer", (IDLE, replace(START, available_now=False)),
+                       deadline_seconds=8100, programme_kw=(peak,) * 8)
+    limit = PowerLimit("L1", {"washer": 1.0, "car": 1.0}, "import",
+                       3.49 - 0.069, (2.5,) * 9, scope="phase")
+    site = SiteReservation(SiteInputs((car, washer), (limit,)), rolling_service_reserve=True)
+    site.select_mode("car", "CHARGE_EV")
+    site.select_mode("washer", "IDLE")
+    upper = site.fraction_bounds("car")[1]
+    assert site.protected["washer"] == 1
+    # The passive load rises after dispatch. Only the test environment sees it.
+    settled = min(3.49, 0.187 + 7 * upper)
+    assert settled + first <= 3.49
+    due = Equipment("washer", (IDLE, START), deadline_seconds=7200,
+                    programme_kw=(first,) + (peak,) * 7)
+    phase = replace(limit, current_kw=3.49 - 0.187, coefficients={"washer": 1.0})
+    next_site = SiteReservation(SiteInputs((due,), (phase,)), rolling_service_reserve=True)
+    assert next_site.admissible_modes("washer") == ("START",)
+
+
 def test_highs_budget_uses_cumulative_runtime_on_every_solve(monkeypatch):
     import highspy
 

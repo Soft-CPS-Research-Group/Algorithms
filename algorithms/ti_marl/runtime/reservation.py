@@ -582,6 +582,9 @@ class SiteReservation:
                 if minimum > upper + 1e-6:
                     raise _UnavoidableForecastFlow(lo, limit.key, limit.direction)
             self.model.row(terms, hi=upper)
+            if (t == 0 and self.rolling_service_reserve and sign > 0
+                    and limit.scope in {"site", "phase"} and self.dt == 900):
+                self._reserve_last_start_headroom(limit, terms, upper)
             if (
                 t > 0
                 and bound < 0.0
@@ -590,6 +593,25 @@ class SiteReservation:
                 and limit.scope in {"site", "phase"}
             ):
                 forecast_rows[len(self.model.rows) - 1] = (lo, limit.key, limit.direction)
+
+    def _reserve_last_start_headroom(self, limit, terms, upper):
+        """Leave room in this meter reading for a start due next quarter."""
+        for key, factor in limit.coefficients.items():
+            bit = self.starts.get((key, 1))
+            if bit is None or factor <= 0:
+                continue
+            unit = self.units[key]
+            duration = len(unit.programme_kw) * unit.programme_step_seconds
+            if unit.deadline_seconds >= duration + 2 * self.dt - 1e-8:
+                continue
+            # SoftCPS checks each pending start against the most recent settled
+            # import. The next interval still has its own joint physical limit.
+            # Use the same first-slot upper bound as the future schedule.
+            # A blocked appliance can lack a valid first sample, so its
+            # conservative programme envelope then supplies the peak.
+            first = unit.programme_kw[0]
+            if first > 0:
+                self.model.row({**terms, bit: factor * first}, hi=upper)
 
     def _rule_future_adverse_kw(self, unit, interval, sign):
         """Bound later independent rule actions without crediting them as controllable."""
