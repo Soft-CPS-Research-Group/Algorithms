@@ -81,6 +81,8 @@ class PowerLimit:
     constant: bool = False
     scope: str | None = None
     require_forecast: bool = False
+    # Import capacity attributed to net generation in the previous reading.
+    previous_surplus_kw: float = 0.0
 
     def at(self, t, offset=0.0):
         if self.constant or t <= 0:
@@ -528,6 +530,7 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
         if not future and not constant:
             diagnostics.append(f"{limit.constraint_id}:future_flexible_headroom_reserved_at_zero")
         current = limit.upper_bound
+        previous_surplus = 0.0
         phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id, flags=re.IGNORECASE)
         if phase_match is None and "_phase_" in kind:
             raise ReservationUnavailable(f"{limit.constraint_id}: missing canonical phase")
@@ -573,6 +576,8 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
                         )
                     previous += coeff[group.group_id] * power
                 passive = net - previous
+                if direction == "import":
+                    previous_surplus = max(0.0, -passive)
             sign = 1.0 if direction == "import" else -1.0
             current = rating - sign * passive
         scope = "group" if constant else "phase" if "_phase_" in kind else "site"
@@ -580,6 +585,7 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
             PowerLimit(
                 limit.constraint_id, coeff, direction, current, future, constant, scope,
                 require_forecast=not constant and hasattr(snapshot, "reservation_envelopes"),
+                previous_surplus_kw=previous_surplus,
             )
         )
     return SiteInputs(units, tuple(limits), tuple(diagnostics))

@@ -611,7 +611,11 @@ class SiteReservation:
             # conservative programme envelope then supplies the peak.
             first = unit.programme_kw[0]
             if first > 0:
-                self.model.row({**terms, bit: factor * first}, hi=upper)
+                # The last measured surplus can disappear before this quarter
+                # settles. Discount it only for the chosen last-start witness.
+                # It is already in meter units, including the phase split.
+                needed = factor * first + limit.previous_surplus_kw
+                self.model.row({**terms, bit: needed}, hi=upper)
 
     def _rule_future_adverse_kw(self, unit, interval, sign):
         """Bound later independent rule actions without crediting them as controllable."""
