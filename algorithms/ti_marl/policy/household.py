@@ -11,7 +11,7 @@ from torch.distributions import Beta, Categorical
 
 from algorithms.ti_marl.policy.ev_dose import FEATURES, ContinuousDose, scalar_head
 from algorithms.ti_marl.policy.joint import JointActor
-from algorithms.ti_marl.runtime.forecasts import policy_forecast_series
+from algorithms.ti_marl.runtime.forecasts import MISSING, PUBLISHED, policy_forecast_series
 from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor
 
 _HOUSEHOLD_SLOTS = 24
@@ -96,25 +96,30 @@ class HouseholdActor(JointActor):
         partial_ev_curves = {}
         for curve in snapshot.outlooks:
             values, quality = policy_forecast_series(curve)
-            valid = np.all(np.asarray(quality) > 0, axis=0)
+            quality = np.asarray(quality)
+            valid = np.all(quality > 0, axis=0)
             if not valid.size:
                 continue
             if valid.all():
                 curves[curve.site] = np.asarray(values)
                 continue
-            # The stationary head uses six hours. A missing tariff after
-            # that window should not disable its price and solar features.
-            if (
-                self.rolling_service_reserve and self.step_seconds == 900
-                and valid.size >= _HOUSEHOLD_SLOTS and valid[:_HOUSEHOLD_SLOTS].all()
-            ):
-                window = np.asarray(values)[:, :_HOUSEHOLD_SLOTS]
-                if np.isfinite(window).all():
-                    storage_curves[curve.site] = window
+            stop = np.flatnonzero(~valid)[0]
+            if self.rolling_service_reserve and self.step_seconds == 900:
+                # Use up to six hours. A shorter comparison requires the
+                # current and at least one future published price. A hole
+                # within the tariff or missing load/PV is not an expiry.
+                ends_early = (
+                    2 <= stop < _HOUSEHOLD_SLOTS
+                    and np.all(quality[0, :stop] == PUBLISHED)
+                    and np.all(quality[0, stop:] == MISSING)
+                )
+                if stop >= _HOUSEHOLD_SLOTS or ends_early:
+                    window = np.asarray(values)[:, :min(stop, _HOUSEHOLD_SLOTS)]
+                    if np.isfinite(window).all():
+                        storage_curves[curve.site] = window
             if self.use_partial_ev_outlook and valid[0]:
                 # The last issued tariff may expire after the EV's departure.
                 # Keep only consecutive, admitted samples from this decision.
-                stop = np.flatnonzero(~valid)[0]
                 partial_ev_curves[curve.site] = np.asarray(values)[:, :stop]
         self.household_inputs = {}
         for site in snapshot.agent_ids:

@@ -239,6 +239,65 @@ def test_rolling_battery_needs_only_its_complete_six_hour_window(monkeypatch, ch
     assert read() is None
 
 
+@pytest.mark.parametrize("length", [2, 4, 11, 23])
+def test_storage_compares_only_contiguous_published_prices_before_expiry(monkeypatch, length):
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import ESTIMATED, MISSING, PUBLISHED, SiteOutlook
+
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    actor = SimpleNamespace(step_seconds=900, rolling_service_reserve=True,
+                            use_partial_ev_outlook=False, observe_programme_start_solar=True)
+    bat = SimpleNamespace(group_type="stationary_storage", group_id="A:bat",
+                          module_id="bat", max_charge_power_kw=4)
+    washer = SimpleNamespace(group_type="deferrable", group_id="A:dw",
+                             module_id="dw", max_charge_power_kw=0)
+    view = SimpleNamespace(agent_ids=("A",), parts_for=lambda site: (),
+                           groups_for=lambda site: (bat, washer))
+    values = np.full((3, 96), np.nan)
+    values[0, :length] = np.linspace(0.12, 0.06, length)
+    values[1:, :length] = np.array([[1.0], [3.0]])
+    quality = np.full_like(values, ESTIMATED)
+    quality[0, :length] = PUBLISHED
+    quality[0, length:] = MISSING
+
+    def read():
+        view.outlooks = (SiteOutlook("A", np.full_like(values, 100), np.ones_like(quality),
+                                     policy_values=values, policy_quality=quality),)
+        HouseholdActor._contexts(actor, view)
+        assert actor.household_inputs[washer.group_id][1] is None
+        return actor.household_inputs[bat.group_id][1]
+
+    expected = read()
+    assert expected[1:5] == pytest.approx((0.3, 0.6, 0, 0.5))
+    values[:, length:] = 9999
+    assert read() == expected
+    # Neither a later price beyond a gap nor a synthetic replacement qualifies.
+    quality[0, length + 1] = PUBLISHED
+    assert read() is None
+    quality[0, length + 1] = MISSING
+    quality[0, length - 1] = ESTIMATED
+    assert read() is None
+    quality[0, length - 1] = PUBLISHED
+    for channel in (1, 2):
+        quality[channel, length - 1] = MISSING
+        assert read() is None
+        quality[channel, length - 1] = ESTIMATED
+    values[2, length - 1] = np.nan
+    assert read() is None
+    values[2, length - 1] = 3
+    actor.rolling_service_reserve = False
+    assert read() is None
+    actor.rolling_service_reserve = True
+    actor.step_seconds = 60
+    assert read() is None
+    actor.step_seconds = 900
+    quality[0, 1:] = MISSING
+    assert read() is None
+    quality[0, 0] = MISSING
+    assert read() is None
+
+
 def test_core30_warm_start_changes_only_ev_heads_and_survives_reload(tmp_path, monkeypatch):
     import hashlib
     from pathlib import Path
