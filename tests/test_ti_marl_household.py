@@ -138,6 +138,7 @@ def test_ev_head_receives_power_interval_in_its_original_nominal_units():
 def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch):
     import torch
     from torch.distributions import Categorical
+
     from algorithms.ti_marl.policy.household import HouseholdActor
     from algorithms.ti_marl.policy.joint import JointActor
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
@@ -146,7 +147,7 @@ def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch
     monkeypatch.setattr(JointActor, "_distribution", lambda *args: Categorical(logits=torch.zeros(3)))
     actor = SimpleNamespace(
         step_seconds=900, stationary_export_solar_gain=0.1, observe_programme_start_solar=False,
-        stationary_solar_peak=False,
+        stationary_solar_peak=False, stationary_community_surplus=False,
         coordination=torch.zeros(5, 8),
         group_modes={"stationary_storage": ["IDLE", "CHARGE_STATIONARY", "DISCHARGE_STATIONARY"]},
     )
@@ -195,7 +196,7 @@ def test_solar_peak_requires_both_site_meter_and_admitted_forecast(monkeypatch):
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True,
                             stationary_export_solar_gain=0.1, stationary_solar_peak=True,
-                            observe_programme_start_solar=False)
+                            stationary_community_surplus=False, observe_programme_start_solar=False)
     group = SimpleNamespace(module_id="storage", group_id="A:storage", group_type="stationary_storage",
                             max_charge_power_kw=5)
     readings = [
@@ -266,7 +267,7 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True, stationary_solar_peak=False,
-                            observe_programme_start_solar=True, stationary_export_solar_gain=0.1)
+                            stationary_community_surplus=False, observe_programme_start_solar=True, stationary_export_solar_gain=0.1)
     ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session",
                          max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     battery = SimpleNamespace(module_id="battery", group_id="A:battery", group_type="stationary_storage",
@@ -350,3 +351,94 @@ def test_core30_warm_start_changes_only_ev_heads_and_survives_reload(tmp_path, m
     saved = torch.load(trained.save_checkpoint(str(tmp_path / "save"), 8), weights_only=False)
     assert saved["ev_initialisation_sha256"] == digest
     assert saved["learner"]["actor_optimizer"]["state"] == {}
+
+
+def _surplus_readings():
+    parts = {}
+    for key, value in (("pv_power_kw", 4.0), ("non_shiftable_load_power_kw", 1.0),
+                       ("net_power_kw", -2.0), ("community_net_power_kw", -5.0),
+                       ("community_pv_power_kw", 20.0)):
+        community = key.startswith("community_")
+        parts[key] = SimpleNamespace(
+            observation_id=key, values=(value,), unit="kW", owner_agent_id="A",
+            policy_input=True, valid=True, scope="community" if community else "local",
+            sensor_id="community" if community else "self",
+        )
+    return parts
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("owner_agent_id", "B"), ("scope", "local"), ("sensor_id", "self"),
+    ("age_seconds", 900), ("policy_input", False), ("valid", False),
+    ("estimated", True), ("unit", "kWh"), ("values", (np.nan,)),
+    ("health", "FAILED"), ("values", (-5, -5)),
+])
+def test_community_surplus_needs_authorized_fresh_power(field, bad):
+    from algorithms.ti_marl.policy.household import community_solar_surplus_kw
+
+    readings = _surplus_readings()
+    view = SimpleNamespace(parts_for=lambda site: tuple(readings.values()))
+    assert community_solar_surplus_kw(view, "A") == pytest.approx(0.5)
+    setattr(readings["community_net_power_kw"], field, bad)
+    assert community_solar_surplus_kw(view, "A") == 0
+
+
+@pytest.mark.parametrize("key,value,expected", [
+    ("community_net_power_kw", 1, 0), ("net_power_kw", 1, 0),
+    ("community_pv_power_kw", 0, 0), ("community_pv_power_kw", 3, 0),
+    ("non_shiftable_load_power_kw", 4, 0), ("non_shiftable_load_power_kw", -1, 0),
+    ("net_power_kw", -10, 0.75), ("community_net_power_kw", -25, 2),
+])
+def test_community_surplus_is_bounded_by_both_exports_and_local_pv(key, value, expected):
+    from algorithms.ti_marl.policy.household import community_solar_surplus_kw
+
+    readings = _surplus_readings()
+    readings[key].values = (value,)
+    view = SimpleNamespace(parts_for=lambda site: tuple(readings.values()))
+    assert community_solar_surplus_kw(view, "A") == pytest.approx(expected)
+    readings["duplicate"] = readings[key]
+    assert community_solar_surplus_kw(view, "A") == 0
+
+
+def test_community_surplus_requires_a_positive_gain():
+    from algorithms.configuration.agents import TIMARLActorConfig
+
+    assert not TIMARLActorConfig().stationary_community_surplus
+    with pytest.raises(ValueError, match="positive export solar gain"):
+        TIMARLActorConfig(readout="household_start", stationary_community_surplus=True)
+
+
+def test_community_bonus_is_optional_forecast_limited_and_not_stacked(monkeypatch):
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook
+
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    actor = SimpleNamespace(
+        step_seconds=900, stationary_export_solar_gain=0.1, stationary_community_surplus=False,
+        stationary_solar_peak=False, observe_programme_start_solar=False,
+    )
+    group = SimpleNamespace(module_id="bat", group_id="A:bat", group_type="stationary_storage",
+                            max_charge_power_kw=5)
+    parts = _surplus_readings()
+    state = SimpleNamespace(
+        agent_ids=("A",), parts_for=lambda site: tuple(parts.values()), groups_for=lambda site: [group],
+        electrical_declarations={"A": {"grid_export": {"max": 8, "unit": "kW"}}},
+    )
+
+    def bonus(surplus):
+        state.outlooks = (SiteOutlook("A", ((0.1,), (1.0,), (1 + surplus,)), ((1,),) * 3),)
+        HouseholdActor._contexts(actor, state)
+        return actor.household_inputs[group.group_id][3]
+
+    assert bonus(4) == 0
+    actor.stationary_community_surplus = True
+    assert bonus(4) == pytest.approx(0.1 * 0.5 / 4)
+    assert bonus(0.2) == pytest.approx(0.1 * 0.2 / 4)
+    assert bonus(-0.2) == 0
+    state.electrical_declarations["A"]["grid_export"]["max"] = 3
+    assert bonus(4) == pytest.approx(0.1)
+    del parts["community_net_power_kw"]
+    assert bonus(4) == pytest.approx(0.1)
+    state.electrical_declarations["A"]["grid_export"]["max"] = 8
+    assert bonus(4) == 0

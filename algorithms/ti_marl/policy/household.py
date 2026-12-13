@@ -54,6 +54,40 @@ def solar_charge_window(snapshot, site, peak_threshold_kw):
     return surplus > 0 and surplus >= threshold
 
 
+def community_solar_surplus_kw(snapshot, site):
+    """Scale a home's exported PV surplus by the community net export / PV ratio.
+
+    Only the agent's own admitted meters are available here. The last settled
+    exchange is a preference signal, not a forecast or a physical power bound.
+    """
+    fields = {
+        "pv_power_kw": ("self", "local"),
+        "non_shiftable_load_power_kw": ("self", "local"),
+        "net_power_kw": ("self", "local"),
+        "community_net_power_kw": ("community", "community"),
+        "community_pv_power_kw": ("community", "community"),
+    }
+    meters = {}
+    for part in snapshot.parts_for(site):
+        key = part.observation_id
+        if key not in fields or part.owner_agent_id != site or not part.policy_input:
+            continue
+        if (part.sensor_id, part.scope) != fields[key]:
+            continue
+        if key in meters or part.unit != "kW" or not physical_reading(part):
+            return 0.0
+        meters[key] = part.values[0]
+    if meters.keys() != fields.keys():
+        return 0.0
+    pv, load = meters["pv_power_kw"], meters["non_shiftable_load_power_kw"]
+    community_pv = meters["community_pv_power_kw"]
+    if not community_pv >= pv > load >= 0:
+        return 0.0
+    site_export = max(0.0, -meters["net_power_kw"])
+    community_export = max(0.0, -meters["community_net_power_kw"])
+    return min(pv - load, site_export) * min(1.0, community_export / community_pv)
+
+
 def car_features(group, obs, curves, dt, *, use_partial_outlook=False):
     """Keep the announced departure time and summarise only the issued forecast samples."""
     hours = obs.get("hours_until_departure")
@@ -118,10 +152,12 @@ def dose_bounds(choice, rated_kw):
 class HouseholdActor(JointActor):
     """Per-port continuous EV head and learned adjustments for joint household decisions."""
 
-    def __init__(self, *args, stationary_export_solar_gain=0.0, stationary_solar_peak=False, **kwargs):
+    def __init__(self, *args, stationary_export_solar_gain=0.0, stationary_solar_peak=False,
+                 stationary_community_surplus=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.stationary_export_solar_gain = stationary_export_solar_gain
         self.stationary_solar_peak = stationary_solar_peak
+        self.stationary_community_surplus = stationary_community_surplus
         self.ev_gate = scalar_head(FEATURES + 4, self.d_model)
         self.ev_watts = ContinuousDose(scalar_head(FEATURES + 6, self.d_model))
         self.observe_programme_start_solar = False
@@ -202,10 +238,14 @@ class HouseholdActor(JointActor):
                         z.get("urgency_ratio", 0.0),
                     )
                     if (g.group_type == "stationary_storage" and self.stationary_export_solar_gain
-                            and inputs[4] > 0 and solar_charge_window(
-                                snapshot, site, peak_thresholds.get(site)
-                            )):
-                        solar_bonus = self.stationary_export_solar_gain * inputs[4]
+                            and inputs[4] > 0):
+                        if solar_charge_window(snapshot, site, peak_thresholds.get(site)):
+                            solar_bonus = self.stationary_export_solar_gain * inputs[4]
+                        elif self.stationary_community_surplus:
+                            # Same 4 kW scale as the solar feature. Never stack
+                            # two incentives or amplify a smaller issued surplus.
+                            signal = min(inputs[4], community_solar_surplus_kw(snapshot, site) / 4)
+                            solar_bonus = self.stationary_export_solar_gain * signal
                 self.household_inputs[g.group_id] = (
                     by_port.get(g.group_id),
                     inputs,
