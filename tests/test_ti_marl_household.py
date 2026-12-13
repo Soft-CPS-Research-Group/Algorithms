@@ -138,6 +138,7 @@ def test_ev_head_receives_power_interval_in_its_original_nominal_units():
 def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch):
     import torch
     from torch.distributions import Categorical
+
     from algorithms.ti_marl.policy.household import HouseholdActor
     from algorithms.ti_marl.policy.joint import JointActor
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
@@ -146,7 +147,7 @@ def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch
     monkeypatch.setattr(JointActor, "_distribution", lambda *args: Categorical(logits=torch.zeros(3)))
     actor = SimpleNamespace(
         step_seconds=900, stationary_export_solar_gain=0.1, observe_programme_start_solar=False,
-        stationary_solar_peak=False,
+        stationary_solar_peak=False, stationary_export_feedback=False,
         coordination=torch.zeros(5, 8),
         group_modes={"stationary_storage": ["IDLE", "CHARGE_STATIONARY", "DISCHARGE_STATIONARY"]},
     )
@@ -195,6 +196,7 @@ def test_solar_peak_requires_both_site_meter_and_admitted_forecast(monkeypatch):
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True,
                             stationary_export_solar_gain=0.1, stationary_solar_peak=True,
+                            stationary_export_feedback=False,
                             observe_programme_start_solar=False)
     group = SimpleNamespace(module_id="storage", group_id="A:storage", group_type="stationary_storage",
                             max_charge_power_kw=5)
@@ -243,6 +245,77 @@ def test_solar_peak_requires_a_positive_gain():
         TIMARLActorConfig(readout="household_start", stationary_solar_peak=True)
 
 
+def test_export_feedback_only_changes_the_stationary_discharge_density(monkeypatch):
+    import torch
+    from torch.distributions import Beta, Categorical
+
+    from algorithms.configuration.agents import TIMARLActorConfig
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import Choice, JointActor
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook
+
+    assert TIMARLActorConfig().stationary_export_feedback is False
+    with pytest.raises(ValueError, match="household actor"):
+        TIMARLActorConfig(stationary_export_feedback=True)
+    config = TIMARLActorConfig(readout="household_start", stationary_export_feedback=True)
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    monkeypatch.setattr(JointActor, "_distribution", lambda self, ctx, state, c:
+                        Categorical(logits=torch.zeros(3)) if c.stage == "mode" else Beta(2.0, 2.0))
+    actor = SimpleNamespace(
+        step_seconds=900, stationary_export_solar_gain=0.0, observe_programme_start_solar=False,
+        stationary_solar_peak=False, stationary_export_feedback=config.stationary_export_feedback,
+        coordination=torch.zeros(5, 8, requires_grad=True),
+        group_modes={"stationary_storage": ["IDLE", "CHARGE_STATIONARY", "DISCHARGE_STATIONARY"]},
+    )
+    group = SimpleNamespace(module_id="battery_1", group_id="A:battery_1", group_type="stationary_storage",
+                            max_charge_power_kw=5.0, max_discharge_power_kw=5.0)
+
+    def part(sensor, name, value):
+        return SimpleNamespace(
+            observation_id=name, values=(value,), sensor_id=sensor, owner_agent_id="A",
+            policy_input=True, valid=True, unit="kW", scope="community" if sensor == "community" else "local",
+        )
+
+    # Last settled measurements near the November export spike.
+    site = part("self", "net_power_kw", -2.549745)
+    community = part("community", "community_net_power_kw", -12.563)
+    battery = part("battery_1", "last_applied_power_kw", -2.486163)
+    readings = [site, community, battery]
+    snapshot = SimpleNamespace(
+        agent_ids=("A",), parts_for=lambda s: readings, groups_for=lambda s: [group],
+        outlooks=(SiteOutlook("A", ((0.08,), (0.18,), (0.25,)), ((1,),) * 3),),
+    )
+
+    def dist(mode=2, stage="power"):
+        HouseholdActor._contexts(actor, snapshot)
+        c = Choice(group.group_id, group.group_type, stage, mode, (0, 1, 2))
+        return HouseholdActor._distribution(actor, torch.zeros(1), None, c)
+
+    expected = 1 / (1 + np.exp(2.486163 / 5))
+    assert dist().mean.item() == pytest.approx(expected)
+    assert dist(mode=1).mean.item() == 0.5
+    assert dist(stage="mode").probs.tolist() == pytest.approx([1 / 3] * 3)
+    dist().log_prob(torch.tensor(0.7)).backward()
+    assert torch.isfinite(actor.coordination.grad).all() and actor.coordination.grad[4, 0] != 0
+    for channel in readings:
+        for key, value in (("unit", "kWh"), ("policy_input", False), ("owner_agent_id", "B"),
+                           ("valid", False), ("age_seconds", 900), ("values", (float("nan"),)),
+                           ("estimated", True), ("values", (0.1,)), ("scope", "foreign")):
+            with monkeypatch.context() as change:
+                change.setattr(channel, key, value, raising=False)
+                assert dist().mean.item() == 0.5
+    with monkeypatch.context() as change:
+        change.setattr(community, "values", (-0.5,))
+        assert dist().mean.item() == pytest.approx(1 / (1 + np.exp(0.1)))
+    readings.append(part("battery_2", "last_applied_power_kw", 4.0))
+    assert dist().mean.item() == pytest.approx(expected)
+    readings.append(battery)
+    assert dist().mean.item() == 0.5
+    readings.remove(battery)
+    actor.stationary_export_feedback = False
+    assert dist().mean.item() == 0.5
+
+
 def test_partial_ev_forecast_uses_announced_departure_and_only_issued_prices():
     group = SimpleNamespace(max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     car = dict(connected_state=1, hours_until_departure=48, connected_ev_required_soc_departure=0.8,
@@ -266,6 +339,7 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True, stationary_solar_peak=False,
+                            stationary_export_feedback=False,
                             observe_programme_start_solar=True, stationary_export_solar_gain=0.1)
     ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session",
                          max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})

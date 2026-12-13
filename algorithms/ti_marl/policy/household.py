@@ -54,6 +54,34 @@ def solar_charge_window(snapshot, site, peak_threshold_kw):
     return surplus > 0 and surplus >= threshold
 
 
+def discharge_export_fraction(snapshot, site, group):
+    """Scale overlapping battery discharge and local and community exports by the rating.
+
+    All readings describe the last settled interval. This is a preference signal,
+    not an attribution of exported energy or a limit on the next action.
+    """
+    rating = group.max_discharge_power_kw
+    if not np.isfinite(rating) or rating <= 0:
+        return 0.0
+    required = {
+        ("self", "net_power_kw"): "local",
+        ("community", "community_net_power_kw"): "community",
+        (group.module_id, "last_applied_power_kw"): "local",
+    }
+    values = {}
+    for part in snapshot.parts_for(site):
+        key = (part.sensor_id, part.observation_id)
+        if key not in required or part.owner_agent_id != site:
+            continue
+        if (key in values or not part.policy_input or part.scope != required[key]
+                or part.unit != "kW" or not physical_reading(part)):
+            return 0.0
+        values[key] = -part.values[0]
+    if values.keys() != required.keys():
+        return 0.0
+    return max(0.0, min(rating, *values.values())) / rating
+
+
 def car_features(group, obs, curves, dt, *, use_partial_outlook=False):
     """Keep the announced departure time and summarise only the issued forecast samples."""
     hours = obs.get("hours_until_departure")
@@ -118,10 +146,12 @@ def dose_bounds(choice, rated_kw):
 class HouseholdActor(JointActor):
     """Per-port continuous EV head and learned adjustments for joint household decisions."""
 
-    def __init__(self, *args, stationary_export_solar_gain=0.0, stationary_solar_peak=False, **kwargs):
+    def __init__(self, *args, stationary_export_solar_gain=0.0, stationary_solar_peak=False,
+                 stationary_export_feedback=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.stationary_export_solar_gain = stationary_export_solar_gain
         self.stationary_solar_peak = stationary_solar_peak
+        self.stationary_export_feedback = stationary_export_feedback
         self.ev_gate = scalar_head(FEATURES + 4, self.d_model)
         self.ev_watts = ContinuousDose(scalar_head(FEATURES + 6, self.d_model))
         self.observe_programme_start_solar = False
@@ -170,6 +200,7 @@ class HouseholdActor(JointActor):
                 curve = ev_curve if g.group_id in by_port else household_curve
                 inputs = None
                 solar_bonus = 0.0
+                export_fraction = 0.0
                 if curve is not None:
                     duration = min(24, curve.shape[1])
                     p, load, pv = curve[:, :duration]
@@ -206,17 +237,20 @@ class HouseholdActor(JointActor):
                                 snapshot, site, peak_thresholds.get(site)
                             )):
                         solar_bonus = self.stationary_export_solar_gain * inputs[4]
+                    if g.group_type == "stationary_storage" and self.stationary_export_feedback:
+                        export_fraction = discharge_export_fraction(snapshot, site, g)
                 self.household_inputs[g.group_id] = (
                     by_port.get(g.group_id),
                     inputs,
                     g.max_charge_power_kw,
                     solar_bonus,
+                    export_fraction,
                 )
         return contexts
 
     def _distribution(self, context, state, c):
         base = JointActor._distribution(self, context, state, c)
-        ev, inputs, rated_kw, solar_bonus = self.household_inputs[c.group_id]
+        ev, inputs, rated_kw, solar_bonus, export_fraction = self.household_inputs[c.group_id]
         if inputs is None:
             return base
         x = context.new_tensor(inputs)
@@ -238,7 +272,10 @@ class HouseholdActor(JointActor):
         if c.group_type == "stationary_storage" and c.stage == "power":
             # A separate learned magnitude can reduce a discharge even when the
             # physical decoder has enough headroom for the full battery rating.
-            shift = (self.coordination[4] @ x).clamp(-10, 10)
+            shift = self.coordination[4] @ x
+            if export_fraction and modes[c.mode] == "DISCHARGE_STATIONARY":
+                shift = shift - export_fraction
+            shift = shift.clamp(-10, 10)
             return Beta(
                 base.concentration1 * shift.clamp_min(0).exp(),
                 base.concentration0 * (-shift).clamp_min(0).exp(),
