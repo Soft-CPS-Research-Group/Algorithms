@@ -993,6 +993,30 @@ def test_continuous_ev_witness_must_obey_modes_and_certify_objective():
     assert model.verify(result) and result[power] == pytest.approx(4)
 
 
+@pytest.mark.parametrize("offset", [0, 900, 1800, 2700])
+def test_ev_just_below_floor_keeps_a_feasible_charge_after_idle(offset):
+    charge = PowerMode("CHARGE_EV", 1, 1.38, 3.68, 3.68)
+    car = Equipment(
+        "EV1", (IDLE, charge), Battery(60, 45 - 5e-7, charge_efficiency=0.95 * 0.96**0.5),
+        90 * 900 - offset, 45, requested_departure_kwh=48,
+    )
+    phase = PowerLimit("L2", {"EV1": 1.0}, "import", 3.68, constant=True, scope="phase")
+    site = SiteReservation(
+        SiteInputs((car,), (phase,)), rolling_service_reserve=True, block_offset_seconds=offset,
+    )
+    assert site.protected["EV1"] == 1
+    if offset == 2700:
+        # The hourly pacing target now requires charging immediately.
+        assert site.admissible_modes("EV1") == ("CHARGE_EV",)
+        site.select_mode("EV1", "CHARGE_EV")
+        assert site.early["EV1"] == 900
+    else:
+        assert "IDLE" in site.admissible_modes("EV1")
+        site.select_mode("EV1", "IDLE")
+        assert site.early["EV1"] == 1800
+        assert ("EV1", 1, "CHARGE_EV") in site.calendar
+
+
 def test_fixed_charger_calendar_preserves_continuous_power_tolerance():
     from algorithms.ti_marl.runtime.reservation_solver import LinearModel, ReservationInfeasible
 

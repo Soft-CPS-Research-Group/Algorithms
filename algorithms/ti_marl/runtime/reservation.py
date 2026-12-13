@@ -1008,9 +1008,13 @@ class SiteReservation:
             lo, hi = self.model.bounds[col]
             if target > hi + 1e-8:
                 return False
-            self.model.bound(col, max(lo, min(target, hi)), hi)
+            required = max(lo, min(target, hi))
+            self.model.bound(col, required, hi)
             try:
-                if not self.model.verify(self.witness):
+                # The generic witness check allows 1e-6. A smaller real EV
+                # deficit can still invalidate this earlier deadline when the
+                # calendar is solved at the stricter MIP tolerance.
+                if self.witness[col] < required - 1e-8 or not self.model.verify(self.witness):
                     self.witness = self.model.solve()
                 return True
             except ReservationInfeasible:
