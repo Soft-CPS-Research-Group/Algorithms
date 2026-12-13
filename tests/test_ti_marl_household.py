@@ -102,7 +102,8 @@ def test_appliance_distinguishes_solar_at_start_from_same_energy_later(monkeypat
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
-    actor = SimpleNamespace(step_seconds=900, observe_programme_start_solar=True, ev_tariff_delay_gain=0.0)
+    actor = SimpleNamespace(step_seconds=900, observe_programme_start_solar=True,
+                            ev_tariff_delay_gain=0.0, ev_minimum_charge_gain=0.0)
     group = SimpleNamespace(
         module_id="washer", group_id="A:washer", group_type="deferrable", max_charge_power_kw=0.0
     )
@@ -157,7 +158,8 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True,
-                            observe_programme_start_solar=True, ev_tariff_delay_gain=0.0)
+                            observe_programme_start_solar=True, ev_tariff_delay_gain=0.0,
+                            ev_minimum_charge_gain=0.0)
     ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session",
                          max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     battery = SimpleNamespace(module_id="battery", group_id="A:battery", group_type="stationary_storage",
@@ -296,7 +298,8 @@ def test_only_admitted_tariffs_influence_an_optional_single_ev_decision(monkeypa
                         lambda self, ctx, state, c: Categorical(logits=torch.zeros(len(c.allowed))))
     actor = SimpleNamespace(
         step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True,
-        ev_tariff_delay_gain=0.0, coordination=torch.zeros(5, 8), ev_gate=lambda features: torch.zeros(1),
+        ev_tariff_delay_gain=0.0, ev_minimum_charge_gain=0.0,
+        coordination=torch.zeros(5, 8), ev_gate=lambda features: torch.zeros(1),
         group_modes={"ev_session": ["IDLE", "CHARGE_EV", "DISCHARGE_EV"]},
     )
     ev = SimpleNamespace(
@@ -338,3 +341,95 @@ def test_only_admitted_tariffs_influence_an_optional_single_ev_decision(monkeypa
     assert odds() == 0
     groups[1].enabled = False
     assert odds() == pytest.approx(-0.9)
+
+
+def test_minimum_charge_gain_is_optional_and_household_only():
+    from algorithms.configuration.agents import TIMARLActorConfig
+
+    assert TIMARLActorConfig().ev_minimum_charge_gain == 0
+    with pytest.raises(ValueError, match="household"):
+        TIMARLActorConfig(ev_minimum_charge_gain=1)
+    for bad in (-1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            TIMARLActorConfig(readout="household_start", ev_minimum_charge_gain=bad)
+    assert TIMARLActorConfig(readout="household", ev_minimum_charge_gain=2).ev_minimum_charge_gain == 2
+
+
+def test_minimum_charge_compares_energy_in_full_power_quarters():
+    from algorithms.ti_marl.policy.household import minimum_charge_signal
+
+    # 1.38 kW at the port stores 0.321 kWh in one quarter.
+    def signal(remaining_kwh):
+        ev = (remaining_kwh / (0.25 * 3.68 * 0.95 * np.sqrt(0.96)),)
+        return minimum_charge_signal(ev, 3.68, 1.38)
+
+    assert signal(0.00284) == pytest.approx(0.98231, abs=1e-4)
+    assert signal(0.45708) == 0
+    assert signal(0) == signal(-0.05) == 1
+    assert minimum_charge_signal((0.125,), 4, 1) == 0
+    assert minimum_charge_signal((0.0625,), 4, 1) == pytest.approx(0.5)
+    for invalid in (None, float("nan"), float("inf"), -1, 0, 5):
+        assert minimum_charge_signal((0.01,), 4, invalid) == 0
+
+
+def test_minimum_charge_adjusts_only_free_modes_with_a_measured_port_limit(monkeypatch):
+    import torch
+    from torch.distributions import Categorical
+
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import PUBLISHED, SiteOutlook
+
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    monkeypatch.setattr(JointActor, "_distribution",
+                        lambda self, ctx, state, c: Categorical(logits=torch.zeros(len(c.allowed))))
+    actor = SimpleNamespace(
+        step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True,
+        ev_tariff_delay_gain=1, ev_minimum_charge_gain=0, coordination=torch.zeros(5, 8),
+        ev_gate=lambda features: torch.zeros(1),
+        group_modes={"ev_session": ["IDLE", "CHARGE_EV", "DISCHARGE_EV"]},
+    )
+    ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session", enabled=True,
+                         output_unconfirmed=False,
+                         max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
+    car = dict(connected_state=1, hours_until_departure=1.25, connected_ev_required_soc_departure=0.75,
+               connected_ev_soc=0.75 - 0.0625 / 12, connected_ev_battery_capacity_kwh=12,
+               charger_efficiency_ratio=1, min_charging_power_kw=1)
+    parts = [SimpleNamespace(valid=True, values=(value,), sensor_id="port", observation_id=name,
+                             unit="kW", owner_agent_id="A", policy_input=True)
+             for name, value in car.items()]
+    values = np.ones((3, 5))
+    view = SimpleNamespace(
+        agent_ids=("A",), parts_for=lambda site: parts, groups_for=lambda site: (ev,),
+        outlooks=(SiteOutlook("A", values, np.full_like(values, PUBLISHED)),),
+    )
+    choice = SimpleNamespace(group_id="A:port", group_type="ev_session", stage="mode",
+                             allowed=(0, 1), margins_kw=(10.0, 4.0))
+
+    def logits():
+        HouseholdActor._contexts(actor, view)
+        return HouseholdActor._distribution(actor, torch.zeros(1), None, choice).logits
+
+    neutral = logits()
+    actor.ev_minimum_charge_gain = 2.0
+    x = logits()
+    assert float(x[1] - x[0]) == pytest.approx(-1)
+    assert torch.equal(x, logits())
+    choice.allowed = (1,)
+    assert logits().tolist() == [0]
+    choice.allowed = (0, 1, 2)
+    assert torch.allclose(logits(), torch.full((3,), -np.log(3)))
+    choice.allowed = (0, 1)
+    ev.output_unconfirmed = True
+    assert torch.equal(neutral, logits())
+    ev.output_unconfirmed = False
+    parts.append(SimpleNamespace(**{**vars(parts[-1]), "values": (3.0,)}))
+    assert torch.equal(neutral, logits())
+    parts.pop()
+    for field, value in (("unit", "kWh"), ("policy_input", False), ("owner_agent_id", "B"),
+                         ("age_seconds", 900), ("estimated", True), ("sensor_id", "other")):
+        with monkeypatch.context() as context:
+            context.setattr(parts[-1], field, value, raising=False)
+            assert torch.equal(neutral, logits())
+    parts.pop()
+    assert torch.equal(neutral, logits())

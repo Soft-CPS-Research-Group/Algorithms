@@ -12,7 +12,7 @@ from torch.distributions import Beta, Categorical
 from algorithms.ti_marl.policy.ev_dose import FEATURES, ContinuousDose, scalar_head
 from algorithms.ti_marl.policy.joint import JointActor
 from algorithms.ti_marl.runtime.forecasts import PUBLISHED, policy_forecast_series
-from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor
+from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor, physical_reading
 
 
 def car_features(group, obs, curves, dt, *, use_partial_outlook=False):
@@ -109,12 +109,28 @@ def ev_tariff_signal(ev, prices, rated_kw, battery_kw, margins_kw):
     return max(0.0, (prices[0] - boundary) / 0.1) * (1.0 - solar_share)
 
 
+def minimum_charge_signal(ev, rated_kw, minimum_kw):
+    """Estimate when even the smallest quarter-hour charge increases target error.
+
+    Both remaining demand and minimum charge use full-power quarters.
+    car_features already accounts for the charger and battery efficiencies.
+    The preference tapers to zero at equal absolute errors for charging and waiting.
+    """
+    need = ev[0]
+    if minimum_kw is None or not all(np.isfinite(v) for v in (need, rated_kw, minimum_kw)):
+        return 0.0
+    if not 0 < minimum_kw <= rated_kw:
+        return 0.0
+    return max(0.0, 1.0 - 2 * max(0.0, need) * rated_kw / minimum_kw)
+
+
 class HouseholdActor(JointActor):
     """Per-port continuous EV head and learned adjustments for joint household decisions."""
 
-    def __init__(self, *args, ev_tariff_delay_gain=0.0, **kwargs):
+    def __init__(self, *args, ev_tariff_delay_gain=0.0, ev_minimum_charge_gain=0.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.ev_tariff_delay_gain = ev_tariff_delay_gain
+        self.ev_minimum_charge_gain = ev_minimum_charge_gain
         self.ev_gate = scalar_head(FEATURES + 4, self.d_model)
         self.ev_watts = ContinuousDose(scalar_head(FEATURES + 6, self.d_model))
         self.observe_programme_start_solar = False
@@ -142,9 +158,17 @@ class HouseholdActor(JointActor):
                 partial_ev_curves[curve.site] = np.asarray(values)[:, :stop]
         self.household_inputs = {}
         self.ev_tariff_inputs = {}
+        self.ev_minimum_penalties = {}
         for site in snapshot.agent_ids:
             obs = _parts_by_sensor(snapshot, site)
             groups = snapshot.groups_for(site)
+            minimum_kw = {}
+            if self.ev_minimum_charge_gain:
+                for part in snapshot.parts_for(site):
+                    if (part.observation_id == "min_charging_power_kw" and part.owner_agent_id == site
+                            and part.policy_input and part.unit == "kW" and physical_reading(part)):
+                        # Conflicting declarations cannot justify reducing a charge.
+                        minimum_kw[part.sensor_id] = None if part.sensor_id in minimum_kw else part.values[0]
             household_curve = curves.get(site)
             ev_curve = partial_ev_curves.get(site, household_curve)
             outstanding = []
@@ -157,6 +181,10 @@ class HouseholdActor(JointActor):
                     )
                     if x is not None:
                         outstanding.append((g.group_id, x))
+                        if g.module_id in minimum_kw and g.enabled and not g.output_unconfirmed:
+                            signal = minimum_charge_signal(x, g.max_charge_power_kw, minimum_kw[g.module_id])
+                            if signal:
+                                self.ev_minimum_penalties[g.group_id] = self.ev_minimum_charge_gain * signal
             by_port = dict(outstanding)
             if site in tariffs:
                 ports = [g for g in groups if g.group_type == "ev_session" and g.enabled]
@@ -221,10 +249,13 @@ class HouseholdActor(JointActor):
             if c.stage == "mode":
                 gate = self.ev_gate(features).squeeze() + self.coordination[0] @ x
                 active = modes.index("CHARGE_EV")
-                if c.group_id in self.ev_tariff_inputs and {modes[i] for i in c.allowed} == {"IDLE", "CHARGE_EV"}:
-                    prices, battery_kw = self.ev_tariff_inputs[c.group_id]
-                    signal = ev_tariff_signal(ev, prices, rated_kw, battery_kw, c.margins_kw)
-                    gate = gate - self.ev_tariff_delay_gain * signal
+                if {modes[i] for i in c.allowed} == {"IDLE", "CHARGE_EV"}:
+                    if c.group_id in self.ev_tariff_inputs:
+                        prices, battery_kw = self.ev_tariff_inputs[c.group_id]
+                        signal = ev_tariff_signal(ev, prices, rated_kw, battery_kw, c.margins_kw)
+                        gate = gate - self.ev_tariff_delay_gain * signal
+                    if c.group_id in self.ev_minimum_penalties:
+                        gate = gate - self.ev_minimum_penalties[c.group_id]
                 return Categorical(
                     logits=base.logits + gate * x.new_tensor([i == active for i in c.allowed])
                 )

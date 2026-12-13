@@ -230,8 +230,9 @@ class TypedController(BaseAgent):
                 )
             ),
         )
-        if actor_cfg.get("ev_tariff_delay_gain"):
-            self.actor_constructor["ev_tariff_delay_gain"] = actor_cfg["ev_tariff_delay_gain"]
+        for option in ("ev_tariff_delay_gain", "ev_minimum_charge_gain"):
+            if actor_cfg.get(option):
+                self.actor_constructor[option] = actor_cfg[option]
         self.actor = actor_class(self.compiler.type_registry, **self.actor_constructor).to(self.device)
         rolling = hyper.get("rolling_service_reserve")
         if rolling is None:
