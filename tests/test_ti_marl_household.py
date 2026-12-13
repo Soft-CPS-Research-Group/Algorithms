@@ -103,7 +103,7 @@ def test_appliance_distinguishes_solar_at_start_from_same_energy_later(monkeypat
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, observe_programme_start_solar=True,
-                            stationary_solar_peak=False)
+                            stationary_solar_peak=False, ev_phase_headroom_ratio=0.0)
     group = SimpleNamespace(
         module_id="washer", group_id="A:washer", group_type="deferrable", max_charge_power_kw=0.0
     )
@@ -138,6 +138,7 @@ def test_ev_head_receives_power_interval_in_its_original_nominal_units():
 def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch):
     import torch
     from torch.distributions import Categorical
+
     from algorithms.ti_marl.policy.household import HouseholdActor
     from algorithms.ti_marl.policy.joint import JointActor
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
@@ -146,7 +147,7 @@ def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch
     monkeypatch.setattr(JointActor, "_distribution", lambda *args: Categorical(logits=torch.zeros(3)))
     actor = SimpleNamespace(
         step_seconds=900, stationary_export_solar_gain=0.1, observe_programme_start_solar=False,
-        stationary_solar_peak=False,
+        stationary_solar_peak=False, ev_phase_headroom_ratio=0.0,
         coordination=torch.zeros(5, 8),
         group_modes={"stationary_storage": ["IDLE", "CHARGE_STATIONARY", "DISCHARGE_STATIONARY"]},
     )
@@ -195,7 +196,7 @@ def test_solar_peak_requires_both_site_meter_and_admitted_forecast(monkeypatch):
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True,
                             stationary_export_solar_gain=0.1, stationary_solar_peak=True,
-                            observe_programme_start_solar=False)
+                            ev_phase_headroom_ratio=0.0, observe_programme_start_solar=False)
     group = SimpleNamespace(module_id="storage", group_id="A:storage", group_type="stationary_storage",
                             max_charge_power_kw=5)
     readings = [
@@ -266,7 +267,7 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True, stationary_solar_peak=False,
-                            observe_programme_start_solar=True, stationary_export_solar_gain=0.1)
+                            ev_phase_headroom_ratio=0.0, observe_programme_start_solar=True, stationary_export_solar_gain=0.1)
     ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session",
                          max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     battery = SimpleNamespace(module_id="battery", group_id="A:battery", group_type="stationary_storage",
@@ -350,3 +351,151 @@ def test_core30_warm_start_changes_only_ev_heads_and_survives_reload(tmp_path, m
     saved = torch.load(trained.save_checkpoint(str(tmp_path / "save"), 8), weights_only=False)
     assert saved["ev_initialisation_sha256"] == digest
     assert saved["learner"]["actor_optimizer"]["state"] == {}
+
+
+def test_phase_margin_is_opt_in_for_household_readouts():
+    from algorithms.configuration.agents import TIMARLActorConfig
+
+    assert TIMARLActorConfig().ev_phase_headroom_ratio == 0
+    with pytest.raises(ValueError, match="household actor"):
+        TIMARLActorConfig(ev_phase_headroom_ratio=0.1)
+    for invalid in (-0.1, 1.01, np.nan, np.inf):
+        with pytest.raises(ValueError):
+            TIMARLActorConfig(readout="household_start", ev_phase_headroom_ratio=invalid)
+    assert TIMARLActorConfig(readout="household", ev_phase_headroom_ratio=0.1).ev_phase_headroom_ratio == 0.1
+
+
+def _shared_phase():
+    port = SimpleNamespace(group_id="A:ev", group_type="ev_session", enabled=True,
+                           phase_weights=(("L1", 0), ("L2", 1)))
+    washer = SimpleNamespace(module_id="wm", group_type="deferrable", enabled=True,
+                             phase_weights=(("L1", 0.5), ("L2", 0.5)))
+    parts = [
+        SimpleNamespace(observation_id=key, owner_agent_id="A", sensor_id="wm",
+                        valid=True, policy_input=True, values=(0.0,))
+        for key in ("pending", "running")
+    ]
+    return port, washer, parts, SimpleNamespace(parts_for=lambda site: parts)
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("owner_agent_id", "B"), ("sensor_id", "other"), ("policy_input", False),
+    ("valid", False), ("age_seconds", 900), ("estimated", True), ("health", "MISSING"),
+    ("values", (np.nan,)), ("values", (1.0,)), ("values", (-1.0,)),
+])
+def test_phase_margin_requires_idle_admitted_appliance_meters(field, bad):
+    from algorithms.ti_marl.policy.household import shared_appliance_port
+
+    port, washer, parts, view = _shared_phase()
+    assert shared_appliance_port(view, "A", [port, washer]) == "A:ev"
+    for part in parts:
+        before = vars(part).copy()
+        setattr(part, field, bad)
+        assert shared_appliance_port(view, "A", [port, washer]) is None
+        vars(part).clear()
+        vars(part).update(before)
+
+
+def test_phase_margin_requires_a_unique_port_and_shared_phase():
+    from algorithms.ti_marl.policy.household import shared_appliance_port
+
+    port, washer, parts, view = _shared_phase()
+    assert shared_appliance_port(view, "A", [port, washer, port]) is None
+    assert shared_appliance_port(view, "A", [port]) is None
+    assert shared_appliance_port(view, "A", [washer]) is None
+    washer.phase_weights = (("L1", 1),)
+    assert shared_appliance_port(view, "A", [port, washer]) is None
+    port.phase_weights = (("L1", 0.5), ("L2", 0.5))
+    assert shared_appliance_port(view, "A", [port, washer]) is None
+    port.phase_weights = (("L1", 1),)
+    assert shared_appliance_port(view, "A", [port, washer]) == "A:ev"
+    parts.append(parts[0])
+    assert shared_appliance_port(view, "A", [port, washer]) is None
+    del parts[1:]
+    assert shared_appliance_port(view, "A", [port, washer]) is None
+
+
+def test_phase_margin_before_a_single_quarter_start_preserves_ev_service_and_gradients():
+    import torch
+    from torch.distributions import Beta
+
+    from algorithms.ti_marl.policy.household import phase_aware_dose
+
+    # Active L2 constraint, EV and idle appliance, before any new request is visible.
+    choice = SimpleNamespace(lower=1.38 / 7.36, upper=4.31866638 / 7.36, scale_kw=7.36,
+                             margins_kw=(12.956, 4.31866638))
+    a = torch.tensor(43.36586604, dtype=torch.float64, requires_grad=True)
+    b = torch.tensor(1.04451454, dtype=torch.float64, requires_grad=True)
+    dose = Beta(a, b)
+    need = 44.15405276 / (0.25 * 7.36 * 0.95 * 0.96 ** 0.5)
+    result = phase_aware_dose(dose, choice, (need, 15.5), 7.36, 0.1)
+    kw = 1.38 + (4.31866638 - 1.38) * result.mean.item()
+    assert kw == pytest.approx(3.8414, abs=1e-4)
+    assert kw > need * 7.36 / (4 * 15.5)
+    assert 13.22 / 3 - 0.24533 / 3 - kw > 0.988 / 3
+    assert (result.concentration1 + result.concentration0).item() == pytest.approx((a + b).item())
+    result.log_prob(torch.tensor(0.7)).backward()
+    assert torch.isfinite(a.grad) and torch.isfinite(b.grad)
+
+
+def test_phase_margin_leaves_terminal_doses_tight_departures_and_other_limits_alone():
+    from torch.distributions import Beta
+
+    from algorithms.ti_marl.policy.household import phase_aware_dose
+
+    choice = SimpleNamespace(lower=0.25, upper=0.5, scale_kw=8.0, margins_kw=(10.0, 4.0))
+    dose = Beta(8.0, 2.0)
+    assert phase_aware_dose(dose, choice, (6, 4), 8, 0) is dose
+    assert phase_aware_dose(dose, choice, (2.1, 4), 8, 0.1) is dose
+    assert phase_aware_dose(dose, choice, (9, 4), 8, 0.1) is dose
+    assert phase_aware_dose(dose, choice, (8, 4), 8, 0.1) is dose
+    assert phase_aware_dose(dose, choice, (6, 0), 8, 0.1) is dose
+    low = Beta(1.0, 9.0)
+    assert phase_aware_dose(low, choice, (6, 4), 8, 0.1).mean.item() == low.mean.item()
+    for margins in ((None, 4), (10, None), (4, 4), (10, 4.1), (10, 8)):
+        choice.margins_kw = margins
+        assert phase_aware_dose(dose, choice, (6, 4), 8, 0.1) is dose
+
+
+def test_household_applies_phase_preference_only_while_washer_is_idle(monkeypatch):
+    import torch
+    from torch.distributions import Beta
+
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook
+
+    port, washer, parts, state = _shared_phase()
+    port.module_id, port.max_charge_power_kw = "car", 8.0
+    port.reservation_profile = {"battery_efficiency": 1.0}
+    washer.group_id, washer.max_charge_power_kw = "A:wm", 0.0
+    for name, value in {
+        "hours_until_departure": 4.0, "connected_state": 1, "charger_efficiency_ratio": 1.0,
+        "connected_ev_required_soc_departure": 0.8, "connected_ev_soc": 0.5,
+        "connected_ev_battery_capacity_kwh": 40.0,
+    }.items():
+        parts.append(SimpleNamespace(sensor_id="car", observation_id=name, valid=True,
+                                     values=(value,), owner_agent_id="A", policy_input=True))
+    state.agent_ids = ("A",)
+    state.groups_for = lambda site: [port, washer]
+    state.outlooks = (SiteOutlook("A", np.ones((3, 16)), np.ones((3, 16))),)
+    actor = SimpleNamespace(
+        step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=False,
+        stationary_solar_peak=False, stationary_export_solar_gain=0.0, ev_phase_headroom_ratio=0.0,
+        ev_watts=lambda inputs: torch.zeros(1), group_modes={"ev_session": ["IDLE", "CHARGE_EV"]},
+    )
+    choice = SimpleNamespace(group_id="A:ev", group_type="ev_session", stage="power", mode=1,
+                             lower=0.25, upper=0.5, scale_kw=8.0, margins_kw=(10.0, 4.0))
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    monkeypatch.setattr(JointActor, "_distribution", lambda *args: Beta(8.0, 2.0))
+
+    def mean_kw():
+        HouseholdActor._contexts(actor, state)
+        dose = HouseholdActor._distribution(actor, torch.zeros(1), None, choice)
+        return 2.0 + 2.0 * dose.mean.item()
+
+    assert mean_kw() == pytest.approx(3.6)
+    actor.ev_phase_headroom_ratio = 0.1
+    assert mean_kw() == pytest.approx(3.36)
+    parts[0].values = (1.0,)
+    assert mean_kw() == pytest.approx(3.6)
