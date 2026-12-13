@@ -264,6 +264,19 @@ def test_ev_price_stops_at_the_first_unpublished_or_missing_slot(channel, qualit
     assert published_prices(samples, mask).size == 0
 
 
+def test_tariff_buffer_requires_whole_nonnegative_quarters_and_a_tariff_gain():
+    from algorithms.configuration.agents import TIMARLActorConfig
+
+    assert TIMARLActorConfig().ev_tariff_buffer_quarters == 0
+    with pytest.raises(ValueError, match="requires an enabled EV tariff delay"):
+        TIMARLActorConfig(readout="household_start", ev_tariff_buffer_quarters=2)
+    options = dict(readout="household_start", ev_tariff_delay_gain=1)
+    for bad in (-1, 0.5, True, "2", np.inf):
+        with pytest.raises(ValueError):
+            TIMARLActorConfig(**options, ev_tariff_buffer_quarters=bad)
+    assert TIMARLActorConfig(**options, ev_tariff_buffer_quarters=2).ev_tariff_buffer_quarters == 2
+
+
 def test_ev_tariff_signal_uses_one_spare_quarter_and_the_binding_rating():
     from algorithms.ti_marl.policy.household import ev_tariff_signal
 
@@ -298,7 +311,7 @@ def test_only_admitted_tariffs_influence_an_optional_single_ev_decision(monkeypa
                         lambda self, ctx, state, c: Categorical(logits=torch.zeros(len(c.allowed))))
     actor = SimpleNamespace(
         step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True,
-        ev_tariff_delay_gain=0.0, ev_minimum_charge_gain=0.0,
+        ev_tariff_delay_gain=0.0, ev_tariff_buffer_quarters=0, ev_minimum_charge_gain=0.0,
         coordination=torch.zeros(5, 8), ev_gate=lambda features: torch.zeros(1),
         group_modes={"ev_session": ["IDLE", "CHARGE_EV", "DISCHARGE_EV"]},
     )
@@ -327,6 +340,14 @@ def test_only_admitted_tariffs_influence_an_optional_single_ev_decision(monkeypa
     assert odds() == 0
     actor.ev_tariff_delay_gain = 1.0
     assert odds() == pytest.approx(-0.9)
+    original_features = actor.household_inputs[ev.group_id][0]
+    actor.ev_tariff_buffer_quarters = 2
+    assert odds() == 0
+    assert actor.household_inputs[ev.group_id][0] == original_features
+    actor.ev_tariff_buffer_quarters = 10
+    assert odds() == 0
+    assert len(actor.ev_tariff_inputs[ev.group_id][0]) == 0
+    actor.ev_tariff_buffer_quarters = 0
     raw[0] = 100
     values[0, -1] = -10
     assert odds() == pytest.approx(-0.9)
@@ -341,6 +362,53 @@ def test_only_admitted_tariffs_influence_an_optional_single_ev_decision(monkeypa
     assert odds() == 0
     groups[1].enabled = False
     assert odds() == pytest.approx(-0.9)
+
+    # A shorter published prefix is usable in full when the departure is distant.
+    actor.ev_tariff_buffer_quarters = 2
+    hours = next(part for part in parts if part.observation_id == "hours_until_departure")
+    hours.values = (2.5,)
+    mask[0, 5] = 0
+    assert odds() == pytest.approx(-0.9)
+    hours.values = (1.74,)
+    assert odds() == 0
+    assert len(actor.ev_tariff_inputs[ev.group_id][0]) == 4
+
+
+def test_tariff_delay_near_uncertain_departure_keeps_the_existing_charge_preference(monkeypatch):
+    from algorithms.ti_marl.policy.household import HouseholdActor, ev_tariff_signal
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import PUBLISHED, SiteOutlook
+
+    # PT-S0001, quarter 216. The announced connection lasts 12 quarters.
+    # Six cheap quarters remain before a 30-minute buffer, with no spare.
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    actor = SimpleNamespace(
+        step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True,
+        ev_tariff_delay_gain=1, ev_minimum_charge_gain=0, ev_tariff_buffer_quarters=0,
+    )
+    ev = SimpleNamespace(
+        module_id="port", group_id="A:port", group_type="ev_session", enabled=True,
+        max_charge_power_kw=3.68, reservation_profile={"battery_efficiency": 0.96, "ev_battery_rating_kw": 10.488},
+    )
+    car = dict(connected_state=1, hours_until_departure=3, connected_ev_required_soc_departure=0.56317693,
+               connected_ev_soc=0.56317693 - 4.95634 / 82, connected_ev_battery_capacity_kwh=82,
+               charger_efficiency_ratio=0.95)
+    parts = [SimpleNamespace(valid=True, values=(value,), sensor_id="port", observation_id=name)
+             for name, value in car.items()]
+    values = np.array([[0.08058] * 4 + [0.06250] * 4 + [0.05200] * 4, [1] * 12, [0] * 12])
+    state = SimpleNamespace(agent_ids=("A",), parts_for=lambda site: parts, groups_for=lambda site: [ev],
+                            outlooks=(SiteOutlook("A", values, np.full_like(values, PUBLISHED)),))
+
+    def charge_advantage(buffer):
+        actor.ev_tariff_buffer_quarters = buffer
+        HouseholdActor._contexts(actor, state)
+        prices, battery = actor.ev_tariff_inputs[ev.group_id]
+        features, _, rated = actor.household_inputs[ev.group_id]
+        assert features[1] == 3
+        return 0.0532 - ev_tariff_signal(features, prices, rated, battery, (20.498, 6.833))
+
+    assert charge_advantage(0) == pytest.approx(-0.1276)
+    assert charge_advantage(2) == pytest.approx(0.0532)
 
 
 def test_minimum_charge_gain_is_optional_and_household_only():
@@ -385,7 +453,8 @@ def test_minimum_charge_adjusts_only_free_modes_with_a_measured_port_limit(monke
                         lambda self, ctx, state, c: Categorical(logits=torch.zeros(len(c.allowed))))
     actor = SimpleNamespace(
         step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True,
-        ev_tariff_delay_gain=1, ev_minimum_charge_gain=0, coordination=torch.zeros(5, 8),
+        ev_tariff_delay_gain=1, ev_tariff_buffer_quarters=0, ev_minimum_charge_gain=0,
+        coordination=torch.zeros(5, 8),
         ev_gate=lambda features: torch.zeros(1),
         group_modes={"ev_session": ["IDLE", "CHARGE_EV", "DISCHARGE_EV"]},
     )

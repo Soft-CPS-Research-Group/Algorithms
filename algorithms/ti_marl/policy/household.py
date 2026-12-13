@@ -127,9 +127,13 @@ def minimum_charge_signal(ev, rated_kw, minimum_kw):
 class HouseholdActor(JointActor):
     """Per-port continuous EV head and learned adjustments for joint household decisions."""
 
-    def __init__(self, *args, ev_tariff_delay_gain=0.0, ev_minimum_charge_gain=0.0, **kwargs):
+    def __init__(
+        self, *args, ev_tariff_delay_gain=0.0, ev_tariff_buffer_quarters=0,
+        ev_minimum_charge_gain=0.0, **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self.ev_tariff_delay_gain = ev_tariff_delay_gain
+        self.ev_tariff_buffer_quarters = ev_tariff_buffer_quarters
         self.ev_minimum_charge_gain = ev_minimum_charge_gain
         self.ev_gate = scalar_head(FEATURES + 4, self.d_model)
         self.ev_watts = ContinuousDose(scalar_head(FEATURES + 6, self.d_model))
@@ -192,8 +196,12 @@ class HouseholdActor(JointActor):
                     port = ports[0]
                     battery_kw = dict(port.reservation_profile).get("ev_battery_rating_kw")
                     hours = obs[port.module_id]["hours_until_departure"]
+                    # The schedule may overstate connection time. Count only complete
+                    # quarters before the buffered departure for the tariff preference.
+                    # A published prefix ending earlier stays intact.
+                    cutoff = max(0, int(hours * 4) - self.ev_tariff_buffer_quarters)
                     self.ev_tariff_inputs[port.group_id] = (
-                        tariffs[site][:int(hours * 4)], battery_kw,
+                        tariffs[site][:cutoff], battery_kw,
                     )
             for g in groups:
                 z = obs.get(g.module_id, {})

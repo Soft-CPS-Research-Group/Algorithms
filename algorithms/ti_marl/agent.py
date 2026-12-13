@@ -230,7 +230,7 @@ class TypedController(BaseAgent):
                 )
             ),
         )
-        for option in ("ev_tariff_delay_gain", "ev_minimum_charge_gain"):
+        for option in ("ev_tariff_delay_gain", "ev_tariff_buffer_quarters", "ev_minimum_charge_gain"):
             if actor_cfg.get(option):
                 self.actor_constructor[option] = actor_cfg[option]
         self.actor = actor_class(self.compiler.type_registry, **self.actor_constructor).to(self.device)
