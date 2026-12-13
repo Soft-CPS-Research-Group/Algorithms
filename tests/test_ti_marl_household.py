@@ -312,6 +312,31 @@ def test_export_feedback_only_changes_the_stationary_discharge_density(monkeypat
     readings.append(battery)
     assert dist().mean.item() == 0.5
     readings.remove(battery)
+    pv = part("community", "community_pv_power_kw", 1.0)
+    readings.append(pv)
+    assert dist().mean.item() == pytest.approx(expected)  # Existing all-day option.
+    with pytest.raises(ValueError):
+        TIMARLActorConfig(readout="household_start", stationary_export_feedback="night")
+    with pytest.raises(ValueError, match="household actor"):
+        TIMARLActorConfig(stationary_export_feedback="no_pv")
+    config = TIMARLActorConfig(readout="household_start", stationary_export_feedback="no_pv")
+    actor.stationary_export_feedback = config.model_dump()["stationary_export_feedback"]
+    assert dist().mean.item() == 0.5
+    pv.values = (0.0,)
+    assert dist().mean.item() == pytest.approx(expected)
+    assert dist(mode=1).mean.item() == 0.5
+    assert dist(stage="mode").probs.tolist() == pytest.approx([1 / 3] * 3)
+    for key, value in (("unit", "kWh"), ("policy_input", False), ("owner_agent_id", "B"),
+                       ("valid", False), ("age_seconds", 900), ("values", (float("nan"),)),
+                       ("estimated", True), ("values", (-0.1,)), ("scope", "local")):
+        with monkeypatch.context() as change:
+            change.setattr(pv, key, value, raising=False)
+            assert dist().mean.item() == 0.5
+    readings.append(pv)
+    assert dist().mean.item() == 0.5
+    readings.remove(pv)
+    readings.remove(pv)
+    assert dist().mean.item() == 0.5
     actor.stationary_export_feedback = False
     assert dist().mean.item() == 0.5
 

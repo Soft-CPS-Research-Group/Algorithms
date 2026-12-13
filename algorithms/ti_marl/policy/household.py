@@ -54,7 +54,7 @@ def solar_charge_window(snapshot, site, peak_threshold_kw):
     return surplus > 0 and surplus >= threshold
 
 
-def discharge_export_fraction(snapshot, site, group):
+def discharge_export_fraction(snapshot, site, group, *, require_zero_pv=False):
     """Scale overlapping battery discharge and local and community exports by the rating.
 
     All readings describe the last settled interval. This is a preference signal,
@@ -68,6 +68,9 @@ def discharge_export_fraction(snapshot, site, group):
         ("community", "community_net_power_kw"): "community",
         (group.module_id, "last_applied_power_kw"): "local",
     }
+    pv_key = ("community", "community_pv_power_kw")
+    if require_zero_pv:
+        required[pv_key] = "community"
     values = {}
     for part in snapshot.parts_for(site):
         key = (part.sensor_id, part.observation_id)
@@ -78,6 +81,10 @@ def discharge_export_fraction(snapshot, site, group):
             return 0.0
         values[key] = -part.values[0]
     if values.keys() != required.keys():
+        return 0.0
+    # Protect the daytime solar incentive. The PV reading only qualifies the
+    # previous interval and must not enter the minimum of the export powers.
+    if require_zero_pv and values.pop(pv_key) != 0.0:
         return 0.0
     return max(0.0, min(rating, *values.values())) / rating
 
@@ -238,7 +245,9 @@ class HouseholdActor(JointActor):
                             )):
                         solar_bonus = self.stationary_export_solar_gain * inputs[4]
                     if g.group_type == "stationary_storage" and self.stationary_export_feedback:
-                        export_fraction = discharge_export_fraction(snapshot, site, g)
+                        export_fraction = discharge_export_fraction(
+                            snapshot, site, g, require_zero_pv=self.stationary_export_feedback == "no_pv"
+                        )
                 self.household_inputs[g.group_id] = (
                     by_port.get(g.group_id),
                     inputs,

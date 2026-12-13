@@ -893,7 +893,7 @@ class TIMARLActorConfig(BaseModel):
     readout: Literal["standard", "household", "household_start"] = "standard"
     stationary_export_solar_gain: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     stationary_solar_peak: bool = False
-    stationary_export_feedback: bool = False
+    stationary_export_feedback: bool | Literal["no_pv"] = False
     d_model: int = Field(default=128, ge=16)
     attention_heads: int = Field(default=4, ge=1)
     relation_layers: int = Field(default=2, ge=1)
