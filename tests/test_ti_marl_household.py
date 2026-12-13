@@ -156,7 +156,8 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
-    actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True)
+    actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True,
+                            rolling_service_reserve=True)
     ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session",
                          max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     battery = SimpleNamespace(module_id="battery", group_id="A:battery", group_type="stationary_storage",
@@ -189,6 +190,53 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
     actor.use_partial_ev_outlook = True
     mask[missing_channel, 0] = 0
     assert evaluate(mask)[ev.group_id][:2] == (None, None)
+
+
+@pytest.mark.parametrize("channel", range(3))
+def test_rolling_battery_needs_only_its_complete_six_hour_window(monkeypatch, channel):
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook
+
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    actor = SimpleNamespace(step_seconds=900, rolling_service_reserve=True, use_partial_ev_outlook=False,
+                            observe_programme_start_solar=True)
+    battery = SimpleNamespace(group_type="stationary_storage", group_id="A:bat",
+                              module_id="bat", max_charge_power_kw=4)
+    washer = SimpleNamespace(group_type="deferrable", group_id="A:dw",
+                             module_id="dw", max_charge_power_kw=0)
+    view = SimpleNamespace(agent_ids=("A",), parts_for=lambda site: (),
+                           groups_for=lambda site: (battery, washer))
+    values = np.zeros((3, 96))
+    values[0, :24] = np.linspace(0.10, 0.20, 24)
+    values[1, :24], values[2, :24] = 1.0, 3.0
+    quality = np.ones_like(values)
+
+    def read():
+        view.outlooks = (SiteOutlook("A", np.zeros_like(values), np.ones_like(quality),
+                                     policy_values=values, policy_quality=quality),)
+        HouseholdActor._contexts(actor, view)
+        return actor.household_inputs[battery.group_id][1]
+
+    expected = read()
+    assert expected[1] == pytest.approx(-0.5)
+    assert expected[4] == 0.5
+    quality[channel, 24] = 0
+    values[:, 24:] = np.nan
+    assert read() == expected
+    assert actor.household_inputs[washer.group_id][1] is None
+    for gap in (0, 12, 23):
+        quality[channel, gap] = 0
+        assert read() is None
+        quality[channel, gap] = 1
+    actor.rolling_service_reserve = False
+    assert read() is None
+    actor.rolling_service_reserve = True
+    actor.step_seconds = 60
+    assert read() is None
+    actor.step_seconds = 900
+    values[channel, 23] = np.nan
+    assert read() is None
 
 
 def test_core30_warm_start_changes_only_ev_heads_and_survives_reload(tmp_path, monkeypatch):

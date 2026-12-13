@@ -14,6 +14,8 @@ from algorithms.ti_marl.policy.joint import JointActor
 from algorithms.ti_marl.runtime.forecasts import policy_forecast_series
 from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor
 
+_HOUSEHOLD_SLOTS = 24
+
 
 def car_features(group, obs, curves, dt, *, use_partial_outlook=False):
     """Keep the announced departure time and summarise only the issued forecast samples."""
@@ -90,6 +92,7 @@ class HouseholdActor(JointActor):
     def _contexts(self, snapshot):
         contexts = JointActor._contexts(self, snapshot)
         curves = {}
+        storage_curves = {}
         partial_ev_curves = {}
         for curve in snapshot.outlooks:
             values, quality = policy_forecast_series(curve)
@@ -98,7 +101,17 @@ class HouseholdActor(JointActor):
                 continue
             if valid.all():
                 curves[curve.site] = np.asarray(values)
-            elif self.use_partial_ev_outlook and valid[0]:
+                continue
+            # The stationary head uses six hours. A missing tariff after
+            # that window should not disable its price and solar features.
+            if (
+                self.rolling_service_reserve and self.step_seconds == 900
+                and valid.size >= _HOUSEHOLD_SLOTS and valid[:_HOUSEHOLD_SLOTS].all()
+            ):
+                window = np.asarray(values)[:, :_HOUSEHOLD_SLOTS]
+                if np.isfinite(window).all():
+                    storage_curves[curve.site] = window
+            if self.use_partial_ev_outlook and valid[0]:
                 # The last issued tariff may expire after the EV's departure.
                 # Keep only consecutive, admitted samples from this decision.
                 stop = np.flatnonzero(~valid)[0]
@@ -123,9 +136,11 @@ class HouseholdActor(JointActor):
             for g in groups:
                 z = obs.get(g.module_id, {})
                 curve = ev_curve if g.group_id in by_port else household_curve
+                if g.group_type == "stationary_storage" and curve is None:
+                    curve = storage_curves.get(site)
                 inputs = None
                 if curve is not None:
-                    duration = min(24, curve.shape[1])
+                    duration = min(_HOUSEHOLD_SLOTS, curve.shape[1])
                     p, load, pv = curve[:, :duration]
                     n = max(
                         1,
