@@ -891,6 +891,7 @@ class TIMARLBackboneConfig(BaseModel):
 
 class TIMARLActorConfig(BaseModel):
     readout: Literal["standard", "household", "household_start"] = "standard"
+    ev_tariff_delay_gain: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     d_model: int = Field(default=128, ge=16)
     attention_heads: int = Field(default=4, ge=1)
     relation_layers: int = Field(default=2, ge=1)
@@ -909,6 +910,8 @@ class TIMARLActorConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_attention_width(self) -> "TIMARLActorConfig":
+        if self.ev_tariff_delay_gain and self.readout == "standard":
+            raise ValueError("EV tariff delay requires a household actor")
         if self.d_model % self.attention_heads != 0:
             raise ValueError("TIMARL actor.d_model must be divisible by attention_heads")
         if any(

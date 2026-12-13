@@ -11,7 +11,7 @@ from torch.distributions import Beta, Categorical
 
 from algorithms.ti_marl.policy.ev_dose import FEATURES, ContinuousDose, scalar_head
 from algorithms.ti_marl.policy.joint import JointActor
-from algorithms.ti_marl.runtime.forecasts import policy_forecast_series
+from algorithms.ti_marl.runtime.forecasts import PUBLISHED, policy_forecast_series
 from algorithms.ti_marl.runtime.reservation_inputs import _parts_by_sensor
 
 
@@ -76,11 +76,45 @@ def dose_bounds(choice, rated_kw):
     return choice.lower * ratio, choice.upper * ratio
 
 
+def published_prices(values, quality):
+    """Keep the contiguous published tariff admitted to the local actor."""
+    prices = np.asarray(values[0])
+    mask = np.asarray(quality)
+    valid = (mask[0] == PUBLISHED) & np.all(mask > 0, axis=0) & np.isfinite(prices)
+    gaps = np.flatnonzero(~valid)
+    return prices[:gaps[0]] if gaps.size else prices
+
+
+def ev_tariff_signal(ev, prices, rated_kw, battery_kw, margins_kw):
+    """Prefer waiting only if the requested charge plus a spare slot fits cheaper prices.
+
+    The live import margin estimates charging time, without promising future
+    capacity. The reservation solver still determines all admissible modes.
+    """
+    need, hours = ev[:2]  # remaining full-power quarters and announced hours
+    if not np.isfinite(need) or need <= 2.1 or not np.isfinite(hours) or hours <= 0:
+        return 0.0  # keep the terminal dose curve unchanged
+    if margins_kw[0] is None or battery_kw is None:
+        return 0.0
+    limits = [rated_kw, battery_kw, *(value for value in margins_kw if value is not None)]
+    if not all(np.isfinite(value) and value > 0 for value in limits):
+        return 0.0
+    future = prices[1:int(hours * 4)]
+    quarters = need * rated_kw / min(limits)
+    if quarters > len(future) - 1:
+        return 0.0
+    # The zero-based index after the required slots reserves one extra quarter.
+    boundary = np.sort(future)[int(np.ceil(quarters))]
+    solar_share = ev[5]  # current local PV surplus divided by charger power
+    return max(0.0, (prices[0] - boundary) / 0.1) * (1.0 - solar_share)
+
+
 class HouseholdActor(JointActor):
     """Per-port continuous EV head and learned adjustments for joint household decisions."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, ev_tariff_delay_gain=0.0, **kwargs):
         super().__init__(*args, **kwargs)
+        self.ev_tariff_delay_gain = ev_tariff_delay_gain
         self.ev_gate = scalar_head(FEATURES + 4, self.d_model)
         self.ev_watts = ContinuousDose(scalar_head(FEATURES + 6, self.d_model))
         self.observe_programme_start_solar = False
@@ -91,11 +125,14 @@ class HouseholdActor(JointActor):
         contexts = JointActor._contexts(self, snapshot)
         curves = {}
         partial_ev_curves = {}
+        tariffs = {}
         for curve in snapshot.outlooks:
             values, quality = policy_forecast_series(curve)
             valid = np.all(np.asarray(quality) > 0, axis=0)
             if not valid.size:
                 continue
+            if self.ev_tariff_delay_gain:
+                tariffs[curve.site] = published_prices(values, quality)
             if valid.all():
                 curves[curve.site] = np.asarray(values)
             elif self.use_partial_ev_outlook and valid[0]:
@@ -104,6 +141,7 @@ class HouseholdActor(JointActor):
                 stop = np.flatnonzero(~valid)[0]
                 partial_ev_curves[curve.site] = np.asarray(values)[:, :stop]
         self.household_inputs = {}
+        self.ev_tariff_inputs = {}
         for site in snapshot.agent_ids:
             obs = _parts_by_sensor(snapshot, site)
             groups = snapshot.groups_for(site)
@@ -120,6 +158,15 @@ class HouseholdActor(JointActor):
                     if x is not None:
                         outstanding.append((g.group_id, x))
             by_port = dict(outstanding)
+            if site in tariffs:
+                ports = [g for g in groups if g.group_type == "ev_session" and g.enabled]
+                if len(ports) == 1 and ports[0].group_id in by_port:
+                    port = ports[0]
+                    battery_kw = dict(port.reservation_profile).get("ev_battery_rating_kw")
+                    hours = obs[port.module_id]["hours_until_departure"]
+                    self.ev_tariff_inputs[port.group_id] = (
+                        tariffs[site][:int(hours * 4)], battery_kw,
+                    )
             for g in groups:
                 z = obs.get(g.module_id, {})
                 curve = ev_curve if g.group_id in by_port else household_curve
@@ -174,6 +221,10 @@ class HouseholdActor(JointActor):
             if c.stage == "mode":
                 gate = self.ev_gate(features).squeeze() + self.coordination[0] @ x
                 active = modes.index("CHARGE_EV")
+                if c.group_id in self.ev_tariff_inputs and {modes[i] for i in c.allowed} == {"IDLE", "CHARGE_EV"}:
+                    prices, battery_kw = self.ev_tariff_inputs[c.group_id]
+                    signal = ev_tariff_signal(ev, prices, rated_kw, battery_kw, c.margins_kw)
+                    gate = gate - self.ev_tariff_delay_gain * signal
                 return Categorical(
                     logits=base.logits + gate * x.new_tensor([i == active for i in c.allowed])
                 )

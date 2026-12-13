@@ -102,7 +102,7 @@ def test_appliance_distinguishes_solar_at_start_from_same_energy_later(monkeypat
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
-    actor = SimpleNamespace(step_seconds=900, observe_programme_start_solar=True)
+    actor = SimpleNamespace(step_seconds=900, observe_programme_start_solar=True, ev_tariff_delay_gain=0.0)
     group = SimpleNamespace(
         module_id="washer", group_id="A:washer", group_type="deferrable", max_charge_power_kw=0.0
     )
@@ -156,7 +156,8 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
     from algorithms.ti_marl.runtime.forecasts import SiteOutlook
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
-    actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True)
+    actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True,
+                            observe_programme_start_solar=True, ev_tariff_delay_gain=0.0)
     ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session",
                          max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     battery = SimpleNamespace(module_id="battery", group_id="A:battery", group_type="stationary_storage",
@@ -232,3 +233,108 @@ def test_core30_warm_start_changes_only_ev_heads_and_survives_reload(tmp_path, m
     saved = torch.load(trained.save_checkpoint(str(tmp_path / "save"), 8), weights_only=False)
     assert saved["ev_initialisation_sha256"] == digest
     assert saved["learner"]["actor_optimizer"]["state"] == {}
+
+
+def test_ev_tariff_gain_is_an_optional_household_setting():
+    from algorithms.configuration.agents import TIMARLActorConfig
+
+    assert TIMARLActorConfig().ev_tariff_delay_gain == 0
+    with pytest.raises(ValueError, match="household actor"):
+        TIMARLActorConfig(ev_tariff_delay_gain=1.0)
+    for bad in (-1.0, np.inf, np.nan):
+        with pytest.raises(ValueError):
+            TIMARLActorConfig(readout="household_start", ev_tariff_delay_gain=bad)
+    assert TIMARLActorConfig(readout="household_start", ev_tariff_delay_gain=1).ev_tariff_delay_gain == 1
+
+
+@pytest.mark.parametrize("channel,quality", [(0, 0), (0, 1), (0, 3), (1, 0), (2, 0)])
+def test_ev_price_stops_at_the_first_unpublished_or_missing_slot(channel, quality):
+    from algorithms.ti_marl.policy.household import published_prices
+    from algorithms.ti_marl.runtime.forecasts import PUBLISHED
+
+    samples = np.array([[0.15, 0.1, 0.08, 0.06], [1] * 4, [0] * 4])
+    mask = np.full((3, 4), PUBLISHED)
+    mask[channel, 2] = quality
+    assert published_prices(samples, mask).tolist() == [0.15, 0.1]
+    samples[0, 1] = np.nan
+    assert published_prices(samples, mask).tolist() == [0.15]
+    mask[channel, 0] = quality
+    assert published_prices(samples, mask).size == 0
+
+
+def test_ev_tariff_signal_uses_one_spare_quarter_and_the_binding_rating():
+    from algorithms.ti_marl.policy.household import ev_tariff_signal
+
+    def signal(need=3, hours=1.25, solar=0, battery=8, margins=(10, 4)):
+        ev = (need, hours, 0.0, 0.0, 0.0, solar)
+        return ev_tariff_signal(ev, [0.25, 0.1, 0.16, 0.11, 0.14, 0.01], 4, battery, margins)
+
+    # Three full quarters need a fourth cheaper one. Prices beyond departure are ignored.
+    assert signal() == pytest.approx(0.9)
+    assert signal(hours=1.5) == pytest.approx(1.1)
+    assert signal(need=3.01) == 0
+    assert signal(hours=1) == 0
+    assert signal(solar=1) == 0
+    assert signal(solar=0.25) == pytest.approx(0.675)
+    assert signal(need=2.1) == 0
+    assert signal(battery=2) == 0
+    assert signal(battery=None) == 0
+    for margins in ((2, 4), (10, 2), (None, 4), (10, -1), (np.nan, 4)):
+        assert signal(margins=margins) == 0
+
+
+def test_only_admitted_tariffs_influence_an_optional_single_ev_decision(monkeypatch):
+    import torch
+    from torch.distributions import Categorical
+
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import PUBLISHED, SiteOutlook
+
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    monkeypatch.setattr(JointActor, "_distribution",
+                        lambda self, ctx, state, c: Categorical(logits=torch.zeros(len(c.allowed))))
+    actor = SimpleNamespace(
+        step_seconds=900, use_partial_ev_outlook=True, observe_programme_start_solar=True,
+        ev_tariff_delay_gain=0.0, coordination=torch.zeros(5, 8), ev_gate=lambda features: torch.zeros(1),
+        group_modes={"ev_session": ["IDLE", "CHARGE_EV", "DISCHARGE_EV"]},
+    )
+    ev = SimpleNamespace(
+        module_id="port", group_id="A:port", group_type="ev_session", enabled=True,
+        max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0, "ev_battery_rating_kw": 8},
+    )
+    car = dict(connected_state=1, hours_until_departure=1.25, connected_ev_required_soc_departure=0.75,
+               connected_ev_soc=0.5, connected_ev_battery_capacity_kwh=12, charger_efficiency_ratio=1)
+    parts = [SimpleNamespace(valid=True, values=(value,), sensor_id="port", observation_id=name)
+             for name, value in car.items()]
+    values = np.array([[0.25, 0.1, 0.16, 0.11, 0.14, 0.01], [1] * 6, [0] * 6])
+    mask = np.full((3, 6), PUBLISHED)
+    raw = np.ones_like(values)
+    groups = [ev]
+    state = SimpleNamespace(agent_ids=("A",), parts_for=lambda site: parts, groups_for=lambda site: groups)
+    choice = SimpleNamespace(group_id="A:port", group_type="ev_session", stage="mode",
+                             allowed=(0, 1), margins_kw=(10.0, 4.0))
+
+    def odds():
+        state.outlooks = (SiteOutlook("A", raw, np.ones_like(raw), policy_values=values, policy_quality=mask),)
+        HouseholdActor._contexts(actor, state)
+        logits = HouseholdActor._distribution(actor, torch.zeros(1), None, choice).logits
+        return float(logits[1] - logits[0])
+
+    assert odds() == 0
+    actor.ev_tariff_delay_gain = 1.0
+    assert odds() == pytest.approx(-0.9)
+    raw[0] = 100
+    values[0, -1] = -10
+    assert odds() == pytest.approx(-0.9)
+    choice.allowed = (0, 1, 2)
+    assert odds() == 0
+    choice.allowed = (0, 1)
+    mask[0, 4] = 0
+    assert odds() == 0
+    mask[0, 4] = PUBLISHED
+    assert odds() == pytest.approx(-0.9)
+    groups.append(SimpleNamespace(**{**vars(ev), "group_id": "A:second", "module_id": "second"}))
+    assert odds() == 0
+    groups[1].enabled = False
+    assert odds() == pytest.approx(-0.9)
