@@ -11,6 +11,7 @@ import math
 from collections import defaultdict
 from dataclasses import replace
 from hashlib import sha256
+from itertools import accumulate
 from time import monotonic
 
 import numpy as np
@@ -21,8 +22,36 @@ from algorithms.ti_marl.contracts.profile_registry import ACTION_PROFILES
 from .reservation_inputs import SiteInputs, read_site_inputs
 from .reservation_solver import LinearModel, ReservationInfeasible, ReservationUnavailable
 
-
 _EV_PACING_MARGIN_SECONDS = 45 * 60
+
+
+def _shared_charge_excluded(capacities, minimum_a, minimum_b, required_a, required_b):
+    """Prove that no pair of minimum-power schedules fits this prefix.
+
+    All quantities are connector-side kWh per interval or summed kWh. For
+    each possible count of intervals in which B charges, some are exclusive
+    to B and the rest are shared with A. For an optimistic bound, let A lose
+    the smallest capacities when B charges alone, while B can use the largest
+    capacities. The two optimistic choices need not be jointly achievable.
+    """
+    if required_b <= 0:
+        return False
+    ordered = sorted(capacities)
+    smallest = list(accumulate(ordered, initial=0.0))
+    total = smallest[-1]
+    spare = total - required_a
+    for slots in range(1, len(ordered) + 1):
+        if slots * minimum_b > spare:
+            break
+        largest = total - smallest[len(ordered) - slots]
+        if largest < required_b:
+            continue
+        for shared in range(slots + 1):
+            if largest - shared * minimum_a < required_b:
+                break
+            if smallest[slots - shared] + shared * minimum_b <= spare:
+                return False
+    return True
 
 
 def _mode_index(name):
@@ -998,10 +1027,51 @@ class SiteReservation:
             if t > 0 and self.witness[bit] > 0.5
         )
 
+    def _shared_ev_bound(self, key):
+        """Relax two unidirectional EVs on one phase to a slot-count test."""
+        if self.dt != 900 or len(self.coverage) != 2:
+            return None
+        (other,) = self.coverage.keys() - {key}
+        pair = (key, other)
+        if any(self.edges[i + 1] - self.edges[i] != self.dt for i in range(self.n)):
+            return None
+        phase = next((
+            limit for limit in self.limits
+            if limit.direction == "import" and limit.scope == "phase"
+            and limit.coefficients == dict.fromkeys(pair, 1.0)
+        ), None)
+        if phase is None:
+            return None
+        minimum, required = [], []
+        for name in pair:
+            unit = self.units[name]
+            mode = self.modes[name].get("CHARGE_EV")
+            if (not unit.battery or unit.target_kwh is None or unit.programme_kw
+                    or mode is None or mode.direction != 1 or mode.min_kw <= 0
+                    or mode.forced_fraction is not None or unit.battery.hourly_loss
+                    or any(group == name and m != "CHARGE_EV" for group, _, m in self.controls)):
+                return None
+            minimum.append(mode.min_kw * self.dt / 3600)
+            # Relax accumulated row tolerances before ruling out a prefix.
+            energy = self.ledger[name] * self.protected[name]
+            required.append((energy - 1e-5 * (self.n + 1)) / unit.battery.charge_efficiency)
+        capacity = [
+            max(0.0, phase.at(t, self.block_offset)) * self.dt / 3600 for t in self.edges[:-1]
+        ]
+        # Even if the other EV receives the whole phase after i, its
+        # remaining protected energy must fit before i alongside this EV.
+        def excluded(i):
+            return _shared_charge_excluded(
+                capacity[:i], *minimum, required[0], required[1] - sum(capacity[i:])
+            )
+
+        return excluded
+
     def _fix_earliest_energy(self, key):
         unit = self.units[key]
         target = unit.battery.energy_kwh + self.ledger[key] * self.protected[key]
         end = self.edges.index(unit.deadline_seconds)
+        excluded = self._shared_ev_bound(key)
 
         def possible(idx):
             col = self.energy[key, idx]
@@ -1011,6 +1081,8 @@ class SiteReservation:
             self.model.bound(col, max(lo, min(target, hi)), hi)
             try:
                 if not self.model.verify(self.witness):
+                    if excluded is not None and excluded(idx):
+                        return False
                     self.witness = self.model.solve()
                 return True
             except ReservationInfeasible:

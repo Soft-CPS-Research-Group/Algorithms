@@ -42,6 +42,67 @@ def test_two_chargers_and_washer_running_example():
     assert site.diagnostics["verified"]
 
 
+def test_shared_phase_count_never_excludes_a_feasible_schedule():
+    from itertools import product
+
+    from algorithms.ti_marl.runtime.reservation import _shared_charge_excluded
+
+    # Enumerate asymmetric minimum charges, outages, idle and shared slots.
+    for capacities in product((0, 2, 4), repeat=3):
+        slots = [
+            [(a, b) for a in range(cap + 1) for b in range(cap - a + 1) if b != 1]
+            for cap in capacities
+        ]
+        for schedule in product(*slots):
+            a, b = map(sum, zip(*schedule))
+            assert not _shared_charge_excluded(capacities, 1, 2, a, b)
+
+
+def test_shared_phase_can_rule_out_early_completion_without_losing_any_power(monkeypatch):
+    # The first five slots offer 3.75 kWh at the connectors. A needs
+    # 2.75 kWh, leaving exactly 1 kWh for B before the last 0.75 kWh slot.
+    # Two shared slots give B at most 0.81 kWh. One solo plus one shared
+    # costs A at least 1.095 kWh, and three active slots need 1.035 kWh.
+    # Both EVs can still finish in six slots.
+    charge = replace(CHARGE, min_kw=1.38, rating_kw=3.68, current_max_kw=3.68)
+    a = Equipment("A", (IDLE, charge), Battery(60, 10, 0.9), 5400, 10 + 11 * 0.25 * 0.9)
+    b = Equipment("B", (IDLE, charge), Battery(60, 10, 0.8), 5400, 10 + 7 * 0.25 * 0.8)
+    phase = PowerLimit("L2", {"A": 1.0, "B": 1.0}, "import", 3, constant=True, scope="phase")
+    inputs = SiteInputs((a, b), (phase,))
+    site = SiteReservation(inputs)
+    assert site.protected == pytest.approx({"A": 1, "B": 1})
+    excluded = site._shared_ev_bound("A")
+    assert excluded(5)
+    assert not excluded(6)
+
+    def construct(domain):
+        for key in ("A", "B"):
+            domain.select_mode(key, "CHARGE_EV")
+        return domain.early, domain.calendar, domain.fraction_bounds("A")
+
+    early, calendar, bounds = construct(site)
+    monkeypatch.setattr(SiteReservation, "_shared_ev_bound", lambda self, key: None)
+    reference = SiteReservation(inputs)
+    expected, choices, interval = construct(reference)
+    assert site.model.solves < reference.model.solves
+    assert early == expected and early["A"] == 5400
+    assert calendar == choices
+    assert bounds == pytest.approx(interval)
+
+
+def test_shared_phase_count_leaves_nonstandard_ports_and_intervals_to_solver():
+    a, b, _ = example().equipment
+    phase = PowerLimit("L2", {"A": 1.0, "B": 1.0}, "import", 6, constant=True, scope="phase")
+    for first, second, limit in (
+        (a, replace(b, deadline_seconds=3150), phase),
+        (a, b, replace(phase, coefficients={"A": 1.0, "B": 0.5})),
+        (a, replace(b, modes=(IDLE, replace(CHARGE, forced_fraction=0.1))), phase),
+        (a, replace(b, modes=(IDLE, CHARGE, PowerMode("DISCHARGE_EV", -1, 0, 4, 4))), phase),
+        (replace(a, battery=replace(a.battery, hourly_loss=0.01)), b, phase),
+    ):
+        assert SiteReservation(SiteInputs((first, second), (limit,)))._shared_ev_bound("A") is None
+
+
 def test_softcps_reservation_uses_the_decision_interval_for_site_and_phase(tmp_path):
     from types import SimpleNamespace
 
