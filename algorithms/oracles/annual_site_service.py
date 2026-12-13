@@ -228,7 +228,7 @@ def _service_block(problem, start, stop):
     )
 
 
-def _join_site_schedule(problem, plans):
+def _join_site_schedule(problem, plans, programme_starts):
     series = {}
     power = {}
     for start, stop, schedule in plans:
@@ -252,6 +252,7 @@ def _join_site_schedule(problem, plans):
             "formulation": "minimum_site_service_milp",
             "requires_citylearn_replay": True,
             "action_power_limits_kw": power,
+            "annual_programme_starts": programme_starts,
         },
     )
 
@@ -269,13 +270,22 @@ def _solve_site_service(problem, options, record, *, block_steps=_DAILY_SERVICE_
             service_shortfall_incumbent_kwh=result.service_phase_shortfall_incumbent_kwh,
             service_lower_bound_kwh=result.service_phase_lower_bound_kwh,
         )
-        return result.schedule
+        if result.schedule is None:
+            return None
+        return replace(
+            result.schedule,
+            metadata={
+                **result.schedule.metadata,
+                "annual_programme_starts": dict(result.selected_deferrable_starts),
+            },
+        )
 
     deadline = None if options.time_limit_seconds is None else monotonic() + options.time_limit_seconds
     lower_bound = 0.0
     incumbent = 0.0
     status = "optimal"
     plans = []
+    programme_starts = {}
     for start, stop in blocks:
         remaining = None if deadline is None else max(0.0, deadline - monotonic())
         if remaining == 0:
@@ -293,6 +303,10 @@ def _solve_site_service(problem, options, record, *, block_steps=_DAILY_SERVICE_
         lower_bound += max(0.0, result.service_phase_lower_bound_kwh or 0.0)
         if result.schedule is not None:
             plans.append((start, stop, result.schedule))
+            programme_starts.update({
+                cycle: None if step is None else start + step
+                for cycle, step in result.selected_deferrable_starts.items()
+            })
             incumbent += result.service_phase_shortfall_incumbent_kwh
 
     full_plan = len(plans) == len(blocks)
@@ -305,7 +319,7 @@ def _solve_site_service(problem, options, record, *, block_steps=_DAILY_SERVICE_
         service_shortfall_incumbent_kwh=incumbent if full_plan else None,
         service_lower_bound_kwh=lower_bound,
     )
-    return _join_site_schedule(problem, plans) if full_plan else None
+    return _join_site_schedule(problem, plans, programme_starts) if full_plan else None
 
 
 def _json_digest(data):
@@ -415,6 +429,9 @@ def plan_year(policy, observations):
                 # Replay binding can fail even when the mathematical minimum is certified.
                 policy.annual_plans[site] = _site_replay(
                     policy, site, problem, schedule, running
+                )
+                policy.annual_replay[site].planned_starts = schedule.metadata.get(
+                    "annual_programme_starts"
                 )
                 record["replay_policy"] = "service_incumbent"
         except (ValueError, KeyError, OSError) as exc:
