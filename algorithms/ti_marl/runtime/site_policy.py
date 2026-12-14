@@ -71,6 +71,7 @@ class TypedSitePolicy:
                 "tolerance_soc",
                 "departure_margin_seconds",
                 "reserve_programmes_in_certified_window",
+                "rolling_service_reserve",
                 "use_partial_ev_outlook",
                 "observe_programme_start_solar",
                 "reservation_failure",
@@ -83,6 +84,7 @@ class TypedSitePolicy:
         self.compiler = compiler
         self.forecasts = ForecastInputs(
             dt, metered_export_reserve=contract["metered_export_reserve"],
+            rolling_service_reserve=actor.rolling_service_reserve,
             adaptive_reservation_error=contract.get("adaptive_reservation_error"),
             frozen_calibration=bool(contract.get("observed_view")) and not (
                 contract.get("adaptive_reservation_error") or contract["metered_export_reserve"]

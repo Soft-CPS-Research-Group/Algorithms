@@ -98,11 +98,21 @@ class ActionAuditConfig(BaseModel):
     reservation_budget_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
 
 
+class OfflineTransitionsConfig(BaseModel):
+    """Record the deterministic episode's transitions for offline training."""
+
+    data_seed: int = Field(ge=0, strict=True)
+    episode_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", max_length=80)
+    split: Literal["train", "validation", "test", "smoke"]
+
+
 DEFAULT_PROGRESS_UPDATE_INTERVAL = 25
 
 
 class TrackingConfig(BaseModel):
     action_audit: Optional[ActionAuditConfig] = None
+    action_audit_step_export: Literal["full", "corrections", "summary"] = "full"
+    offline_transitions: Optional[OfflineTransitionsConfig] = None
     metrics_enabled: bool = True
     mlflow_enabled: bool = Field(default=False, description="If false, skips MLflow tracking")
     tags: Dict[str, Any] = Field(
@@ -381,6 +391,7 @@ class SimulatorExportConfig(BaseModel):
     profile: Literal["final", "diagnostic"] = "final"
     mode: Literal["none", "during", "end"] = "none"
     export_kpis_on_episode_end: bool = True
+    include_district_import_peak: bool = False
     final_episode_only: bool = True
     kpis_final_episode_only: Optional[bool] = None
     timeseries_final_episode_only: Optional[bool] = None
@@ -393,6 +404,8 @@ class SimulatorExportConfig(BaseModel):
 
     @model_validator(mode="after")
     def resolve_export_policy(self):
+        if self.include_district_import_peak and not self.export_kpis_on_episode_end:
+            raise ValueError("The district import peak requires the final KPI export")
         # Historical false flags require an explicit diagnostic profile now.
         # None inherits the common flag instead of silently becoming False.
         for name in ("kpis_final_episode_only", "timeseries_final_episode_only"):
@@ -460,6 +473,11 @@ class CommunityMarketConfig(BaseModel):
 class SimulatorConfig(BaseModel):
     dataset_name: str
     dataset_path: str
+    dataset_paths: Optional[List[str]] = Field(
+        default=None,
+        description="Additional registered dataset paths to stage on remote workers. "
+        "Each episode still selects its scenario through its own dataset_path.",
+    )
     data_contract_path: Optional[str] = None
     building_ids: Optional[List[str]] = None
     electrical_service_overrides_path: Optional[str] = None

@@ -23,6 +23,7 @@ class WeeklyOracleHyperparameters(MILPHyperparameters):
     forecast: Literal["perfect_week"]
     horizon_hours: Literal[168] = 168
     continuation_hours: Literal[0, 24] = 0
+    community_import_limit_kw: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     physics: Literal["simulator_linear"] = "simulator_linear"
     time_limit_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     mip_relative_gap: float = Field(default=1e-6, ge=0, le=0.01, allow_inf_nan=False)
@@ -38,6 +39,7 @@ class AnnualServiceHyperparameters(MILPHyperparameters):
     restricted_sites_file: str = "events/restricted_limits.csv"
     bau_handover_path: str | None = Field(default=None, min_length=1)
     bau_handover_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    annual_plan_cache_dir: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def check_origin_evidence(self):

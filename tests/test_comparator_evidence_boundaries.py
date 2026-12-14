@@ -333,3 +333,10 @@ def test_chapter7_keeps_the_selected_calibration_after_reset(variant, adaptive):
     assert policy.forecasts.frozen_calibration is (not adaptive)
     policy.on_episode_start(episode=1, training=True)
     assert policy.forecasts.frozen_calibration is (not adaptive)
+    assert policy.forecasts.net_meters is None
+    from types import SimpleNamespace
+
+    policy.actor = SimpleNamespace(rolling_service_reserve=True)
+    policy.on_episode_start(episode=2, training=True)
+    assert policy.forecasts.frozen_calibration is (not adaptive)
+    assert policy.forecasts.net_meters is not None

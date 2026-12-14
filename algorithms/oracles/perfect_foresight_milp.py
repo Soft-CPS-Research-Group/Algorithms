@@ -271,6 +271,7 @@ class SolveOptions:
     display_solver_output: bool = False
     throughput_tiebreaker_eur_per_kwh: float = 1.0e-9
     lexicographic_shortfall_tolerance_kwh: float = 1.0e-3
+    warm_start_economic: bool = False
 
     def __post_init__(self) -> None:
         if self.time_limit_seconds is not None and float(self.time_limit_seconds) <= 0.0:

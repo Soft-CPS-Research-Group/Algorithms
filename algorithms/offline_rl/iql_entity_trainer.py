@@ -85,6 +85,24 @@ def _eval_policy_mse_entity(
 # ---------------------------------------------------------------------------
 
 
+WEIGHT_NEAR_ONE = 0.1
+
+
+def _weight_summary(counts, config) -> Dict[str, Any]:
+    values = counts.detach().cpu().tolist()
+    share = lambda part, total: float(part / total) if total else float("nan")  # noqa: E731
+    return {
+        "beta": float(config.beta_advantage),
+        "w_max": float(config.advantage_clip),
+        "near_one_band": WEIGHT_NEAR_ONE,
+        "saturated_fraction": share(values[0], values[2]),
+        "near_one_fraction": share(values[1], values[2]),
+        "last_tenth_saturated_fraction": share(values[3], values[5]),
+        "last_tenth_near_one_fraction": share(values[4], values[5]),
+        "weights_counted": int(values[2]),
+    }
+
+
 def train_entity_single_seed(
     data_dir: Path,
     output_dir: Path,
@@ -137,6 +155,12 @@ def train_entity_single_seed(
         "train_data_seeds": sorted(train_data_seeds or ()), "val_seeds": sorted(val_seeds or ()),
         "time_limit_transitions": {str(k): v for k, v in (time_limits or {}).items()},
     }
+    if getattr(config, "reward_normalisation", "none") != "none":
+        objective["reward_normalisation"] = config.reward_normalisation
+    if getattr(config, "ramp_weight", 0.0) > 0:
+        objective["ramp"] = [float(config.ramp_weight), config.ramp_terms]
+    if getattr(config, "masked_observation_features", None):
+        objective["masked_observation_features"] = sorted(config.masked_observation_features)
 
     # Early-return if this seed already finished successfully.
     seed_done_path = output_dir / "seed.done"
@@ -158,7 +182,9 @@ def train_entity_single_seed(
     np.random.seed(int(seed))
 
     load_split = _load_split or cohort_dataset_loader(
-        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits
+        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits,
+        getattr(config, "reward_normalisation", "none"), getattr(config, "ramp_weight", 0.0), getattr(config, "ramp_terms", "community_and_member"),
+        tuple(getattr(config, "masked_observation_features", ()) or ()),
     )
     train_ds, val_ds, spec, standardiser = load_split()
     device = _resolve_device(config.device)
@@ -209,6 +235,9 @@ def train_entity_single_seed(
     last_metrics: Dict[str, Any] = {}
     rng_gen = torch.Generator(device=device).manual_seed(int(seed))
     n_train = len(train_ds)
+    # Advantage weights since this process started: all updates and the last tenth.
+    weight_counts = torch.zeros(6, dtype=torch.float64, device=device)
+    tail_start = int(config.gradient_steps) - max(int(config.gradient_steps) // 10, 1)
 
     # Resume bookkeeping
     start_step = 0
@@ -334,6 +363,15 @@ def train_entity_single_seed(
             raw_w = torch.exp(config.beta_advantage * adv)
             weight = raw_w.clamp(max=config.advantage_clip)
             clip_frac = float((raw_w >= config.advantage_clip).float().mean().item())
+            saturated = (raw_w >= config.advantage_clip).sum()
+            near_one = ((weight - 1.0).abs() <= WEIGHT_NEAR_ONE).sum()
+            weight_counts[0] += saturated
+            weight_counts[1] += near_one
+            weight_counts[2] += weight.numel()
+            if step >= tail_start:
+                weight_counts[3] += saturated
+                weight_counts[4] += near_one
+                weight_counts[5] += weight.numel()
         log_prob = policy.log_prob(s, a)
         policy_loss = -(weight * log_prob).mean()
         pi_opt.zero_grad()
@@ -382,7 +420,9 @@ def train_entity_single_seed(
     duration = wall_clock_resumed + (time.time() - t0)
 
     # Persist artefacts
-    if best_state is not None:
+    if getattr(config, "checkpoint", "best_validation") == "final":
+        atomic_save(policy.state_dict(), output_dir / "policy.pt")
+    elif best_state is not None:
         atomic_save(best_state, output_dir / "policy.pt")
     else:
         atomic_save(policy.state_dict(), output_dir / "policy.pt")
@@ -411,11 +451,14 @@ def train_entity_single_seed(
         "n_train": len(train_ds),
         "n_val": len(val_ds),
         "gradient_steps": int(config.gradient_steps),
+        "checkpoint": getattr(config, "checkpoint", "best_validation"),
         "duration_seconds": float(duration),
         "resumed": bool(resumed),
         "best_step": int(best_step),
         "best_val_policy_mse": float(best_val_mse),
         "final_metrics": last_metrics,
+        "advantage_weights": _weight_summary(weight_counts, config),
+        "reward_normalisation": spec.reward_normalisation,
         "config": dataclasses.asdict(config),
         "action_names": spec.action_names,
         "obs_names": spec.obs_names,
@@ -463,7 +506,11 @@ def train_entity_multi_seed(
     seeds_index: Dict[str, str] = {}
     t0 = time.time()
 
-    load_split = cohort_dataset_loader(data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits)
+    load_split = cohort_dataset_loader(
+        data_dir, obs_dim, action_dim, train_data_seeds, val_seeds, building_id, time_limits,
+        getattr(config, "reward_normalisation", "none"), getattr(config, "ramp_weight", 0.0), getattr(config, "ramp_terms", "community_and_member"),
+        tuple(getattr(config, "masked_observation_features", ()) or ()),
+    )
     for seed in seeds:
         seed_dir = output_root / f"seed_{seed}"
         print(f"[iql_entity] group={group_key} seed={seed} → {seed_dir}", flush=True)

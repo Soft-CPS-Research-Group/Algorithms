@@ -84,6 +84,10 @@ The coordinator PPO uses one likelihood ratio per sampled curve, with the shared
 
 For a width comparison change `actor.d_model` from 32 to 64, keeping the seed, dates, heads, layers and optimiser fixed. To inspect a specific vehicle decision after training, enable the TI-MARL trace and run `python scripts/probe_ti_marl_flexibility.py --help`; the probe replays independently shifted price, solar and incentive curves against a trusted checkpoint.
 
+The `household_start` readout enables `rolling_service_reserve` by default. It certifies complete programmes up to the first unavoidable forecast overload and protects a share of the connected EV's battery-side deficit by the next clock hour. While below the contractual floor, this hourly share uses the announced SOC request. The floor for each actual departure retains priority over hourly progress. The share uses the announced time remaining with a 45-minute early-departure allowance. When the remaining window has room, the actor can still schedule charging within it. A connected EV with an elapsed departure estimate is reconsidered for the current command. Deadlines beyond the forecast retain their actual time. Set `rolling_service_reserve: false` to replay the previous settings.
+
+For native quarter-hour forecasts the rolling reserve checks paired passive load and PV against each site's meter at leads 1–12. For each lead and direction it requires 96 complete pairs followed by 96 successful checks against 110% of the largest prior directional error plus the declared meter floor. A miss suspends that direction until it qualifies again. Known phase weights distribute the net bound. A tighter export estimate can admit consumption without granting additional export capacity. Episode metrics count the issued bounds checked against later readings and their misses.
+
 The optional `departure_margin_seconds` asks the constructor to protect EV charge earlier when feasible. A value of 900 reserves against loss of the final 15 minutes. Contractual service for every declared commitment has priority. The trace records any margin that could not be secured separately from missed service. The default is zero.
 
 The strict Chapter 7 reward uses the reconciled request at the simulator boundary for electrical exceedance and post-action evidence for settlement and service. Its default EV overcharge weight is 0.05 EUR/kWh. `reward_penalties` permits explicit overrides. `reference_sites` defaults to the initial active population and stays fixed through the job. The discounted common reward appears in `episode_execution` in the job result. The partial `settlement_smoke` profile exercises cost and stationary battery throughput.
@@ -93,6 +97,25 @@ The constructor protects accepted service across missing readings. The site acto
 After encoding the sites together, the actor constructs their decisions concurrently. Each site owns its reservation solver with one HiGHS thread and a five-second construction budget. The reference controller also checks the ten-second community deadline. Stochastic site choices draw from separate streams derived from the checkpointed Torch RNG. Results return in the simulator's site order.
 
 The simulator recipes record a failed construction as a site decision without an action. The SoftCPS adapter fills the absent slots with zeros. An operational integration with supervision can explicitly select `reservation_failure: verified_fallback` to use a certified command when the initial reservation was available. Decision traces distinguish those commands from decisions supplied by the actor.
+
+### Replaying the Chapter 7 household policy
+
+The [household evaluation recipe](../../configs/templates/rl/ti_marl_chapter7_household_evaluate.yaml) runs one frozen, 1,344-transition block at 15-minute resolution. Replace `seasonal-block` with the registered block name in the simulator, audit and policy settings. Replace `site-checkpoint` and `checkpoints/site.pth` with the registered weight resource and file. Match both seeds, the calendar, the schema hash and the checkpoint hash to the comparison. The extra entry in `simulator.dataset_paths` stages the checkpoint on workers. It does not select another episode.
+
+The recipe selects the V5 choice critic and the local phase of the per-site hierarchy. The learned coordinator needs its own training and evaluation. The household actor uses only the consecutive admitted forecasts for each EV. It can prefer stationary charging near a metered export limit or a confirmed solar peak. The recipe uses a solar gain of 0.1. The gain changes the mode preference and leaves the physical reservation solver in charge of feasibility. The recipe contains no fitted weights. A change to a checkpoint tensor requires its own recorded hash.
+
+Keep the following actor options at their defaults for this comparison. They reproduce separate research variants and do not add trainable parameters.
+
+| Actor setting | Default | Effect when enabled |
+| --- | --- | --- |
+| `ev_phase_headroom_ratio` | 0 | Leaves phase capacity for an idle programme when the EV dose permits it. |
+| `shared_ev_charge_margin` | false | Tests a 2% allowance for simultaneous charging on a shared phase after securing both departure optima. Requires rolling reserve. |
+| `ev_tariff_delay_gain`, `ev_tariff_buffer_quarters` | 0, 0 | Prefers a cheaper published charging window with spare time before departure. |
+| `ev_minimum_charge_gain` | 0 | Reduces the preference for a minimum charge that would increase target error. |
+| `stationary_outlook` | `complete` | With rolling reserve, `six_hours` accepts 24 complete quarters. `available` also accepts an earlier tariff expiry with at least two consecutive published prices. |
+| `stationary_community_surplus` | false | Uses admitted community export as a fallback for the solar incentive. |
+| `stationary_export_feedback` | false | Reduces discharge after measured battery discharge and simultaneous site and community exports. Use `no_pv` to require zero community production. |
+| `stationary_no_pv_idle_bias` | 0 | Favours idle storage when local and community PV are both zero and no immediate surplus is expected. |
 
 ### Chapter 7 charging comparisons
 

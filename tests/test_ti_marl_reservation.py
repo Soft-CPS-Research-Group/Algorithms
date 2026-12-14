@@ -42,6 +42,67 @@ def test_two_chargers_and_washer_running_example():
     assert site.diagnostics["verified"]
 
 
+def test_shared_phase_count_never_excludes_a_feasible_schedule():
+    from itertools import product
+
+    from algorithms.ti_marl.runtime.reservation import _shared_charge_excluded
+
+    # Enumerate asymmetric minimum charges, outages, idle and shared slots.
+    for capacities in product((0, 2, 4), repeat=3):
+        slots = [
+            [(a, b) for a in range(cap + 1) for b in range(cap - a + 1) if b != 1]
+            for cap in capacities
+        ]
+        for schedule in product(*slots):
+            a, b = map(sum, zip(*schedule))
+            assert not _shared_charge_excluded(capacities, 1, 2, a, b)
+
+
+def test_shared_phase_can_rule_out_early_completion_without_losing_any_power(monkeypatch):
+    # The first five slots offer 3.75 kWh at the connectors. A needs
+    # 2.75 kWh, leaving exactly 1 kWh for B before the last 0.75 kWh slot.
+    # Two shared slots give B at most 0.81 kWh. One solo plus one shared
+    # costs A at least 1.095 kWh, and three active slots need 1.035 kWh.
+    # Both EVs can still finish in six slots.
+    charge = replace(CHARGE, min_kw=1.38, rating_kw=3.68, current_max_kw=3.68)
+    a = Equipment("A", (IDLE, charge), Battery(60, 10, 0.9), 5400, 10 + 11 * 0.25 * 0.9)
+    b = Equipment("B", (IDLE, charge), Battery(60, 10, 0.8), 5400, 10 + 7 * 0.25 * 0.8)
+    phase = PowerLimit("L2", {"A": 1.0, "B": 1.0}, "import", 3, constant=True, scope="phase")
+    inputs = SiteInputs((a, b), (phase,))
+    site = SiteReservation(inputs)
+    assert site.protected == pytest.approx({"A": 1, "B": 1})
+    excluded = site._shared_ev_bound("A")
+    assert excluded(5)
+    assert not excluded(6)
+
+    def construct(domain):
+        for key in ("A", "B"):
+            domain.select_mode(key, "CHARGE_EV")
+        return domain.early, domain.calendar, domain.fraction_bounds("A")
+
+    early, calendar, bounds = construct(site)
+    monkeypatch.setattr(SiteReservation, "_shared_ev_bound", lambda self, key: None)
+    reference = SiteReservation(inputs)
+    expected, choices, interval = construct(reference)
+    assert site.model.solves < reference.model.solves
+    assert early == expected and early["A"] == 5400
+    assert calendar == choices
+    assert bounds == pytest.approx(interval)
+
+
+def test_shared_phase_count_leaves_nonstandard_ports_and_intervals_to_solver():
+    a, b, _ = example().equipment
+    phase = PowerLimit("L2", {"A": 1.0, "B": 1.0}, "import", 6, constant=True, scope="phase")
+    for first, second, limit in (
+        (a, replace(b, deadline_seconds=3150), phase),
+        (a, b, replace(phase, coefficients={"A": 1.0, "B": 0.5})),
+        (a, replace(b, modes=(IDLE, replace(CHARGE, forced_fraction=0.1))), phase),
+        (a, replace(b, modes=(IDLE, CHARGE, PowerMode("DISCHARGE_EV", -1, 0, 4, 4))), phase),
+        (replace(a, battery=replace(a.battery, hourly_loss=0.01)), b, phase),
+    ):
+        assert SiteReservation(SiteInputs((first, second), (limit,)))._shared_ev_bound("A") is None
+
+
 def test_softcps_reservation_uses_the_decision_interval_for_site_and_phase(tmp_path):
     from types import SimpleNamespace
 
@@ -350,9 +411,12 @@ def test_oracle_and_reservation_share_the_native_thread_pool():
 def test_continuous_completion_tiebreak_is_released_after_fixing_modes():
     _, b, _ = example().equipment
     site = SiteReservation(SiteInputs((b,), ()))
+    physical_bounds = tuple(site.model.bounds)
     site.select_mode("B", "CHARGE_EV")
     first = site.edges.index(site.diagnostics["earliest_completion_seconds"]["B"])
-    assert site.model.bounds[site.energy["B", first]][0] == 0.0
+    col = site.energy["B", first]
+    assert site.model.bounds[col] == physical_bounds[col]
+    assert site.model.bounds[col][0] < b.target_kwh
     assert site.diagnostics["protected_fractions"]["B"] == pytest.approx(1.0)
 
 
@@ -811,12 +875,14 @@ def test_running_programme_can_certify_its_tail_from_metered_energy():
 
 
 def test_pending_programme_reserves_energy_for_the_announced_peak():
-    from algorithms.ti_marl.runtime.reservation_inputs import _pending_programme_upper_kw
+    from algorithms.ti_marl.runtime.reservation_inputs import _pending_programme_bounds
 
     # Same 15-minute first sample and peak, very little energy in the other slots.
     upper = (1.6, 2.0, 2.0, 2.0)
     summary = dict(cycle_peak_step_offset_ratio=2 / 3, cycle_energy_kwh=0.925)
-    bounded = _pending_programme_upper_kw(upper, 1.6, 2, summary, 900)
+    bounded = _pending_programme_bounds(upper, 1.6, 2, summary, 900)[1]
+    lower, _ = _pending_programme_bounds(upper, 1.6, 2, summary, 900)
+    assert lower[0] == 1.6 and 1.999 < lower[2] <= 2 and lower[1] == lower[3] == 0
     assert bounded[0] == 1.6 and bounded[2] == 2
     assert 0.1 <= bounded[1] == bounded[3] < 0.101
     for other in (
@@ -825,13 +891,13 @@ def test_pending_programme_reserves_energy_for_the_announced_peak():
         dict(summary, cycle_peak_step_offset_ratio=0.5),
         dict(summary, cycle_peak_step_offset_ratio=0),
     ):
-        assert _pending_programme_upper_kw(upper, 1.6, 2, other, 900) == upper
-    assert _pending_programme_upper_kw(upper, None, 2, summary, 900) == upper
+        assert _pending_programme_bounds(upper, 1.6, 2, other, 900)[1] == upper
+    assert _pending_programme_bounds(upper, None, 2, summary, 900)[1] == upper
 
     # When the peak is at the start its energy can be counted only once.
     upper = (2.0, 2.0, 2.0)
     peak_first = dict(cycle_peak_step_offset_ratio=0, cycle_energy_kwh=0.6)
-    bounded = _pending_programme_upper_kw(upper, 2, 2, peak_first, 900)
+    bounded = _pending_programme_bounds(upper, 2, 2, peak_first, 900)[1]
     assert bounded[0] == 2 and 0.4 <= bounded[1] == bounded[2] < 0.401
 
 
@@ -914,3 +980,472 @@ def test_single_thread_site_models_can_hold_the_scheduler_together():
         futures = [pool.submit(verify_site) for _ in range(2)]
         for future in futures:
             future.result()
+
+
+def test_rolling_charge_reserves_distant_and_elapsed_connected_service(monkeypatch):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.runtime import reservation
+
+    unit = Equipment("car", (IDLE, CHARGE), Battery(50, 20, charge_efficiency=0.8), 172800, 24)
+    inputs = SiteInputs((unit,), ())
+    snapshot = SimpleNamespace(timestamp_seconds=0)
+    monkeypatch.setattr(reservation, "group_order_for", lambda *_: ("car",))
+    for deadline in (172800, 0):
+        case = replace(inputs, equipment=(replace(unit, deadline_seconds=deadline),))
+        monkeypatch.setattr(reservation, "read_site_inputs", lambda *_: case)
+        site = SiteReservation.from_snapshot(snapshot, "site", rolling_service_reserve=True)
+        if deadline:
+            # There are three more decisions before the hourly service floor.
+            assert set(site.admissible_modes("car")) == {"IDLE", "CHARGE_EV"}
+            assert site.rolling_reserve["car"]["protected_kwh"] > 20
+            snapshot.timestamp_seconds = 2700
+            site = SiteReservation.from_snapshot(snapshot, "site", rolling_service_reserve=True)
+        assert site.admissible_modes("car") == ("CHARGE_EV",)
+        site.select_mode("car", "CHARGE_EV")
+        lower, upper = site.fraction_bounds("car")
+        assert 0 < lower <= upper <= 1
+        assert site.ledger["car"] == 4
+        if not deadline:
+            assert lower == pytest.approx(1.0)
+
+
+def test_rolling_prefix_requires_the_entire_cycle_before_the_phase_conflict():
+    washer = Equipment("washer", (IDLE, START), deadline_seconds=3600, programme_kw=(1, 1))
+    phase = PowerLimit("L2", {"washer": 1.0}, "import", 1, (1, 1, -3, 1), scope="phase")
+    options = dict(rolling_service_reserve=True, reserve_programmes_in_certified_window=True)
+    site = SiteReservation.plan(SiteInputs((washer,), (phase,)), **options)
+    assert site.admissible_modes("washer") == ("START",)
+    longer = replace(washer, programme_kw=(1, 1, 1))
+    site = SiteReservation.plan(SiteInputs((longer,), (phase,)), **options)
+    assert site.admissible_modes("washer") == ("IDLE",)
+
+
+@pytest.mark.parametrize("scope, share", [("site", 1.0), ("phase", 1.0), ("phase", 1 / 3)])
+def test_last_start_reserves_the_previous_meter_reading(scope, share):
+    # The EV leaves before the next command. Its power can saturate the meter
+    # and invalidate a dishwasher start even though it will then be unplugged.
+    car = Equipment("car", (IDLE, CHARGE), Battery(60, 50), 900, 50)
+    washer = Equipment(
+        "washer", (IDLE, replace(START, available_now=False)),
+        deadline_seconds=9 * 900, programme_kw=(1.412,) * 8,
+    )
+    limit = PowerLimit("supply", {"washer": share, "car": 1.0}, "import",
+                       3.49, (3.49,) * 10, scope=scope)
+
+    def cap(device, *, rolling=True, supply=limit):
+        site = SiteReservation(SiteInputs((car, device), (supply,)), rolling_service_reserve=rolling)
+        site.select_mode("car", "CHARGE_EV")
+        assert site.admissible_modes("washer") == ("IDLE",)
+        site.select_mode("washer", "IDLE")
+        upper = site.fraction_bounds("car")[1]
+        site.select_fraction("car", upper)
+        assert site.diagnostics["verified"]
+        return upper * 7
+
+    assert cap(washer) == pytest.approx(3.49 - share * 1.412)
+    known = replace(washer, programme_kw=(0.297884,) + (1.412,) * 7)
+    assert cap(known) == pytest.approx(3.49 - share * 0.297884)
+    assert cap(washer, rolling=False) == pytest.approx(3.49)
+    assert cap(replace(washer, deadline_seconds=10 * 900)) == pytest.approx(3.49)
+    assert cap(washer, supply=replace(limit, scope="group", constant=True)) == pytest.approx(3.49)
+
+
+@pytest.mark.parametrize("mode", ["IDLE", "CHARGE_EV"])
+def test_last_start_and_tiny_ev_shortfall_on_one_phase(mode):
+    # A cached EV solution just below the floor can appear feasible while
+    # the appliance's only remaining start competes for the same phase.
+    charge = PowerMode("CHARGE_EV", 1, 1.38, 3.68, 3.68)
+    car = Equipment("car", (IDLE, charge), Battery(60, 45 - 5e-7, charge_efficiency=0.95 * 0.96**0.5),
+                    90 * 900, 45, requested_departure_kwh=48)
+    washer = Equipment("washer", (IDLE, replace(START, available_now=False)),
+                       deadline_seconds=9 * 900, programme_kw=(1.412,) * 8)
+    phase = PowerLimit("L2", {"car": 1.0, "washer": 1.0}, "import", 3.49, constant=True, scope="phase")
+    site = SiteReservation(SiteInputs((car, washer), (phase,)), rolling_service_reserve=True)
+    assert site.protected == {"car": 1, "washer": 1}
+    assert mode in site.admissible_modes("car")
+    site.select_mode("car", mode)
+    site.select_mode("washer", "IDLE")
+    assert ("washer", 1, "START") in site.calendar
+    if mode == "IDLE":
+        assert ("car", 1, "CHARGE_EV") in site.calendar
+        assert site.early["car"] == 1800
+    else:
+        upper = site.fraction_bounds("car")[1]
+        assert upper * 3.68 == pytest.approx(3.49 - 1.412)
+        site.select_fraction("car", upper)
+        assert site.early["car"] == 900
+    assert site.diagnostics["verified"]
+
+
+def test_last_start_headroom_is_conditional_on_the_protected_programme():
+    car = Equipment("car", (IDLE, CHARGE), Battery(60, 50), 900, 50.85)
+    washer = Equipment("washer", (IDLE, START), deadline_seconds=1800, programme_kw=(1.0,))
+    limit = PowerLimit("supply", {"washer": 1.0, "car": 1.0}, "import", 3.4, (3.4,) * 2, scope="site")
+    site = SiteReservation(SiteInputs((car, washer), (limit,)), rolling_service_reserve=True)
+    site.select_mode("car", "CHARGE_EV")
+    assert site.admissible_modes("washer") == ("IDLE",)
+    assert site.protected["car"] == pytest.approx(1.0)
+    assert site.protected["washer"] == 0
+
+
+def test_dishwasher_admission_after_ev_charge_uses_the_previous_quarter():
+    # Observed single-phase limit and published programme peak. At the
+    # penultimate decision the pending programme cannot yet be activated.
+    peak = 1.411755
+    first = 0.297884
+    car = Equipment("car", (IDLE, CHARGE), Battery(60, 50), 900, 50)
+    washer = Equipment("washer", (IDLE, replace(START, available_now=False)),
+                       deadline_seconds=8100, programme_kw=(peak,) * 8)
+    limit = PowerLimit("L1", {"washer": 1.0, "car": 1.0}, "import",
+                       3.49 - 0.069, (2.5,) * 9, scope="phase")
+    site = SiteReservation(SiteInputs((car, washer), (limit,)), rolling_service_reserve=True)
+    site.select_mode("car", "CHARGE_EV")
+    site.select_mode("washer", "IDLE")
+    upper = site.fraction_bounds("car")[1]
+    assert site.protected["washer"] == 1
+    # The passive load rises after dispatch. Only the test environment sees it.
+    settled = min(3.49, 0.187 + 7 * upper)
+    assert settled + first <= 3.49
+    due = Equipment("washer", (IDLE, START), deadline_seconds=7200,
+                    programme_kw=(first,) + (peak,) * 7)
+    phase = replace(limit, current_kw=3.49 - 0.187, coefficients={"washer": 1.0})
+    next_site = SiteReservation(SiteInputs((due,), (phase,)), rolling_service_reserve=True)
+    assert next_site.admissible_modes("washer") == ("START",)
+
+
+@pytest.mark.parametrize("scope, share", [("site", 1.0), ("phase", 1 / 3)])
+def test_last_start_does_not_depend_on_the_previous_solar_surplus(scope, share):
+    # At the last wash opportunity the simulator will assess the *settled*
+    # reading. The prior 0.428 kW of net PV fell to 0.231 kW before admission.
+    car = Equipment("car", (IDLE, CHARGE), Battery(60, 50), 900, 50)
+    washer = Equipment("washer", (IDLE, replace(START, available_now=False)),
+                       deadline_seconds=8100, programme_kw=(1.941,) * 8)
+    supply = PowerLimit("supply", {"car": 1.0, "washer": share}, "import",
+                        3.49 + 0.428, (3.49,) * 10, scope=scope, previous_surplus_kw=0.428)
+
+    def ceiling(device, limit):
+        site = SiteReservation(SiteInputs((car, device), (limit,)), rolling_service_reserve=True)
+        site.select_mode("car", "CHARGE_EV")
+        site.select_mode("washer", "IDLE")
+        fraction = site.fraction_bounds("car")[1]
+        site.select_fraction("car", fraction)
+        assert site.diagnostics["verified"]
+        return fraction * 7
+
+    guarded = ceiling(washer, supply)
+    assert guarded == pytest.approx(3.49 - 1.941 * share)
+    assert guarded - 0.231 + 1.941 * share < 3.49
+    unguarded = ceiling(washer, replace(supply, previous_surplus_kw=0.0))
+    assert unguarded - 0.231 + 1.941 * share > 3.49
+    assert ceiling(replace(washer, deadline_seconds=9000), supply) == pytest.approx(3.918)
+
+
+def test_start_headroom_discounts_only_lagged_passive_export():
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs
+
+    limit = SimpleNamespace(
+        constraint_id="house:charging_headroom_kw", constraint_type="charging_headroom_kw",
+        active=True, owner_agent_id="house", upper_bound=3.918, nameplate_kw=3.49,
+        directional_meter_kw=-0.428, member_group_ids=(), member_group_coefficients=(),
+    )
+    snapshot = SimpleNamespace(
+        groups_for=lambda _: (), parts_for=lambda _: (), constraints=(limit,),
+    )
+
+    def read():
+        return read_site_inputs(snapshot, "house", 900, 0.05).limits[0]
+
+    assert read().previous_surplus_kw == pytest.approx(0.428)
+    assert read().current_kw == pytest.approx(3.918)
+    limit.directional_meter_kw = 0.5
+    assert read().previous_surplus_kw == 0.0
+    assert read().current_kw == pytest.approx(2.99)
+    snapshot.decision_background_kw = {"house": {"total": -0.428}}
+    assert read().previous_surplus_kw == 0.0
+    assert read().current_kw == pytest.approx(3.918)
+
+
+def test_highs_budget_uses_cumulative_runtime_on_every_solve(monkeypatch):
+    import highspy
+
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel
+
+    model = LinearModel(5)
+    col = model.var()
+    monkeypatch.setattr(highspy.Highs, "getRunTime", lambda _: 3.25)
+    monkeypatch.setattr(model, "remaining_seconds", lambda: 1.5)
+    model.solve({col: -1})
+    assert model.solver.getOptionValue("time_limit")[1] == pytest.approx(4.75)
+
+
+def test_continuous_ev_witness_must_obey_modes_and_certify_objective():
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel
+
+    # A fractional switch can supply the requested load below the technical
+    # charging minimum. The true answer is 2 kW with the switch fully on.
+    model = LinearModel(5.0)
+    bit = model.var(binary=True)
+    power = model.var(0, 4)
+    model.row({power: 1, bit: -4}, hi=0)
+    model.row({power: 1, bit: -2}, lo=0)
+    model.row({power: 1}, lo=1)
+    model.mode_powers[bit] = power
+    model.try_relaxation = True
+    result = model.solve({power: 1})
+    assert model.verify(result) and result[bit] == 1 and result[power] == pytest.approx(2)
+    # A new objective cannot reuse an old optimum as proof.
+    result = model.solve({power: -1})
+    assert model.verify(result) and result[power] == pytest.approx(4)
+
+
+@pytest.mark.parametrize("offset", [0, 900, 1800, 2700])
+def test_ev_just_below_floor_keeps_a_feasible_charge_after_idle(offset):
+    charge = PowerMode("CHARGE_EV", 1, 1.38, 3.68, 3.68)
+    car = Equipment(
+        "EV1", (IDLE, charge), Battery(60, 45 - 5e-7, charge_efficiency=0.95 * 0.96**0.5),
+        90 * 900 - offset, 45, requested_departure_kwh=48,
+    )
+    phase = PowerLimit("L2", {"EV1": 1.0}, "import", 3.68, constant=True, scope="phase")
+    site = SiteReservation(
+        SiteInputs((car,), (phase,)), rolling_service_reserve=True, block_offset_seconds=offset,
+    )
+    assert site.protected["EV1"] == 1
+    if offset == 2700:
+        # The hourly pacing target now requires charging immediately.
+        assert site.admissible_modes("EV1") == ("CHARGE_EV",)
+        site.select_mode("EV1", "CHARGE_EV")
+        assert site.early["EV1"] == 900
+    else:
+        assert "IDLE" in site.admissible_modes("EV1")
+        site.select_mode("EV1", "IDLE")
+        assert site.early["EV1"] == 1800
+        assert ("EV1", 1, "CHARGE_EV") in site.calendar
+
+
+@pytest.mark.parametrize("remaining", [91, 90, 89])
+def test_earliest_ev_completion_after_two_full_quarters_just_miss_the_floor(remaining):
+    # Use the binary SOC values. The rounded CSV moves this request below
+    # the energy deliverable in two quarters, reversing the expected answer.
+    charge = PowerMode("CHARGE_EV", 1, 1.38, 3.68, 3.68)
+    target = 0.7309684157371521
+    car = Equipment(
+        "EV1", (IDLE, charge), Battery(60, 0.6524236798286438 * 60, charge_efficiency=0.95 * 0.96**0.5),
+        remaining * 900, (target - 0.05) * 60, requested_departure_kwh=target * 60,
+    )
+    phase = PowerLimit("L2", {"EV1": 1.0}, "import", 5.75, constant=True, scope="phase")
+    site = SiteReservation(
+        SiteInputs((car,), (phase,)), rolling_service_reserve=True, block_offset_seconds=(91 - remaining) * 900,
+    )
+    assert "IDLE" in site.admissible_modes("EV1")
+    # Pick a valid cached solution independent of the solver's tie breaks.
+    old = site._fix_mode("EV1", "IDLE")
+    col = site.energy["EV1", 3]
+    witness = site.model.solve({col: -1.0})
+    assert site.model.verify(witness)
+    assert 1e-8 < car.target_kwh - witness[col] < 1e-6
+    site.mode_witnesses["EV1", "IDLE"] = witness
+    for column, bounds in old.items():
+        site.model.bound(column, *bounds)
+    site.select_mode("EV1", "IDLE")
+    assert site.early["EV1"] == 3600
+    assert all(("EV1", step, "CHARGE_EV") in site.calendar for step in (1, 2, 3))
+    assert site.diagnostics["verified"]
+
+
+def test_fixed_charger_calendar_preserves_continuous_power_tolerance():
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel, ReservationInfeasible
+
+    model = LinearModel(5.0)
+    charging = model.var(binary=True)
+    power = model.var(0.0, 3.68)
+    model.row({power: 1.0, charging: -3.68}, hi=0.0)
+    calendar = model.solve({power: -1.0})
+    assert calendar[charging] == pytest.approx(1.0)
+    model.bound(charging, 1.0, 1.0)
+    model.relax_fixed_integers()
+
+    # Round-off in the February EV's protected energy implied another 1.7e-8 kW.
+    model.row({power: 1.0}, lo=3.68 + 1.7e-8)
+    for sign in (-1.0, 1.0):
+        endpoint = model.solve({power: sign})
+        assert model.verify(endpoint)
+        assert endpoint[power] == pytest.approx(3.68, abs=1e-7)
+
+    model.row({power: 1.0}, lo=3.6802)
+    with pytest.raises(ReservationInfeasible):
+        model.solve({power: 1.0})
+
+
+def test_joint_ev_storage_preserves_integer_calendar_and_power_range(monkeypatch):
+    charge = PowerMode("CHARGE_STATIONARY", 1, 0.0, 3.0, 3.0)
+    discharge = PowerMode("DISCHARGE_STATIONARY", -1, 0.0, 3.0, 3.0)
+    disabled = PowerMode("DISCHARGE_EV", -1, 0.0, 0.0, 0.0, available_now=False)
+    battery = Equipment("battery", (IDLE, charge, discharge),
+                        Battery(10, 4, hourly_loss=0.001, discharge_reserve_kwh=1))
+    car = Equipment("car", (IDLE, CHARGE, disabled), Battery(50, 20), 8 * 900, 24)
+    washer = Equipment("washer", (IDLE, START), deadline_seconds=7 * 900, programme_kw=(1.0, 2.0))
+    limit = PowerLimit("site", {"battery": 1.0, "car": 1.0, "washer": 1.0}, "import",
+                       4.0, constant=True)
+    inputs = SiteInputs((battery, car, washer), (limit,))
+
+    def resolve():
+        site = SiteReservation(inputs, rolling_service_reserve=True)
+        for key, name in (("battery", "IDLE"), ("car", "CHARGE_EV"), ("washer", "IDLE")):
+            site.select_mode(key, name)
+        return site.protected, site.early, site.calendar, site.fraction_bounds("car")
+
+    expected = resolve()
+    prioritise = SiteReservation._prioritise
+
+    def integer_model(site):
+        site.model.try_relaxation = False
+        return prioritise(site)
+
+    monkeypatch.setattr(SiteReservation, "_prioritise", integer_model)
+    levels, early, calendar, bounds = resolve()
+    assert expected[:3] == (levels, early, calendar)
+    assert expected[3] == pytest.approx(bounds)
+
+
+def test_binary_calendar_certificate_compares_discrete_ranks():
+    import numpy as np
+
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel
+
+    model = LinearModel(5)
+    high = model.var(binary=True)
+    low = model.var(binary=True)
+    model.row({high: 1}, lo=1)
+    model.try_relaxation = True
+    candidate = np.array([1 - 6e-7, 1.0])
+    assert model.verify(candidate)
+    optimal = model.solve({high: 2_000_000, low: 1}, known_feasible=candidate)
+    assert tuple(np.rint(optimal)) == (1, 0)
+
+
+def test_announced_ev_soc_paces_charge_after_contractual_floors_are_fixed():
+    car = Equipment("car", (IDLE, CHARGE), Battery(50, 20), 8 * 900, 24,
+                    requested_departure_kwh=26.5)
+    other = Equipment("other", (IDLE, CHARGE), Battery(50, 20), 900, 21.5)
+    limit = PowerLimit("site", {"car": 1.0, "other": 1.0}, "import", 7.0, constant=True)
+    site = SiteReservation(SiteInputs((car, other), (limit,)), rolling_service_reserve=True)
+    assert site.protected == {"car": 1.0, "other": 1.0}
+    assert site.ledger["car"] == pytest.approx(4.0)
+    assert site.rolling_reserve["car"]["target_kwh"] == pytest.approx(20 + 6.5 * 3600 / 4500)
+
+
+def _shared_chargers(*, gap=0.27563, second_gap=7.32905, deadline=2700,
+                     phase=3.54862, site_limit=4.0, shared=True, reverse=False,
+                     rolling=True, other_min=1.38, margin=False):
+    charger = PowerMode("CHARGE_EV", 1, 1.38, 3.68, 3.68)
+    a = Equipment("early", (IDLE, charger), Battery(95, 39, 0.9308), deadline, 39 + gap)
+    b = Equipment("late", (IDLE, replace(charger, min_kw=other_min)),
+                  Battery(82, 55, 0.9308), 5400, 55 + second_gap)
+    members = {"early": 1.0, "late": 1.0}
+    limits = (
+        PowerLimit("site", members, "import", site_limit, constant=True, scope="site"),
+        PowerLimit("phase", members if shared else {"early": 1.0}, "import",
+                   phase, constant=True, scope="phase"),
+    )
+    return SiteReservation(SiteInputs((b, a) if reverse else (a, b), limits),
+                           rolling_service_reserve=rolling, shared_ev_charge_margin=margin)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other_min", [1.38, 1.6])
+def test_shared_phase_final_charge_survives_small_passive_load_increase(reverse, other_min):
+    site = _shared_chargers(reverse=reverse, other_min=other_min)
+    assert site.protected["early"] == pytest.approx(1.0)
+    assert 0 < site.protected["late"] < 1
+    for key in ("early", "late"):
+        assert site.admissible_modes(key) == ("CHARGE_EV",)
+        site.select_mode(key, "CHARGE_EV")
+    total = 3.54862
+    for key, floor in (("early", 1.38), ("late", other_min)):
+        lo, hi = site.fraction_bounds(key)
+        assert lo * 3.68 == pytest.approx(total * floor / (1.38 + other_min))
+        assert hi == pytest.approx(lo)
+        assert lo * 3.68 * (total - 0.024) / total > floor
+        site.select_fraction(key, lo)
+    assert site.diagnostics["verified"]
+
+
+@pytest.mark.parametrize("change", [
+    {"rolling": False}, {"shared": False}, {"gap": 0.5}, {"gap": 0},
+    {"second_gap": 5.0}, {"deadline": 3600}, {"deadline": 5400},
+    {"phase": 2.75}, {"site_limit": 2.7},
+])
+def test_shared_reserve_respects_service_and_electrical_constraints(change):
+    site = _shared_chargers(**change)
+    assert not any("shared_phase_charge_reserve" in note for note in site.notes)
+    assert site.diagnostics["verified"]
+    if "site_limit" in change:
+        # A tighter site constraint invalidates the tentative simultaneous
+        # charge. Restore both bounds so the original schedule remains legal.
+        assert site.protected["early"] == pytest.approx(1.0)
+        assert site.protected["late"] > 0
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other_min", [1.38, 1.6])
+def test_simultaneous_charging_survives_phase_derating_after_meter_reading(
+    reverse, other_min,
+):
+    # PT-S0001, quarter 476. The physical headroom fell by 38 W after
+    # scheduling, enough to turn a port at its exact threshold off.
+    params = dict(phase=3.682361, gap=1.25, deadline=3600, reverse=reverse, other_min=other_min)
+    control = _shared_chargers(**params)
+    trial = _shared_chargers(**params, margin=True)
+    assert trial.protected == pytest.approx(control.protected)
+    assert trial.protected["early"] == 1
+    assert 0 < trial.protected["late"] < 1
+    assert "early:late:simultaneous_charge_margin" in trial.notes
+    for site in (control, trial):
+        for key in site.group_order:
+            site.select_mode(key, "CHARGE_EV")
+    assert control.fraction_bounds("late")[1] * 3.68 == pytest.approx(other_min)
+    loads = {}
+    for key in trial.group_order:
+        lo, _ = trial.fraction_bounds(key)
+        loads[key] = lo * 3.68
+        trial.select_fraction(key, lo)
+    assert sum(loads.values()) == pytest.approx(3.682361)
+    assert loads["early"] * 3.644 / sum(loads.values()) > 1.38
+    assert loads["late"] * 3.644 / sum(loads.values()) > other_min
+    assert trial.diagnostics["verified"]
+
+
+def test_simultaneous_margin_permits_solo_charging():
+    site = _shared_chargers(margin=True, phase=3.682361, gap=2.2, deadline=3600)
+    assert "early:late:simultaneous_charge_margin" in site.notes
+    site.select_mode("early", "CHARGE_EV")
+    site.select_mode("late", "IDLE")
+    assert site.fraction_bounds("early") == pytest.approx((1, 1))
+    site.select_fraction("early", 1.0)
+    assert site.diagnostics["verified"]
+
+
+def test_simultaneous_margin_cannot_reduce_later_contractual_service():
+    # One minimum packet already overshoots the first target. The remaining
+    # power is fully committed to the second port at its achievable optimum.
+    site = _shared_chargers(margin=True, phase=3.55, gap=0.005, deadline=3600)
+    assert "early:late:simultaneous_charge_margin" not in site.notes
+    for key in site.group_order:
+        assert site.model.bounds[site.controls[key, 0, "CHARGE_EV"]] == (0.0, 3.68)
+        site.select_mode(key, "CHARGE_EV")
+    assert site.fraction_bounds("late")[0] * 3.68 == pytest.approx(3.55 - 1.38)
+    assert site.diagnostics["verified"]
+
+
+@pytest.mark.parametrize("change", [
+    {"rolling": False}, {"shared": False}, {"second_gap": 1.0},
+    {"deadline": 5400}, {"phase": 2.8},
+])
+def test_simultaneous_margin_only_protects_competing_charges(change):
+    params = dict(phase=3.682361, gap=1.25, deadline=3600)
+    site = _shared_chargers(margin=True, **(params | change))
+    assert "early:late:simultaneous_charge_margin" not in site.notes
+    assert site.diagnostics["verified"]
