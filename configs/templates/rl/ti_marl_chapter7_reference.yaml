@@ -1,4 +1,4 @@
-# Chapter 7 reference hyperparameters. Supply the eligible campaign calendar and forecasts.
+# Chapter 7 reference hyperparameters. Supply the eligible campaign calendar and any frozen calibration.
 schema_version: algorithms.config.v1
 metadata:
   experiment_name: TI-MARL Chapter 7
@@ -7,7 +7,7 @@ tracking:
   action_audit:
     typed_interfaces_dir: runs/ti-marl-inputs/interfaces
     simulator_bindings_path: runs/ti-marl-inputs/interfaces/technology_bindings/simulator.yaml
-    issued_forecasts_path: runs/ti-marl-inputs/forecasts.jsonl
+    issued_forecasts_path: null
   mlflow_enabled: false
   system_metrics_enabled: false
 simulator:
@@ -34,12 +34,16 @@ training:
   steps_between_training_updates: 1
 pipeline:
   - algorithm: TIMARL
+    forecast_observations:
+      signals: [price_per_kwh, non_shiftable_kw, solar_kw]
+      hours: 24
+      method: daily_persistence
     count: 1
     hyperparameters:
       method_variant: V5-Choice-Critic
       typed_interfaces_dir: runs/ti-marl-inputs/interfaces
       simulator_bindings_path: runs/ti-marl-inputs/interfaces/technology_bindings/simulator.yaml
-      issued_forecasts_path: runs/ti-marl-inputs/forecasts.jsonl
+      issued_forecasts_path: null
       operating_reward: thesis_common_reward_v1
       backbone: {name: mappo}
       critic: {kind: set}

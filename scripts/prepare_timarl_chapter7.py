@@ -28,12 +28,6 @@ def load_calendar(path: Path, budget: int) -> list[CommunityEpisodeConfig]:
     steps = sum(case.simulation_end_time_step - case.simulation_start_time_step for case in cases)
     if steps != budget:
         raise ValueError(f"{path} has {steps} transitions; expected {budget}")
-    if any(
-        not (case.issued_forecasts_path or case.native_forecast_calibration_path) for case in cases
-    ):
-        raise ValueError(
-            f"Each episode in {path} needs issued forecasts or calibrated native forecasts"
-        )
     return cases
 
 
@@ -61,12 +55,16 @@ def training_job(reference, cases, interfaces, seed, phase, checkpoint=None):
         seed=seed,
         community_episodes=[case.model_dump(exclude_none=True) for case in cases],
     )
+    archived = all(case.issued_forecasts_path for case in cases)
     paths = {
         "typed_interfaces_dir": str(interfaces),
         "simulator_bindings_path": str(interfaces / "technology_bindings/simulator.yaml"),
-        "issued_forecasts_path": first.issued_forecasts_path,
+        "issued_forecasts_path": first.issued_forecasts_path if archived else None,
     }
-    if first.native_forecast_calibration_path:
+    if archived:
+        # Legacy Predictor calendars must not request a second source.
+        config["pipeline"][0].pop("forecast_observations", None)
+    if all(case.native_forecast_calibration_path for case in cases):
         paths["native_forecast_calibration_path"] = first.native_forecast_calibration_path
     config["tracking"]["action_audit"].update(paths)
     config["pipeline"][0]["hyperparameters"].update(

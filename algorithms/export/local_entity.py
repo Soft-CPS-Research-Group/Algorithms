@@ -315,6 +315,19 @@ def project_frame(frame, specs, site):
         "payload": {"tables": local_tables, "edges": local_edges, "meta": local_meta},
         "episode_start_time_step": frame["episode_start_time_step"],
     }
+    if "forecasts" in payload:
+        # Keep precisely the building row owned by this site, masks included.
+        desc = meta["forecast_observations"]
+        local_meta["forecast_observations"] = dict(desc)
+        series = payload["forecasts"]
+        selected = {}
+        valid = {}
+        for key in desc["signals"]:
+            selected[key] = np.asarray(series[key])[rows["building"]]
+            valid[key] = np.asarray(series["valid"][key])[rows["building"]]
+        if "price_per_kwh" in selected:
+            selected["published_price"] = np.asarray(series["published_price"])[rows["building"]]
+        result["payload"]["forecasts"] = {**selected, "valid": valid}
     for k in ("issued", "appliance_tables"):
         if k in frame:
             result[k] = select(frame[k], site)

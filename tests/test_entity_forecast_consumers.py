@@ -1,0 +1,121 @@
+"""Contracts between entity windows, the typed policies and the MPC input boundary."""
+
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+
+from algorithms.comparators.rule_inputs import RuleInputs
+from algorithms.configuration.forecasts import forecast_requests
+from algorithms.configuration.project import validate_config
+from algorithms.runtime.entity_forecasts import deliver_forecasts, entity_deliveries
+from algorithms.ti_marl.agent import TIMARL
+from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED, ForecastInputs
+from tests.test_ti_marl_policy_runtime import agent_config, attach_agent, compile_snapshot
+from tests.ti_marl_fixtures import SIGNALS, entity_payload, with_series
+
+TEMPLATES = Path(__file__).parents[1] / "configs/templates"
+RECIPES = sorted(TEMPLATES.glob("comparators/*.yaml")) + sorted(TEMPLATES.glob("rl/ti_marl*.yaml"))
+
+
+@pytest.mark.parametrize("recipe", RECIPES, ids=lambda p: p.stem)
+def test_nominal_recipes_request_bounded_native_series(recipe):
+    config = validate_config(yaml.safe_load(recipe.read_text())).to_dict()
+    (stage,) = config["pipeline"]
+    request = forecast_requests([stage])[0, 0]
+    assert set(request.signals) == set(SIGNALS)
+    assert request.hours == 24
+    assert (request.method == "actual_future") == (recipe.stem == "local-mpc-perfect-forecast")
+    assert not stage["hyperparameters"].get("issued_forecasts_path")
+    assert not config["tracking"]["action_audit"].get("issued_forecasts_path")
+
+
+@pytest.mark.parametrize(
+    "recipe", ["comparators/local-rbc", "rl/ti_marl_core30", "comparators/local-mpc"]
+)
+def test_perfect_information_cannot_enter_nominal_policy(recipe):
+    cfg = yaml.safe_load((TEMPLATES / (recipe + ".yaml")).read_text())
+    cfg["pipeline"][0]["forecast_observations"]["method"] = "actual_future"
+    with pytest.raises(ValueError, match="causal|daily_persistence"):
+        validate_config(cfg)
+
+
+def test_ti_marl_consumes_both_clocks_in_attached_order(tmp_path):
+    sites = ("Building_1", "Building_2")
+    cfg = agent_config(tmp_path)
+    cfg["algorithm"]["hyperparameters"]["method_variant"] = "V5-Choice-Critic"
+    agent = TIMARL(cfg)
+    attach_agent(agent, sites)
+    agent.on_episode_start(episode=0, training=False)
+    template = yaml.safe_load((TEMPLATES / "rl/ti_marl_core30.yaml").read_text())
+    requests = forecast_requests(template["pipeline"])
+    current = with_series(entity_payload(sites), sites)
+    following = with_series(entity_payload(sites, time_step=1), sites, step=1)
+    info = {"episode_start_time_step": 30}
+    deliver_forecasts(agent, requests, current, info)
+    assert agent.archive is None
+    assert agent._current_snapshot.clock_seconds == 30 * 900
+    for i, curve in enumerate(agent._current_snapshot.outlooks):
+        assert curve.site == sites[i]
+        assert curve.policy_quality[0][:3] == (PUBLISHED, PUBLISHED, ESTIMATED)
+        assert curve.delivery_timings == ((27000, 27000, 900),)
+        for j, key in enumerate(SIGNALS):
+            np.testing.assert_array_equal(curve.values[j], current["forecasts"][key][i])
+        # The thesis RBC reads the same per-site policy horizon, starting at t+1.
+        np.testing.assert_allclose(
+            RuleInputs.curves(curve)[0], current["forecasts"]["price_per_kwh"][i, 1:]
+        )
+    agent.predict([np.zeros(1)] * len(sites), deterministic=True)
+    deliver_forecasts(agent, requests, current, info, successor=following)
+    assert agent._next_snapshot.clock_seconds == 31 * 900
+    assert agent._current_snapshot.outlooks[0].policy_values[0][0] == 1
+    assert agent._next_snapshot.outlooks[0].policy_values[0][0] == 2
+
+
+def test_window_masks_local_permissions_and_issued_priority(tmp_path):
+    sites = ("Building_1",)
+    _, base = compile_snapshot(tmp_path, buildings=sites)
+    payload = with_series(entity_payload(sites), sites, hours=2)
+    s = payload["forecasts"]
+    s["valid"]["price_per_kwh"][0, 1] = 0
+    s["price_per_kwh"][0, 1] = 9999
+    rows = entity_deliveries(payload, sites, 0, 900)
+    assert rows[sites[0]]["price_eur_per_kwh"][1] is None
+    assert not rows[sites[0]]["published_price"][1]
+    normal = ForecastInputs(900).snapshot(base, {}, 0).outlooks[0]
+    curve = (
+        ForecastInputs(900)
+        .snapshot(base, {}, 0, entity_windows=rows, native_policy_price_only=True)
+        .outlooks[0]
+    )
+    assert curve.values[0][1] == normal.values[0][1]
+    assert curve.values[0][8:] == normal.values[0][8:]
+    assert curve.values[1][1] == pytest.approx(2.01)
+    assert curve.policy_values[1] != curve.values[1]
+    assert not any(curve.delivery_source_ids[1])
+    record = {**rows[sites[0]], "price_eur_per_kwh": [0.01] * 8}
+    result = ForecastInputs(900).snapshot(base, {sites[0]: record}, 0, entity_windows=rows)
+    assert result.outlooks[0].values[0][0] == 0.01
+    with pytest.raises(ValueError, match="active buildings"):
+        entity_deliveries(payload, (*sites, "new"), 0, 900)
+
+
+def test_same_observations_preserve_typed_inputs_and_pre_episode_calibration(tmp_path):
+    sites = ("Building_1",)
+    _, base = compile_snapshot(tmp_path, buildings=sites)
+    source = next(part for part in base.parts_for(sites[0]) if part.sensor_type == "building_meter")
+    pv = replace(source, observation_id="pv_power_kw", part_id="pv", policy_input=True, valid=True)
+    base = replace(base, observation_parts=(*base.observation_parts, pv))
+    payload = with_series(entity_payload(sites), sites)
+    rows = entity_deliveries(payload, sites, 0, 900)
+    old = ForecastInputs(900).snapshot(base, rows, 0)
+    new = ForecastInputs(900).snapshot(base, {}, 0, entity_windows=rows)
+    assert new.outlooks == old.outlooks
+    warm = ForecastInputs(900, initial_demand_kw={sites[0]: [8] * 96})
+    calibrated = warm.snapshot(
+        base, {}, 0, load_lag_steps=1, native_margins={sites[0]: (0.25, 0.5)}, entity_windows=rows
+    )
+    assert calibrated.outlooks[0].values[1][0] == 8
+    assert calibrated.outlooks[0].calibration_error_kw == (0.25, 0.5)

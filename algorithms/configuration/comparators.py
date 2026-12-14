@@ -91,6 +91,28 @@ class LocalMPCStage(AgentStage):
     frozen: bool = False
     hyperparameters: LocalMPCSettings
 
+    @model_validator(mode="after")
+    def check_window(self):
+        request = self.forecast_observations
+        if isinstance(request, list):
+            request = request[0] if len(request) == 1 else None
+        if request is not None:
+            method = (
+                "actual_future"
+                if self.hyperparameters.demand_and_solar == "perfect"
+                else "daily_persistence"
+            )
+            if (
+                not self.hyperparameters.mpc_window_inputs_path
+                or request.hours != 24
+                or set(request.signals) != {"price_per_kwh", "non_shiftable_kw", "solar_kw"}
+                or request.method != method
+            ):
+                raise ValueError(
+                    f"LocalMPC needs window inputs and all three 24 h signals with {method}"
+                )
+        return self
+
 
 def thesis_penalties():
     return TIMARLRewardPenalties(ev_excess_kwh=0.05)

@@ -1,6 +1,10 @@
 # Chapter 7 comparators
 
-The recipes use the common Algorithms job and the SoftCPS entity interface. Each YAML contains one controller. The Core-30 paths and episode dates are development examples. The campaign supplies the final dataset, typed bindings, issued forecasts, episode calendar and selected settings. The seasonal comparison reconstructs its common initial state from the BAU history.
+The recipes use the common Algorithms job and the SoftCPS entity interface. Each YAML contains one controller. The Core-30 paths and episode dates are development examples. The campaign supplies the final dataset, typed bindings, calibration, episode calendar and selected settings. The seasonal comparison reconstructs its common initial state from the BAU history.
+
+The nominal recipes request price, non-shiftable demand and solar generation in `observation["forecasts"]`. The current step is the first of 96 quarter-hour slots. The typed comparators and TI-MARL share the same validity masks, tariff publication rules and observation permissions. BAU and the weekly and annual MILP references use this window for independent action auditing only. BAU keeps its original rules and each MILP retains its full planning horizon.
+
+For confirmation or disturbances, remove `forecast_observations` from the stage and supply the received Predictor archive to the policy and audit as required by the protocol. Earlier archive-based configurations also work without the stage setting.
 
 For a nominal evaluation with a comparator that uses the shared typed view, `issued_forecasts_path` can name a `*.nominal-forecasts.json` preparation file in the registered dataset root. It contains `version: algorithms.nominal-forecast-preparation.v1`, the inclusive `first_step` and `last_step`, and the `archive_sha256` of the original JSONL. Include the dataset `schema.json`, `forecast-history/schema.json` and its warm-up meter and price files, and `forecast-calibration.json`. The worker writes the forecasts in its temporary storage and checks the expected hash before starting evaluation. Disturbed confirmation still uses the publisher's received archive.
 
@@ -50,7 +54,7 @@ The Local MPC templates also set `decision_log: summary` in the controller hyper
 
 For controllers using the reservation model, inspect each site's `controller_interventions`. A fallback with `verified: true` used a complete command checked against the site's constraints. A fallback with `verified: false` issued idle commands because the controller could not certify a feasible action. The service and meter records show what happened after dispatch.
 
-The standard and Union builds use SoftCPS 3.2.0 and validate the bundled recipes and their stage implementations. The legacy Jetson image uses an older simulator. Datasets, forecasts, preparation archives and learned weights must be supplied to each job. Preparation writes `gnn-dt-trajectories.jsonl` or `paspo-bau-domains.json` in the job's `offline_training/` directory. Add `--set outputs.model_artifacts=bundle` when the worker only returns declared artifacts, then mount the archive in the subsequent job.
+The standard and Union builds use SoftCPS 3.2.0 and validate the bundled recipes and their stage implementations. The legacy Jetson image uses an older simulator. Mount the dataset and any preparation archives, calibration files or learned weights named by the recipe. Preparation writes `gnn-dt-trajectories.jsonl` or `paspo-bau-domains.json` in the job's `offline_training/` directory. Add `--set outputs.model_artifacts=bundle` when the worker only returns declared artifacts, then mount the archive in the subsequent job.
 
 ## LocalMPC on the simulator grid
 
@@ -68,18 +72,18 @@ file is created. The input integrity report hashes this file alongside the
 dataset. Use a history library that reaches the scenario origin on the same
 15-minute UTC grid. The calibration format is shown below.
 
-At every decision the simulator returns 96 consecutive values from the
-native series. The issued arm uses only settled readings. New members
+At every decision the simulator returns a 96-slot window and validity masks.
+The previous day fills the initial gaps until settled history is available. The issued arm uses only settled readings. New members
 have no private history at admission. Their first reading becomes available
 on the following step. Prices follow the release clock, with previous-day
 persistence for unpublished deliveries, including beyond the dataset end.
 The perfect arm keeps the same tariff and calibration. It requests
-`actual_future` for demand and PV, including the measured continuation
-when the full horizon crosses the end of the dataset. On changing
-topologies the existing bounded reader projects only the currently
-observed equipment to avoid anticipating future asset changes.
+`actual_future` for demand and PV. Only this benchmark fills the part of
+the horizon beyond the episode with the measured continuation. The
+simulator projects the currently installed equipment at each decision.
 
-For a disturbed scenario, confirmation or a different candidate, replace
+For a disturbed scenario, confirmation or a different candidate, remove
+`forecast_observations` and replace
 `mpc_window_inputs_path` with `issued_forecasts_path` and supply the
 corresponding received archive. Keep independent audit inputs aligned
 with the protocol. A saved policy still expects issued records in its
@@ -89,7 +93,7 @@ serving frame and does not embed any private history.
 
 Run the preparation commands from the source checkout or the standard Docker image (`--entrypoint python` for `-m scripts.…`). The installed Python package also supplies `algorithms-select-checkpoint`.
 
-- Generate typed interfaces and bindings for the final dataset with `scripts/generate_typed_interfaces.py`. Point all controllers using the shared observation contract to the same issued forecasts. Keep the training blocks separate from validation and from the final test year. Set the number of episodes from the transition budget established by the pilot.
+- Generate typed interfaces and bindings for the final dataset with `scripts/generate_typed_interfaces.py`. Use the same forecast method and frozen calibration across the controllers being compared. Keep the training blocks separate from validation and from the final test year. Set the number of episodes from the transition budget established by the pilot.
 - Use the Local and Community RBC settings together. The thresholds in the example YAMLs are development values. Record the three candidate sets and the selected values before the test year.
 - For controllers requiring an archive on an undisturbed 2025 release, prepare the common tariff archive with `python -m scripts.prepare_ti_marl_forecasts SCHEMA TARIFFS --first 0 --last 35039 --history-schema LIBRARY_SCHEMA --frozen-calibration MARGINS.json`. The library must include the same sites and reach the start of the community release on the UTC grid. The margins file maps each site to its frozen reservation calibration, for example `{"A":{"calibration_error_kw":[0.3,0.2],"calibration_end_utc":"2025-01-01T00:00:00Z"}}`. Supply measured calibration values for the campaign. Load and PV errors are in kW, and the timestamp marks the exclusive end of calibration. The publisher reads previously issued tariff estimates for the first and last 24-hour windows.
 - For archive-based MPC, build the site forecasts with `python -m scripts.prepare_local_mpc_forecasts SCHEMA TARIFFS OUTPUT CANDIDATE --history-schema LIBRARY_SCHEMA`. Use `previous_day`, `four_matching_days` or `four_matching_days_with_ev`. The matched-day candidates require `--irradiance` with 96 issued values per site and quarter. The last candidate also requires `--arrivals`, a JSON mapping each site to `training_days` and `sessions`. Day offsets start at the supplied `first_day` (ISO date, UTC), or at the historical release origin by default. Each session contains its start step, exclusive end step, requested AC kWh and maximum kW. Eligible training dates are in 2023–2024 and exclude days 1–15 of February, May, August and November. Both archive-based MPC variants use the selected `forecast_candidate`, the same `issued_forecasts_path`, tariff and site margins. The EV-augmented publisher writes passive demand in `non_shiftable_kw` and anticipated EV demand in `expected_arrivals_kw`. Reissue older combined forecasts before evaluating the perfect-forecast contrast.
@@ -163,9 +167,9 @@ Omit `--assemble` to inspect the site draws, sampled events, dates, source
 hashes and total in `calendar.json` before materialising the inputs. Each
 case has 12–48 initial sites and 480–672 training transitions. Its successor
 stays inside the same eligible segment. The two jobs reuse the same draws.
-Place the Predictor archives in `forecasts/episode-00001.jsonl`, etc., with
-issuance, receipt and validity on that **assembly's clock** (row zero is its
-first UTC quarter-hour). Supply the typed interfaces for the pool, including
+The nominal calendar uses the series on each assembly's clock. A legacy
+archive must use that same clock for issue, receipt and validity.
+Supply the typed interfaces for the pool, including
 future joiners. Use `--recipes DIR` to select the mounted inputs and final
 diagnostic window in your two template files. Run `algorithms-job --validate`
 and `--dry-run` with each generated YAML after mounting the inputs. During
