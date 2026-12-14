@@ -35,9 +35,9 @@ def publication_steps(schema, total, origin):
     return ((releases - origin) / INTERVAL).to_numpy()
 
 
-def market_curve(price, releases, issue, period, *, prefix=0):
+def market_curve(price, releases, issue, period, *, prefix=0, steps=96):
     """The delivery price becomes observable at release, estimates use past metering."""
-    targets = np.arange(issue, issue + 96)
+    targets = np.arange(issue, issue + steps)
     covered = targets < min(len(price) - prefix, len(releases))
     delivery = targets[covered]
     published = releases[delivery] <= issue
@@ -45,9 +45,9 @@ def market_curve(price, releases, issue, period, *, prefix=0):
     history = np.where((prior >= -prefix) & (prior <= issue), prior, issue)
     # Index a future price only if the corresponding market release has arrived.
     sources = np.where(published, delivery, history)
-    values = np.full(96, np.nan)
+    values = np.full(steps, np.nan)
     values[covered] = price[prefix + sources]
-    flags = np.zeros(96, dtype=bool)
+    flags = np.zeros(steps, dtype=bool)
     flags[covered] = published & np.isfinite(values[covered])
     return [float(v) if np.isfinite(v) else None for v in values], flags.tolist()
 
@@ -79,7 +79,7 @@ class DayAheadTariff:
             1, round(schema["derived_forecasts"].get("persistence_period_seconds", 86400) / 900)
         )
 
-    def at(self, issue, sites):
+    def at(self, issue, sites, *, steps=96):
         curves = {}
         rows = {}
         for site in sites:
@@ -87,6 +87,8 @@ class DayAheadTariff:
             if name is None:
                 continue
             if name not in curves:
-                curves[name] = market_curve(self.prices[name], self.releases, issue, self.period)
+                curves[name] = market_curve(
+                    self.prices[name], self.releases, issue, self.period, steps=steps
+                )
             rows[site] = curves[name]
         return rows

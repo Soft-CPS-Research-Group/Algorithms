@@ -6,6 +6,7 @@ from pydantic import Field, model_validator
 
 from algorithms.configuration.agents import RuleBasedHyperparameters, TIMARLRewardPenalties
 from algorithms.configuration.common import ActionAuditConfig as ComparatorInterface
+from algorithms.configuration.forecasts import AgentStage
 from algorithms.configuration.milp import WeeklyOracleHyperparameters
 from algorithms.configuration.model import StrictModel
 
@@ -25,7 +26,7 @@ def check_rule(settings, *, shared=False):
         raise ValueError("The Chapter 7 rule uses forecast-relative prices and disables V2G")
 
 
-class ConstructorPriceStage(StrictModel):
+class ConstructorPriceStage(AgentStage):
     algorithm: Literal["ConstructorPriceRule"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -84,7 +85,7 @@ class LocalMPCSettings(StrictModel):
         return self
 
 
-class LocalMPCStage(StrictModel):
+class LocalMPCStage(AgentStage):
     algorithm: Literal["LocalMPC"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -169,7 +170,7 @@ class MATD3Settings(MADDPGSettings):
     target_clip: float = Field(default=0.5, ge=0, allow_inf_nan=False)
 
 
-class MAPPOStage(StrictModel):
+class MAPPOStage(AgentStage):
     algorithm: Literal["ThesisMAPPO"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -284,7 +285,7 @@ class GNNDTSettings(LearnedSettings):
         return self
 
 
-class GNNDTStage(StrictModel):
+class GNNDTStage(AgentStage):
     algorithm: Literal["GNNDT"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -322,14 +323,14 @@ class PASPOSettings(LearnedSettings):
         return self
 
 
-class PASPOStage(StrictModel):
+class PASPOStage(AgentStage):
     algorithm: Literal["PASPO"]
     count: Literal[1] = 1
     frozen: bool = False
     hyperparameters: PASPOSettings
 
 
-class ThesisRuleStage(StrictModel):
+class ThesisRuleStage(AgentStage):
     algorithm: Literal["ThesisLocalRBC", "ThesisCommunityRBC"]
     count: Literal[1] = 1
     frozen: bool = False

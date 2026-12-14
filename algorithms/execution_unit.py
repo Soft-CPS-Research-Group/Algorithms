@@ -51,6 +51,10 @@ class ExecutionUnit(ABC):
     defaults to delegate to their children.
     """
 
+    # Optional series stay outside the legacy scalar/checkpoint layout.
+    # The runtime sets these on subscribed agents before predict and update.
+    forecast_observations: Optional[Dict[str, Any]] = None
+    next_forecast_observations: Optional[Dict[str, Any]] = None
     _use_raw_observations: bool = False
 
     @property

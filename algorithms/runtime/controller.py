@@ -21,9 +21,11 @@ from citylearn.citylearn import CityLearnEnv
 from loguru import logger
 
 from algorithms.configuration.common import DEFAULT_PROGRESS_UPDATE_INTERVAL
+from algorithms.configuration.forecasts import forecast_requests
 from algorithms.contracts import Transition, UpdateSchedule
 from algorithms.execution_unit import ExecutionUnit
 from algorithms.runtime.diagnostics import Diagnostics
+from algorithms.runtime.entity_forecasts import deliver_forecasts
 from algorithms.runtime.interaction import decide, learn_transition
 from algorithms.runtime.resources import ResourceLifecycle
 from algorithms.runtime.simulator import SimulatorAdapter
@@ -175,6 +177,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         self.community_episode_source = None
         self.community_episode = community_episode
         self.config = config
+        self._forecast_requests = forecast_requests(config.get("pipeline") or [])
         simulator_cfg = config.get("simulator", {})
         interface_mode = (
             str(simulator_cfg.get("interface", getattr(env, "interface", "flat"))).strip().lower()
@@ -1224,7 +1227,14 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                 raw_observations=None if direct_entity_model_observations else observations,
                 encoded_observations=encoded_observations,
             )
-        if callable(entity_observation_context_hook):
+        if getattr(self, "_forecast_requests", None):
+            deliver_forecasts(
+                self.model,
+                self._forecast_requests,
+                self._entity_current_payload,
+                self._timed_entity_info(self._entity_current_info),
+            )
+        elif callable(entity_observation_context_hook):
             if self._entity_current_payload is None:
                 raise RuntimeError(
                     "Model requested entity observation context but no entity payload is active."
@@ -1368,7 +1378,17 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                 encoded_observations=encoded_observations,
                 encoded_next_observations=encoded_next_observations,
             )
-        if callable(entity_transition_context_hook):
+        if getattr(self, "_forecast_requests", None):
+            if self._entity_next_payload is None:
+                raise RuntimeError("Missing successor entity forecasts for training")
+            deliver_forecasts(
+                self.model,
+                self._forecast_requests,
+                self._entity_current_payload,
+                self._timed_entity_info(self._entity_step_info),
+                successor=self._entity_next_payload,
+            )
+        elif callable(entity_transition_context_hook):
             if self._entity_current_payload is None or self._entity_next_payload is None:
                 raise RuntimeError(
                     "Model requested entity transition context but current/next payloads are incomplete."

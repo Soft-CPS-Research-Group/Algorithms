@@ -14,6 +14,47 @@ Reward kwargs, scenario overlays and artifact metadata remain named extension
 maps owned by their respective reward/simulator/export services, not a general
 escape hatch for unknown top-level keys.
 
+## Forecast series per agent
+
+With `simulator.interface: entity`, put `forecast_observations` on a pipeline stage.
+This feature requires a Simulator build that exposes `forecast_observations` on
+`CityLearnEnv`. The original PyPI 3.1.0 build only supports the separate window API.
+
+```yaml
+pipeline:
+  - algorithm: RBCBasicPolicy
+    forecast_observations:
+      signals: [solar_kw, price_per_kwh]
+      hours: 6
+```
+
+Omit the setting to receive no additional arrays. Omit `hours` to request 24 hours.
+A shorter window must contain a whole number of steps. A stage with `count: 3`
+can broadcast one request or specify one per member in the same order as its
+building observations. For example, the middle member below receives no series.
+
+```yaml
+forecast_observations:
+  - {signals: [price_per_kwh], hours: 2}
+  - null
+  - {signals: [non_shiftable_kw, solar_kw]}
+```
+
+The simulator computes the union of requested signals for the longest window.
+Each subscribing agent receives its own selection in `self.forecast_observations`
+before prediction. The entity hook sees the same mapping at
+`observation_payload["forecasts"]`. During a transition, the successor is also
+available in `self.next_forecast_observations` and `next_observation_payload`.
+Rows follow the active building order, with just the member's row in an ensemble.
+Columns start at the current step. Read `valid[signal]` before using a value.
+Price requests include `published_price`. Existing scalar inputs and policy
+decisions stay unchanged until a policy explicitly uses the new fields.
+
+The default method is `daily_persistence`. Use `method: actual_future` only for
+perfect demand and solar benchmarks. Both methods respect tariff publication.
+All requests in one simulation must share a method. Confirmation runs and
+disturbed scenarios require their received forecasts.
+
 ## Resolution and nulls
 
 1. Read YAML. Reject unsupported versions and ambiguous `algorithm` + `pipeline`.

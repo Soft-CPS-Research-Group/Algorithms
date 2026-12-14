@@ -11,8 +11,10 @@ import numpy as np
 import yaml
 from loguru import logger
 
+from algorithms.configuration.forecasts import forecast_requests, simulator_forecasts
 from algorithms.contracts import SimulatorStep
 from algorithms.registry import ENCODED_OBSERVATION_ALGORITHMS
+from algorithms.runtime.entity_forecasts import steps_for, with_published_prices
 from algorithms.runtime.inputs import unique_object, validate_inputs
 
 
@@ -76,8 +78,10 @@ class SimulatorAdapter:
         schema = getattr(env, "schema", None)
         schema = schema if isinstance(schema, Mapping) else {}
         tariff_config = schema.get("derived_forecasts") or {}
+        forecasts = observations.get("forecasts")
         if (
-            getattr(env, "seconds_per_time_step", None) == 900
+            (forecasts is None or "price_per_kwh" in forecasts)
+            and getattr(env, "seconds_per_time_step", None) == 900
             and schema.get("seconds_per_time_step") == 900
             and forecast_config.get("price_source") == "publication_aware_day_ahead_market_input"
             and tariff_config.get("price_source") == forecast_config["price_source"]
@@ -92,9 +96,16 @@ class SimulatorAdapter:
                 self._day_ahead_tariff = DayAheadTariff(schema, env.root_directory)
             start = env.episode_tracker.episode_start_time_step
             issue = start + meta["time_step"]
-            board = self._day_ahead_tariff.at(issue, (b.name for b in env.buildings))
-            meta = {**meta, "algorithms_day_ahead_tariff": board}
-            observations = {**observations, "meta": meta}
+            sites = (b.name for b in env.buildings)
+            if forecasts is None:
+                # Preserve the original board for existing policies.
+                board = self._day_ahead_tariff.at(issue, sites)
+                meta = {**meta, "algorithms_day_ahead_tariff": board}
+                observations = {**observations, "meta": meta}
+            else:
+                steps = forecasts["price_per_kwh"].shape[1]
+                board = self._day_ahead_tariff.at(issue, sites, steps=steps)
+                observations = with_published_prices(observations, env.buildings, board)
         disturbance = self._forecast_disturbances(env, meta)
         if disturbance is not None:
             meta = {**meta, "algorithms_forecast_disturbances": disturbance}
@@ -572,4 +583,22 @@ def create_environment(config, simulation_data_dir, *, env_factory=None):
         if value is not None:
             env_kwargs[key] = value
 
-    return env_factory(**env_kwargs)
+    pipeline = config.get("pipeline") or []
+    forecasts = simulator_forecasts(pipeline, interface_mode)
+    # Dataset defaults must not opt an agent in, especially to perfect observations.
+    if isinstance(schema_input, dict) and "forecast_observations" in schema_input:
+        env_kwargs["schema"] = {
+            k: v for k, v in schema_input.items() if k != "forecast_observations"
+        }
+    if forecasts is None:
+        return env_factory(**env_kwargs)
+    env = env_factory(**env_kwargs, forecast_observations=forecasts)
+    try:
+        if "forecasts" not in env.entity_specs:
+            raise RuntimeError("Entity forecasts require the matching Simulator checkout")
+        for request in forecast_requests(pipeline).values():
+            steps_for(request.hours, env.seconds_per_time_step)
+    except Exception:
+        env.close()
+        raise
+    return env
