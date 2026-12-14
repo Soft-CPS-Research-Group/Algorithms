@@ -54,6 +54,21 @@ def solar_charge_window(snapshot, site, peak_threshold_kw):
     return surplus > 0 and surplus >= threshold
 
 
+def measured_zero_pv(snapshot, site):
+    """Require fresh zero production on both meters available to the actor."""
+    required = {("self", "pv_power_kw"): "local", ("community", "community_pv_power_kw"): "community"}
+    seen = set()
+    for part in snapshot.parts_for(site):
+        key = (part.sensor_id, part.observation_id)
+        if key not in required or part.owner_agent_id != site:
+            continue
+        if (key in seen or not part.policy_input or part.scope != required[key] or part.unit != "kW"
+                or not physical_reading(part) or part.values[0] != 0.0):
+            return False
+        seen.add(key)
+    return seen == required.keys()
+
+
 def car_features(group, obs, curves, dt, *, use_partial_outlook=False):
     """Keep the announced departure time and summarise only the issued forecast samples."""
     hours = obs.get("hours_until_departure")
@@ -118,10 +133,12 @@ def dose_bounds(choice, rated_kw):
 class HouseholdActor(JointActor):
     """Per-port continuous EV head and learned adjustments for joint household decisions."""
 
-    def __init__(self, *args, stationary_export_solar_gain=0.0, stationary_solar_peak=False, **kwargs):
+    def __init__(self, *args, stationary_export_solar_gain=0.0, stationary_solar_peak=False,
+                 stationary_no_pv_idle_bias=0.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.stationary_export_solar_gain = stationary_export_solar_gain
         self.stationary_solar_peak = stationary_solar_peak
+        self.stationary_no_pv_idle_bias = stationary_no_pv_idle_bias
         self.ev_gate = scalar_head(FEATURES + 4, self.d_model)
         self.ev_watts = ContinuousDose(scalar_head(FEATURES + 6, self.d_model))
         self.observe_programme_start_solar = False
@@ -170,6 +187,7 @@ class HouseholdActor(JointActor):
                 curve = ev_curve if g.group_id in by_port else household_curve
                 inputs = None
                 solar_bonus = 0.0
+                idle_bias = 0.0
                 if curve is not None:
                     duration = min(24, curve.shape[1])
                     p, load, pv = curve[:, :duration]
@@ -206,17 +224,21 @@ class HouseholdActor(JointActor):
                                 snapshot, site, peak_thresholds.get(site)
                             )):
                         solar_bonus = self.stationary_export_solar_gain * inputs[4]
+                    if (g.group_type == "stationary_storage" and self.stationary_no_pv_idle_bias
+                            and inputs[4] <= 0 and measured_zero_pv(snapshot, site)):
+                        idle_bias = self.stationary_no_pv_idle_bias
                 self.household_inputs[g.group_id] = (
                     by_port.get(g.group_id),
                     inputs,
                     g.max_charge_power_kw,
                     solar_bonus,
+                    idle_bias,
                 )
         return contexts
 
     def _distribution(self, context, state, c):
         base = JointActor._distribution(self, context, state, c)
-        ev, inputs, rated_kw, solar_bonus = self.household_inputs[c.group_id]
+        ev, inputs, rated_kw, solar_bonus, idle_bias = self.household_inputs[c.group_id]
         if inputs is None:
             return base
         x = context.new_tensor(inputs)
@@ -253,7 +275,10 @@ class HouseholdActor(JointActor):
         adjustments = x.new_tensor([direction.get(modes[i], 0) for i in c.allowed]) * score
         if storage:
             active = x.new_tensor([modes[i] != "IDLE" for i in c.allowed])
-            adjustments = adjustments + active * (self.coordination[3] @ x)
+            activity = self.coordination[3] @ x
+            if idle_bias:
+                activity = activity - idle_bias
+            adjustments = adjustments + active * activity
         return Categorical(logits=base.logits + adjustments)
 
     def initialise_from_ev(self, source):

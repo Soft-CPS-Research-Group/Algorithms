@@ -234,6 +234,8 @@ class TypedController(BaseAgent):
             self.actor_constructor["stationary_export_solar_gain"] = actor_cfg["stationary_export_solar_gain"]
         if actor_cfg.get("stationary_solar_peak"):
             self.actor_constructor["stationary_solar_peak"] = True
+        if actor_cfg.get("stationary_no_pv_idle_bias"):
+            self.actor_constructor["stationary_no_pv_idle_bias"] = actor_cfg["stationary_no_pv_idle_bias"]
         self.actor = actor_class(self.compiler.type_registry, **self.actor_constructor).to(self.device)
         rolling = hyper.get("rolling_service_reserve")
         if rolling is None:

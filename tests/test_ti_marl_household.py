@@ -146,7 +146,7 @@ def test_solar_bonus_uses_admitted_site_meters_and_positive_forecast(monkeypatch
     monkeypatch.setattr(JointActor, "_distribution", lambda *args: Categorical(logits=torch.zeros(3)))
     actor = SimpleNamespace(
         step_seconds=900, stationary_export_solar_gain=0.1, observe_programme_start_solar=False,
-        stationary_solar_peak=False,
+        stationary_solar_peak=False, stationary_no_pv_idle_bias=0.0,
         coordination=torch.zeros(5, 8),
         group_modes={"stationary_storage": ["IDLE", "CHARGE_STATIONARY", "DISCHARGE_STATIONARY"]},
     )
@@ -194,7 +194,7 @@ def test_solar_peak_requires_both_site_meter_and_admitted_forecast(monkeypatch):
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True,
-                            stationary_export_solar_gain=0.1, stationary_solar_peak=True,
+                            stationary_export_solar_gain=0.1, stationary_solar_peak=True, stationary_no_pv_idle_bias=0.0,
                             observe_programme_start_solar=False)
     group = SimpleNamespace(module_id="storage", group_id="A:storage", group_type="stationary_storage",
                             max_charge_power_kw=5)
@@ -236,6 +236,69 @@ def test_solar_peak_requires_both_site_meter_and_admitted_forecast(monkeypatch):
     assert bonus() == 0
 
 
+def test_idle_preference_requires_confirmed_zero_pv_and_no_expected_surplus(monkeypatch):
+    import torch
+    from torch.distributions import Categorical
+    from algorithms.ti_marl.policy.household import HouseholdActor
+    from algorithms.ti_marl.policy.joint import JointActor
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook
+
+    monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
+    monkeypatch.setattr(JointActor, "_distribution", lambda *args: Categorical(logits=torch.zeros(3)))
+    actor = SimpleNamespace(
+        step_seconds=900, stationary_export_solar_gain=0.1, stationary_solar_peak=True,
+        stationary_no_pv_idle_bias=0.02, observe_programme_start_solar=False,
+        use_partial_ev_outlook=True, coordination=torch.zeros(5, 8),
+        group_modes={"stationary_storage": ["IDLE", "CHARGE_STATIONARY", "DISCHARGE_STATIONARY"]},
+    )
+    group = SimpleNamespace(module_id="battery", group_id="A:battery", group_type="stationary_storage",
+                            max_charge_power_kw=2.5)
+    choice = SimpleNamespace(group_id=group.group_id, group_type=group.group_type,
+                             stage="mode", allowed=(0, 1, 2))
+    readings = [
+        SimpleNamespace(observation_id=name, values=(0.0,), sensor_id=sensor, scope=scope,
+                        owner_agent_id="A", policy_input=True, valid=True, unit="kW")
+        for sensor, name, scope in (("self", "pv_power_kw", "local"),
+                                    ("community", "community_pv_power_kw", "community"))
+    ]
+    state = SimpleNamespace(agent_ids=("A",), parts_for=lambda site: readings, groups_for=lambda site: [group])
+
+    def odds(pv=0.0, available=True):
+        state.outlooks = (SiteOutlook("A", ((0.1,), (1.0,), (pv,)), ((1,),) * 3),) if available else ()
+        HouseholdActor._contexts(actor, state)
+        logits = HouseholdActor._distribution(actor, torch.zeros(1), None, choice).logits
+        return (logits - logits[0]).tolist()
+
+    assert odds() == pytest.approx([0, -0.02, -0.02], abs=1e-6)
+    assert odds(pv=2.0) == odds(available=False) == [0, 0, 0]
+    for meter in readings:
+        for field, rejected in (("policy_input", False), ("owner_agent_id", "B"), ("scope", "other"),
+                                ("unit", "kWh"), ("valid", False), ("age_seconds", 900), ("estimated", True),
+                                ("values", (0.01,)), ("values", (-0.01,)), ("values", (float("nan"),))):
+            with monkeypatch.context() as change:
+                change.setattr(meter, field, rejected, raising=False)
+                assert odds() == [0, 0, 0]
+    readings.append(readings[0])
+    assert odds() == [0, 0, 0]
+    readings.pop()
+    meter = readings.pop()
+    assert odds() == [0, 0, 0]
+    readings.append(meter)
+    actor.stationary_no_pv_idle_bias = 0.0
+    assert odds() == [0, 0, 0]
+
+
+def test_idle_bias_requires_a_household_actor_and_nonnegative_value():
+    from algorithms.configuration.agents import TIMARLActorConfig
+
+    assert TIMARLActorConfig().stationary_no_pv_idle_bias == 0.0
+    with pytest.raises(ValueError, match="idle bias"):
+        TIMARLActorConfig(readout="standard", stationary_no_pv_idle_bias=0.02)
+    for gain in (-0.01, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            TIMARLActorConfig(readout="household_start", stationary_no_pv_idle_bias=gain)
+
+
 def test_solar_peak_requires_a_positive_gain():
     from algorithms.configuration.agents import TIMARLActorConfig
 
@@ -266,7 +329,8 @@ def test_ev_actor_uses_contiguous_admitted_forecasts_at_end_of_window(monkeypatc
 
     monkeypatch.setattr(JointActor, "_contexts", lambda self, snapshot: {})
     actor = SimpleNamespace(step_seconds=900, use_partial_ev_outlook=True, stationary_solar_peak=False,
-                            observe_programme_start_solar=True, stationary_export_solar_gain=0.1)
+                            observe_programme_start_solar=True, stationary_export_solar_gain=0.1,
+                            stationary_no_pv_idle_bias=0.0)
     ev = SimpleNamespace(module_id="port", group_id="A:port", group_type="ev_session",
                          max_charge_power_kw=4, reservation_profile={"battery_efficiency": 1.0})
     battery = SimpleNamespace(module_id="battery", group_id="A:battery", group_type="stationary_storage",
@@ -350,3 +414,10 @@ def test_core30_warm_start_changes_only_ev_heads_and_survives_reload(tmp_path, m
     saved = torch.load(trained.save_checkpoint(str(tmp_path / "save"), 8), weights_only=False)
     assert saved["ev_initialisation_sha256"] == digest
     assert saved["learner"]["actor_optimizer"]["state"] == {}
+    assert trained.actor.stationary_no_pv_idle_bias == 0.0
+    hyper["actor"]["stationary_no_pv_idle_bias"] = 0.02
+    trial = build_execution_unit(validate_config(source).to_dict())
+    trial.load_checkpoint(str(warm))
+    assert trial.actor_constructor["stationary_no_pv_idle_bias"] == trial.actor.stationary_no_pv_idle_bias == 0.02
+    for k, tensor in trial.actor.state_dict().items():
+        torch.testing.assert_close(tensor, trained.actor.state_dict()[k], rtol=0, atol=0)

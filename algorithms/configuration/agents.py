@@ -893,6 +893,7 @@ class TIMARLActorConfig(BaseModel):
     readout: Literal["standard", "household", "household_start"] = "standard"
     stationary_export_solar_gain: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     stationary_solar_peak: bool = False
+    stationary_no_pv_idle_bias: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     d_model: int = Field(default=128, ge=16)
     attention_heads: int = Field(default=4, ge=1)
     relation_layers: int = Field(default=2, ge=1)
@@ -911,6 +912,8 @@ class TIMARLActorConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_attention_width(self) -> "TIMARLActorConfig":
+        if self.stationary_no_pv_idle_bias and self.readout == "standard":
+            raise ValueError("The stationary idle bias requires a household actor")
         if self.stationary_export_solar_gain and self.readout == "standard":
             raise ValueError("The stationary export solar gain requires a household actor")
         if self.stationary_solar_peak and not self.stationary_export_solar_gain:
