@@ -155,14 +155,19 @@ class OperatingControl:
         if self.manager and self.manager.matched and not math.isclose(seconds, BLOCK_SECONDS):
             raise ValueError("The matched learned coordinators require 15-minute decisions")
         if calibration_changed or self.forecasts is None or seconds != self.forecasts.step_seconds:
-            self.forecasts = ForecastInputs(
-                seconds, metered_export_reserve=self.metered_export_reserve,
-                adaptive_reservation_error=self.adaptive_reservation_error,
-                frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
-                initial_demand_kw=getattr(self, "startup_demand", None),
-                programme_meter_curves=getattr(self, "programme_curves", None),
-                rolling_service_reserve=getattr(self.actor, "rolling_service_reserve", False),
-            )
+            self.forecasts = self._new_forecasts(seconds)
+
+    def _new_forecasts(self, seconds):
+        # A calibration-only controller can bind before it has an actor.
+        actor = getattr(self, "actor", None)
+        return ForecastInputs(
+            seconds, metered_export_reserve=self.metered_export_reserve,
+            adaptive_reservation_error=self.adaptive_reservation_error,
+            frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
+            initial_demand_kw=getattr(self, "startup_demand", None),
+            programme_meter_curves=getattr(self, "programme_curves", None),
+            rolling_service_reserve=getattr(actor, "rolling_service_reserve", False),
+        )
 
     def on_episode_start(self, *, episode, training):
         if self.manager and self.manager.phase == "coordinator":
@@ -180,14 +185,7 @@ class OperatingControl:
         self._thesis_site_attempts = 0
         self._thesis_site_budgets_reached = 0
         if self.forecasts:
-            self.forecasts = ForecastInputs(
-                self.forecasts.step_seconds, metered_export_reserve=self.metered_export_reserve,
-                adaptive_reservation_error=self.adaptive_reservation_error,
-                frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
-                initial_demand_kw=getattr(self, "startup_demand", None),
-                programme_meter_curves=getattr(self, "programme_curves", None),
-                rolling_service_reserve=getattr(self.actor, "rolling_service_reserve", False),
-            )
+            self.forecasts = self._new_forecasts(self.forecasts.step_seconds)
         if self.manager:
             if self.manager.phase == "coordinator" and training:
                 self.actor.order_seed = self.critic.order_seed = 0
