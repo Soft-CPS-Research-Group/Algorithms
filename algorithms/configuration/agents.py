@@ -892,6 +892,17 @@ class TIMARLBackboneConfig(BaseModel):
 
 class TIMARLActorConfig(BaseModel):
     readout: Literal["standard", "household", "household_start"] = "standard"
+    stationary_export_solar_gain: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    ev_tariff_delay_gain: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    ev_tariff_buffer_quarters: int = Field(default=0, ge=0, strict=True)
+    ev_minimum_charge_gain: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    stationary_export_feedback: bool | Literal["no_pv"] = False
+    stationary_no_pv_idle_bias: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    stationary_community_surplus: bool = False
+    stationary_outlook: Literal["complete", "six_hours", "available"] = "complete"
+    shared_ev_charge_margin: bool = False
+    stationary_solar_peak: bool = False
+    ev_phase_headroom_ratio: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     d_model: int = Field(default=128, ge=16)
     attention_heads: int = Field(default=4, ge=1)
     relation_layers: int = Field(default=2, ge=1)
@@ -910,6 +921,30 @@ class TIMARLActorConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_attention_width(self) -> "TIMARLActorConfig":
+        if self.stationary_export_solar_gain and self.readout == "standard":
+            raise ValueError("The stationary export solar gain requires a household actor")
+        if self.ev_tariff_delay_gain and self.readout == "standard":
+            raise ValueError("EV tariff delay requires a household actor")
+        if self.ev_tariff_buffer_quarters and not self.ev_tariff_delay_gain:
+            raise ValueError("EV tariff buffer requires an enabled EV tariff delay")
+        if self.ev_minimum_charge_gain and self.readout == "standard":
+            raise ValueError("EV minimum charge adjustment requires a household actor")
+        if self.stationary_export_feedback and self.readout == "standard":
+            raise ValueError("Stationary export feedback requires a household actor")
+        if self.stationary_no_pv_idle_bias and self.readout == "standard":
+            raise ValueError("The stationary idle bias requires a household actor")
+        if self.stationary_community_surplus and not self.stationary_export_solar_gain:
+            raise ValueError("Community surplus requires a positive export solar gain")
+        if (
+            self.stationary_outlook != "complete" or self.shared_ev_charge_margin
+        ) and self.readout == "standard":
+            raise ValueError(
+                "Partial battery forecasts and shared EV margins require a household actor"
+            )
+        if self.stationary_solar_peak and not self.stationary_export_solar_gain:
+            raise ValueError("The stationary solar peak requires a positive export solar gain")
+        if self.ev_phase_headroom_ratio and self.readout == "standard":
+            raise ValueError("EV phase headroom requires a household actor")
         if self.d_model % self.attention_heads != 0:
             raise ValueError("TIMARL actor.d_model must be divisible by attention_heads")
         if any(
@@ -1320,6 +1355,7 @@ class TIMARLHyperparameters(BaseModel):
     reference_sites: Optional[int] = Field(default=None, ge=1)
     departure_margin_seconds: float = Field(default=0.0, ge=0, le=86400, allow_inf_nan=False)
     reservation_failure: Literal["no_action", "verified_fallback"] = "no_action"
+    rolling_service_reserve: bool | None = None
     use_partial_ev_outlook: bool = False
     reserve_programmes_in_certified_window: bool = False
     issued_forecasts_path: Optional[str] = Field(default=None, min_length=1)
@@ -1377,6 +1413,15 @@ class TIMARLHyperparameters(BaseModel):
 
     @model_validator(mode="after")
     def validate_learning_architecture(self) -> "TIMARLHyperparameters":
+        rolling = self.rolling_service_reserve
+        if rolling is None:
+            rolling = self.actor.readout == "household_start"
+        if not rolling and (
+            self.actor.stationary_outlook != "complete" or self.actor.shared_ev_charge_margin
+        ):
+            raise ValueError(
+                "Partial battery forecasts and shared EV margins require rolling service reserve"
+            )
         fixed = self.fixed_allocation_modes
         rule = self.charger_only_local_rule
         if fixed is not None or rule is not None:
@@ -1707,11 +1752,49 @@ class OfflineTrainingConfig(BaseModel):
         return self
 
 
+class OfflineFallbackPolicy(BaseModel):
+    """Rule that serves members for which no offline policy was fitted."""
+
+    model_config = ConfigDict(extra="forbid")
+    algorithm: Literal[
+        "RBCBasicPolicy", "RBCSmartLocalPolicy", "RBCSmartPolicy", "RBCCommunityPolicy"
+    ]
+    hyperparameters: Dict[str, Any] = Field(default_factory=dict)
+
+
+class OfflineStorageEnvelope(BaseModel):
+    """State-of-charge range kept by the controller that produced the records.
+
+    A learned stationary-battery command is limited so that the battery stays inside
+    this range during the next interval; the records hold no states outside it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    min_soc: float = Field(default=0.2, ge=0.0, le=1.0)
+    max_soc: float = Field(default=0.9, ge=0.0, le=1.0)
+    interval_hours: float = Field(default=0.25, gt=0.0)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.min_soc >= self.max_soc:
+            raise ValueError("storage_soc_envelope needs min_soc < max_soc")
+        return self
+
+
 class OfflineAgentHyperparameters(BaseModel):
     model_config = ConfigDict(extra="forbid", protected_namespaces=())
     model_dir: Optional[str] = Field(default=None, min_length=1)
     offline_training: Optional[OfflineTrainingConfig] = None
     device: str = "cpu"
+    fallback_policy: Optional[OfflineFallbackPolicy] = None
+    rule_members: Optional[List[str]] = Field(default=None, min_length=1)
+    storage_soc_envelope: Optional[OfflineStorageEnvelope] = None
+
+    @model_validator(mode="after")
+    def rule_members_need_a_rule(self):
+        if self.rule_members and self.fallback_policy is None:
+            raise ValueError("rule_members requires fallback_policy")
+        return self
 
     @model_validator(mode="after")
     def require_one_policy_source(self):
@@ -1730,6 +1813,17 @@ class OfflineAgentStageConfig(AgentStage):
 
     @model_validator(mode="after")
     def validate_training_parameters(self):
+        if self.hyperparameters.fallback_policy is not None and self.algorithm in {
+            "BCAgent",
+            "IQLAgent",
+        }:
+            raise ValueError("A fallback rule requires an entity offline policy")
+        if self.hyperparameters.storage_soc_envelope is not None and self.algorithm not in {
+            "BCEntityAgent",
+            "IQLEntityAgent",
+            "CQLEntityAgent",
+        }:
+            raise ValueError("storage_soc_envelope applies to entity offline policies")
         training = self.hyperparameters.offline_training
         if training is not None:
             from algorithms.configuration.offline import validate_offline_parameters
@@ -1748,6 +1842,12 @@ class OfflineAgentStageConfig(AgentStage):
             ):
                 raise ValueError("Cohort and seed selection require an entity offline policy")
             training.parameters = validate_offline_parameters(self.algorithm, training.parameters)
+            if (
+                training.parameters.get("checkpoint") == "final"
+                and len(training.optimizer_seeds or ()) > 1
+            ):
+                # Several optimizer seeds are reduced to one by validation MSE.
+                raise ValueError("checkpoint='final' uses one optimizer seed per job")
         return self
 
 

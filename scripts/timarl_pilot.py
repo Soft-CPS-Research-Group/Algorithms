@@ -133,6 +133,30 @@ def historical_margin(physical_kw, segments, cutoff):
     return margins.tolist()
 
 
+def programme_meter_calibration(physical_kw, segments, cutoff):
+    """Bound signed passive kW by UTC delivery quarter using completed training days."""
+    # The generator's training segments have UTC midnight boundaries. Discard
+    # partial days and keep the held-out days strictly later than the fit.
+    days = []
+    for lo, hi in segments:
+        first = ((lo + 95) // 96) * 96
+        stop = (min(hi, cutoff) // 96) * 96
+        if stop > first:
+            net = physical_kw[first:stop, 0] - physical_kw[first:stop, 1]
+            days.extend(net.reshape(-1, 96))
+    held = min(28, len(days) // 2)
+    if held < 7:
+        return None
+    samples = np.asarray(days)
+    if not np.isfinite(samples).all():
+        return None
+    def upper(sign):
+        fit = (sign * samples[:-held]).max(axis=0)
+        validation = (sign * samples[-held:]).max(axis=0)
+        return (fit + 1.1 * np.maximum(0.0, validation - fit)).tolist()
+    return [upper(1), upper(-1)]
+
+
 def prepare_calibration(generator, folders):
     history = generator / "communities/thesis_preparation/pt_sites_400_no_thermal_2023_2025"
     history_schema = read(history / "schema.json")
@@ -174,6 +198,7 @@ def prepare_calibration(generator, folders):
                 step_window=[stop - 96, stop], seconds_per_step=900, unit="kW", sites={}
             )
     by_site = {}
+    programme_bounds = {}
     for site, site_cutoffs in cutoffs.items():
         data = pq.ParquetFile(history / history_schema["buildings"][site]["energy_simulation"])
         end = max(site_cutoffs)
@@ -198,12 +223,20 @@ def prepare_calibration(generator, folders):
                 if len(meter) == 96 and np.all(np.isfinite(meter) & (meter >= 0)):
                     startup["sites"][site] = meter.tolist()
         apply_pv_nameplates(kw, history_schema, site, 0)
+        programme_bounds[site] = {stop: programme_meter_calibration(kw, segments, stop) for stop in site_cutoffs}
         by_site[site] = {stop: historical_margin(kw, segments, stop) for stop in site_cutoffs}
     for folder, result in results.items():
         result["margins_kw"] = {
             site: by_site[site][result["start_step"]]
             for site in read(folder / "schema.json")["buildings"]
         }
+        bounds = {
+            site: limits for site in result["margins_kw"]
+            if (limits := programme_bounds[site][result["start_step"]]) is not None
+        }
+        if bounds:
+            result["programme_meter"] = dict(unit="kW", seconds_per_step=900,
+                                            cutoff_step=result["start_step"], sites=bounds)
         atomic_json(folder / "native-calibration.json", result)
 
 

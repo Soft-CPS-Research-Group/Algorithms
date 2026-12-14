@@ -1407,3 +1407,122 @@ def test_startup_meter_only_warms_the_site_supervisor(tmp_path):
     source.write_text(json.dumps(record))
     with pytest.raises(ValueError, match="site or readings"):
         load_native_calibration(source)
+
+
+def test_paired_grid_bounds_require_prior_confirmation_and_audit_the_issued_bound():
+    from algorithms.ti_marl.runtime.net_meter import NetMeterBounds
+
+    meter = NetMeterBounds()
+    series = np.full(12, 3.0)
+    for block in range(220):
+        bounds = meter.update(block, -3.0, series, 0.1)
+        if block < 192:
+            assert bounds[0][0] is None
+    assert bounds[0][0] == pytest.approx(3.1)
+    assert bounds[1][0] == 0
+    before = meter.checked.copy()
+    bounds = meter.update(220, -4.0, series, 0.1)
+    assert np.all(meter.checked == before + 12)
+    assert meter.misses.tolist() == [12, 0]
+    assert bounds[0][0] is None
+    assert bounds[1][0] == 0
+    assert meter.update(222, None, series, 0.1)[1][0] is None
+
+
+def test_native_net_bounds_use_wired_share_and_do_not_create_export_capacity(tmp_path):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.forecasts import reservation_envelopes
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    snap = ForecastInputs(900).snapshot(base, {site: issued(site)}, 900)
+    row = snap.outlooks[0]
+    quality = tuple(tuple(ESTIMATED for _ in channel) for channel in row.quality)
+    outlook = replace(row, quality=quality, calibration_error_kw=(10.0, 10.0))
+    limits = tuple(
+        LocalConstraint(key, site, kind, nameplate_kw=rating, rating_source="fixed_contract")
+        for key, kind, rating in (
+            ("site_import", "charging_headroom_kw", 8), ("site_export", "export_headroom_kw", 5),
+            ("test_phase_L1_import", "charging_phase_headroom_kw", 4),
+            ("test_phase_L2_import", "charging_phase_headroom_kw", 4),
+        )
+    )
+    registry = SimpleNamespace(for_agent=lambda _: SimpleNamespace(constraints={
+        "grid_import": {"max": 8}, "grid_export": {"max": 5},
+        "phase_import": {"max": {"L1": 4, "L2": 4}},
+        "background_phase_weights": {"L1": 0.25},
+    }))
+    snap = replace(snap, constraints=limits, outlooks=(outlook,))
+    before = reservation_envelopes(snap, registry, None)
+    bounded = replace(outlook, native_net_upper_kw=((3.0,), (2.0,)))
+    after = reservation_envelopes(replace(snap, outlooks=(bounded,)), registry, None)
+    assert after["site_import"][1] == pytest.approx(5.0)
+    assert after["test_phase_L1_import"][1] == pytest.approx(3.25)
+    assert after["test_phase_L2_import"] == before["test_phase_L2_import"]
+    assert before["site_export"][1] < 0 and after["site_export"][1] == 0
+    assert all(after[k][0] == before[k][0] and after[k][2:] == before[k][2:] for k in before)
+
+
+def test_signed_programme_calibration_checks_origin_and_settled_slot(tmp_path):
+    import json
+
+    from algorithms.ti_marl.runtime.forecasts import load_native_calibration
+    from algorithms.ti_marl.runtime.net_meter import NetMeterBounds
+
+    record = dict(start_step=15 * 96 + 1, margins_kw={"site": [2, 1]})
+    curves = np.ones((2, 96))
+    curves[0, 2] = 3.0
+    record["programme_meter"] = dict(unit="kW", seconds_per_step=900,
+                                     cutoff_step=record["start_step"], sites={"site": curves.tolist()})
+    file = tmp_path / "calibration.json"
+    file.write_text(json.dumps(record))
+    _, _, initial = load_native_calibration(file, include_programme_bounds=True)
+    meter = NetMeterBounds()
+    meter.programme_curves = initial["site"]
+    initial_bound = meter.programme_bounds(0, None, 0.1)
+    assert initial_bound[0][0] == pytest.approx(3.1)
+    # At block 2 the settled meter belongs to block 1. Its miss is
+    # available for the same delivery slot the following day.
+    bound = meter.programme_bounds(2, -4.0, 0.1)
+    assert bound[0][-1] == pytest.approx(4.2)
+    assert bound[1][-1] == pytest.approx(1.1)
+    record["programme_meter"]["sites"]["site"][0][0] = "1.5"
+    file.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="signed programme meter"):
+        load_native_calibration(file)
+    record["programme_meter"]["cutoff_step"] += 1
+    file.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="calibration"):
+        load_native_calibration(file)
+
+
+def test_commissioned_meter_covers_missing_cold_start_quarters(tmp_path):
+    from types import SimpleNamespace
+
+    from algorithms.ti_marl.contracts.models import LocalConstraint
+    from algorithms.ti_marl.runtime.forecasts import SiteOutlook, reservation_envelopes
+
+    _, base = compile_snapshot(tmp_path, buildings=("Building_1",))
+    site = base.agent_ids[0]
+    limits = tuple(
+        LocalConstraint(key, site, kind, nameplate_kw=4.0, rating_source="fixed_contract")
+        for key, kind in (
+            ("main", "charging_headroom_kw"),
+            ("export", "export_headroom_kw"),
+            ("wired_phase_L1_in", "charging_phase_headroom_kw"),
+            ("unknown_phase_L2_in", "charging_phase_headroom_kw"),
+        )
+    )
+    cold = SiteOutlook(site, ((0.0,) * 4,) * 3, ((0,) * 4,) * 3,
+                       programme_meter_bounds=((1.5, 2.0), (3.0, 5.0)))
+    frame = replace(ForecastInputs(900).snapshot(base, {}, 0), constraints=limits,
+                    outlooks=(cold,), observation_parts=())
+    registry = SimpleNamespace(for_agent=lambda _: SimpleNamespace(
+        constraints={"background_phase_weights": {"L1": 0.5}}))
+    bounds = reservation_envelopes(frame, registry, None)
+    assert bounds["main"] == (0.0, 2.5, 2.0)
+    assert bounds["export"] == (0.0, 0.0, -1.0)
+    assert bounds["wired_phase_L1_in"] == (0.0, 3.25, 3.0)
+    assert bounds["unknown_phase_L2_in"] == ()

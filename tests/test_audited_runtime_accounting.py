@@ -30,6 +30,7 @@ def test_requested_power_precedes_charger_minimum():
 
 def test_compact_action_exports_preserve_counts_and_recovery_evidence(tmp_path, monkeypatch):
     from algorithms.runtime import action_audit
+    from scripts.score_chapter7_disturbance_service import correction_trace
 
     monkeypatch.setattr(action_audit, "read_applied_meter", lambda *args: {"exceedance_kwh": 0.0})
     monkeypatch.setattr(action_audit, "_corrections", lambda *args: "corrected")
@@ -56,10 +57,8 @@ def test_compact_action_exports_preserve_counts_and_recovery_evidence(tmp_path, 
         if mode == "summary":
             assert not trace.exists()
         else:
-            row, missing = (json.loads(line) for line in trace.read_text().splitlines())
-            assert row["execution_available"] is True
-            assert row["sites"]["site"]["correction"] == "corrected"
-            assert missing["execution_available"] is False
+            np.testing.assert_array_equal(correction_trace(results, 2)["site"], [2, -1])
+            row = json.loads(trace.read_text().splitlines()[0])
             if mode == "corrections":
                 assert row == {"step": 0, "execution_available": True, "sites": {"site": {"correction": "corrected"}}}
             else:

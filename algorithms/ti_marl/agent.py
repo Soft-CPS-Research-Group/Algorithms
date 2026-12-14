@@ -230,16 +230,30 @@ class TypedController(BaseAgent):
                 )
             ),
         )
+        for option in (
+            "stationary_export_solar_gain", "stationary_solar_peak", "ev_phase_headroom_ratio",
+            "ev_tariff_delay_gain", "ev_tariff_buffer_quarters", "ev_minimum_charge_gain",
+            "stationary_export_feedback", "stationary_no_pv_idle_bias", "stationary_community_surplus",
+            "shared_ev_charge_margin",
+        ):
+            if actor_cfg.get(option):
+                self.actor_constructor[option] = actor_cfg[option]
+        if actor_cfg.get("stationary_outlook", "complete") != "complete":
+            self.actor_constructor["stationary_outlook"] = actor_cfg["stationary_outlook"]
         self.actor = actor_class(self.compiler.type_registry, **self.actor_constructor).to(self.device)
+        rolling = hyper.get("rolling_service_reserve")
+        if rolling is None:
+            rolling = self.actor_readout == "household_start"
         if self.actor_readout in {"household", "household_start"}:
-            self.actor.use_partial_ev_outlook = hyper.get("use_partial_ev_outlook", False)
+            self.actor.use_partial_ev_outlook = rolling or hyper.get("use_partial_ev_outlook", False)
         if self.actor_readout == "household_start":
             self.actor.observe_programme_start_solar = True
         critic_class = (
             CentralSetCritic if self.critic_kind == "set" else LocalTypedCritic
         )
         if self.thesis_method:
-            self.actor.reserve_programmes_in_certified_window = hyper.get(
+            self.actor.rolling_service_reserve = rolling
+            self.actor.reserve_programmes_in_certified_window = rolling or hyper.get(
                 "reserve_programmes_in_certified_window", False
             )
             self.actor.tolerance_soc = float(feasibility_cfg.get("ev_service_tolerance_ratio", 0.05))
@@ -1840,7 +1854,7 @@ class TypedController(BaseAgent):
             "evaluation_order_seed": self.evaluation_order_seed,
             "decision_settings": {key: getattr(self.actor, key) for key in (
                 "step_seconds", "tolerance_soc", "departure_margin_seconds",
-                "reserve_programmes_in_certified_window", "use_partial_ev_outlook",
+                "reserve_programmes_in_certified_window", "use_partial_ev_outlook", "rolling_service_reserve",
                 "observe_programme_start_solar", "reservation_failure",
             ) if hasattr(self.actor, key)},
             "reservation_error_kw": getattr(self, "reservation_error", None),

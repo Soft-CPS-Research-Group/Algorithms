@@ -2,6 +2,12 @@
 
 The recipes use the common Algorithms job and the SoftCPS entity interface. Each YAML contains one controller. The Core-30 paths and episode dates are development examples. The campaign supplies the final dataset, typed bindings, issued forecasts, episode calendar and selected settings. The seasonal comparison reconstructs its common initial state from the BAU history.
 
+For a nominal evaluation with a comparator that uses the shared typed view, `issued_forecasts_path` can name a `*.nominal-forecasts.json` preparation file in the registered dataset root. It contains `version: algorithms.nominal-forecast-preparation.v1`, the inclusive `first_step` and `last_step`, and the `archive_sha256` of the original JSONL. Include the dataset `schema.json`, `forecast-history/schema.json` and its warm-up meter and price files, and `forecast-calibration.json`. The worker writes the forecasts in its temporary storage and checks the expected hash before starting evaluation. Disturbed confirmation still uses the publisher's received archive.
+
+For nominal LocalMPC with `forecast_candidate: previous_day`, `issued_forecasts_path` can name a `*.nominal-mpc-forecasts.json` file in the registered dataset root. Set `version` to `algorithms.nominal-mpc-preparation.v1`, `forecast_candidate` to `previous_day`, `reference_preparation` to the filename of the common preparation in the same directory, and `archive_sha256` to the SHA-256 of the prepared MPC JSONL. The worker reconstructs and checks both archives. For the perfect forecast use the same preparation and supply the measured continuation when the evaluation reaches the end of the dataset.
+
+For a sensitivity analysis, set `reserve_slack_eur_per_kwh` to price relaxation of the forecast margins while retaining the electrical ratings. Use the same penalty in the issued and perfect forecast variants. An operating profile already defines its own reserve penalty.
+
 | Recipe | Controller and inputs |
 | --- | --- |
 | `bau.yaml`, `bau-week.yaml` | BAU with the user's EV departure target, immediate programme starts and local battery self-consumption. The weekly recipe produces the common starting-state reference. |
@@ -36,7 +42,11 @@ The Chapter 7 MADDPG recipe selects `ThesisMADDPG` and uses one simulator per le
 
 The second command requires the selected dataset, its typed inventory and the input archives named by the recipe. Use `--set pipeline.0.hyperparameters.actor_lr=0.0001` to select another MAPPO learning rate. The examples fix `simulator.random_seed` at 22 so changing `training.seed` alone preserves the exogenous seed. Padded MAPPO and MAPPO-Lagrangian count the active sites at the first observation of each episode and retain that denominator through membership changes. An explicit `reference_sites` asserts the expected count. Other learned methods that require this field take the initial population as an integer. The resolved job configuration records the effective settings. Checkpoints resume training. For serving, export the evaluated controller with its decision inputs and action decoder. [Inference bundle contract](../../../docs/inference_bundle.md#chapter-7-entity-input).
 
-Every recipe enables `tracking.action_audit`. Keep the audit bindings, forecast information, service tolerance and margins common across paired runs. For each site it writes the proposal, command sent, execution evidence and the independent feasibility check to `results/action-audit/`. Each summary gives the coverage of its measurements. An unverified continuation is reported as unknown. The seasonal run reports the week and its follow-up separately. Audit time is recorded separately from controller inference.
+Every recipe enables `tracking.action_audit`. Keep the audit bindings, forecast information, service tolerance and margins common across paired runs. The audit writes measurement counts and coverage to `results/action-audit/`. An unverified continuation is reported as unknown. The seasonal run reports the week and its follow-up separately. Audit time is recorded separately from controller inference.
+
+The Local RBC, Community RBC, constructor and Local MPC templates set `tracking.action_audit_step_export` to `summary` for aggregate reporting. For disturbance recovery, use `corrections` on both the Normal and disturbed runs to retain the per-site correction status and execution coverage read by the recovery scorer. Use `full` when the analysis needs the individual commands.
+
+The Local MPC templates also set `decision_log: summary` in the controller hyperparameters. The solver export records outcome counts and failed solves per site.
 
 For controllers using the reservation model, inspect each site's `controller_interventions`. A fallback with `verified: true` used a complete command checked against the site's constraints. A fallback with `verified: false` issued idle commands because the controller could not certify a feasible action. The service and meter records show what happened after dispatch.
 

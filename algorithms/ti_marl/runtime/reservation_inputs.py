@@ -64,8 +64,10 @@ class Equipment:
     running_tail_max_kw: float | None = None
     # A pending device advertises this tighter shape for a start issued now.
     start_now_upper_kw: tuple[float, ...] | None = None
+    start_now_lower_kw: tuple[float, ...] | None = None
     unconfirmed_service_reason: str = "actuation_unconfirmed"
     local_charge_max_kw: float | None = None
+    requested_departure_kwh: float | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,8 @@ class PowerLimit:
     constant: bool = False
     scope: str | None = None
     require_forecast: bool = False
+    # Import capacity attributed to net generation in the previous reading.
+    previous_surplus_kw: float = 0.0
 
     def at(self, t, offset=0.0):
         if self.constant or t <= 0:
@@ -158,8 +162,9 @@ def _running_tail_max_kw(values, steps, dt, first_kw, peak_kw):
     return upper if upper < peak_kw else None
 
 
-def _pending_programme_upper_kw(upper, first, peak, values, dt):
+def _pending_programme_bounds(upper, first, peak, values, dt):
     """Bound each unmeasured slot by the energy left after the start and the peak."""
+    lower = (first or 0.0,) + (0.0,) * (len(upper) - 1)
     steps = len(upper)
     offset = values.get("cycle_peak_step_offset_ratio")
     energy = values.get("cycle_energy_kwh")
@@ -173,7 +178,7 @@ def _pending_programme_upper_kw(upper, first, peak, values, dt):
         or energy < 0
         or not 0 <= first <= peak
     ):
-        return upper
+        return lower, upper
 
     position = offset * (steps - 1)
     index = round(position)
@@ -181,9 +186,9 @@ def _pending_programme_upper_kw(upper, first, peak, values, dt):
     # An ambiguous or non-grid peak position cannot certify individual slots.
     offset_error = (steps - 1) * 6e-8
     if offset_error >= 0.5 or abs(position - index) > offset_error:
-        return upper
+        return lower, upper
     if index == 0 and not math.isclose(first, peak, rel_tol=1e-6, abs_tol=1e-6):
-        return upper
+        return lower, upper
 
     hours = dt / 3600
     # Allow for the simulator's tolerance between declared kWh and the sum of
@@ -192,9 +197,16 @@ def _pending_programme_upper_kw(upper, first, peak, values, dt):
     total = energy / hours
     known = first if index == 0 else first + peak
     if total < known - slack or total > first + (steps - 1) * peak + slack:
-        return upper
+        return lower, upper
     remaining = min(peak, max(0.0, total - known + slack))
-    return tuple(power if i in (0, index) else remaining for i, power in enumerate(upper))
+    upper = tuple(power if i in (0, index) else remaining for i, power in enumerate(upper))
+    # A consuming slot guarantees absorption only to the extent that the
+    # cycle's declared energy cannot fit into the other occupied slots.
+    lower = [max(0.0, total - (sum(upper) - hi) - slack) for hi in upper]
+    lower[0] = first
+    if index:
+        lower[index] = max(0.0, peak - slack)
+    return tuple(lower), upper
 
 
 def _idle_modes(modes):
@@ -302,7 +314,8 @@ def _profiles(group, values, dt, tolerance, diagnostics):
                 finish = min(finish, latest * 3600.0 + steps * dt)
             upper = (peak if first is None else first,) + (peak,) * (steps - 1)
             if pending and not running and not group.output_unconfirmed:
-                observed = _pending_programme_upper_kw(upper, first, peak, values, dt)
+                lower, observed = _pending_programme_bounds(upper, first, peak, values, dt)
+                kwargs["start_now_lower_kw"] = lower
                 if observed != upper:
                     kwargs["start_now_upper_kw"] = observed
             kwargs.update(
@@ -405,6 +418,7 @@ def _profiles(group, values, dt, tolerance, diagnostics):
                 ),
                 deadline_seconds=hours * 3600.0,
                 target_kwh=max(0.0, target - tolerance) * capacity,
+                requested_departure_kwh=target * capacity,
             )
     elif any(m.direction for m in modes) and not group.output_unconfirmed:
         capacity = values.get("degraded_capacity_kwh", values.get("capacity_kwh"))
@@ -516,6 +530,7 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
         if not future and not constant:
             diagnostics.append(f"{limit.constraint_id}:future_flexible_headroom_reserved_at_zero")
         current = limit.upper_bound
+        previous_surplus = 0.0
         phase_match = re.search(r"_phase_(L[123])_", limit.constraint_id, flags=re.IGNORECASE)
         if phase_match is None and "_phase_" in kind:
             raise ReservationUnavailable(f"{limit.constraint_id}: missing canonical phase")
@@ -561,6 +576,8 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
                         )
                     previous += coeff[group.group_id] * power
                 passive = net - previous
+                if direction == "import":
+                    previous_surplus = max(0.0, -passive)
             sign = 1.0 if direction == "import" else -1.0
             current = rating - sign * passive
         scope = "group" if constant else "phase" if "_phase_" in kind else "site"
@@ -568,6 +585,7 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
             PowerLimit(
                 limit.constraint_id, coeff, direction, current, future, constant, scope,
                 require_forecast=not constant and hasattr(snapshot, "reservation_envelopes"),
+                previous_surplus_kw=previous_surplus,
             )
         )
     return SiteInputs(units, tuple(limits), tuple(diagnostics))

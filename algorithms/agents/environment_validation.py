@@ -67,7 +67,8 @@ def validate_offline_cohort(stage, wrapper):
                 strict=True,
             )
             missing = {key for key in live if key[2] > 0} - available
-            if missing:
+            # Members without their own records are served by the named rule.
+            if missing and not (stage.get("hyperparameters") or {}).get("fallback_policy"):
                 raise ValueError(f"No per-member training data for {sorted(missing)}")
 
 

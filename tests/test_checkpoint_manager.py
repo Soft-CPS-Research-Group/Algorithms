@@ -1,9 +1,11 @@
+import errno
 import os
 from pathlib import Path
 
 import pytest
 
 from algorithms.exceptions import DeferredCheckpointError
+from algorithms.runtime.checkpoint_index import resolve_index
 from utils.checkpoint_manager import CheckpointManager
 
 
@@ -17,6 +19,31 @@ class DummyAgent:
         path.write_text("checkpoint")
         self.saved_steps.append(step)
         return str(path)
+
+
+def test_episode_checkpoint_without_symlink_support(tmp_path, monkeypatch):
+    def unsupported(*args, **kwargs):
+        raise PermissionError(errno.EPERM, "symlink unavailable")
+
+    monkeypatch.setattr(Path, "symlink_to", unsupported)
+    manager = CheckpointManager(str(tmp_path), interval=None, checkpoint_on_episode_end=True)
+
+    class Agent:
+        def save_checkpoint(self, output_dir, step):
+            artifact = Path(output_dir) / "latest_checkpoint.pth"
+            artifact.write_text(str(step))
+            return artifact
+
+    first, second = [
+        manager.save_episode_end(Agent(), step=step, episode=i, deterministic=False)
+        for i, step in enumerate((5, 10))
+    ]
+    entry, latest, _ = resolve_index(tmp_path)
+    assert entry["step"] == 10 and latest == second
+    assert first.read_text() == "5"
+    alias = tmp_path / "checkpoints" / second.name
+    assert alias.is_file() and not alias.is_symlink()
+    assert alias.read_bytes() == second.read_bytes()
 
 
 def test_checkpoint_manager_saves(tmp_path):

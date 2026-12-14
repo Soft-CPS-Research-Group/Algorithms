@@ -94,6 +94,8 @@ class _OperationalBaselinePolicy(RulePolicyBase):
 
     uses_community_dispatch = False
     defer_ev_on_reduction = True
+    protect_running_programmes = False
+    prioritise_service_deadlines = False
 
     @staticmethod
     def migrate_json_state(state: dict) -> None:
@@ -350,17 +352,31 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                 agent_actions: List[float] = [0.0 for _ in action_names]
                 residual_headroom: Dict[Tuple[int, str, bool], float] = {}
 
-                def priority(position_and_name: tuple[int, str]) -> tuple[int, int]:
+                def priority(position_and_name: tuple[int, str]) -> tuple[int, float, int, int]:
                     position, name = position_and_name
-                    if "electric_vehicle" in str(name) and self.control_evs:
-                        return (0, position)
-                    if self.control_storage and self._is_storage_action_name(str(name)):
-                        return (2, position)
-                    if self.control_deferrables and self._is_deferrable_action_name(
-                        str(name), obs_map
-                    ):
-                        return (1, position)
-                    return (3, position)
+                    name = str(name)
+                    if "electric_vehicle" in name and self.control_evs:
+                        if self.prioritise_service_deadlines:
+                            context = self._connected_ev_context(
+                                agent_idx,
+                                obs,
+                                obs_map,
+                                self._get_charger_info(agent_idx, position),
+                                name,
+                            )
+                            if self._ev_service_is_urgent(context):
+                                slack = self._ev_charging_slack_hours(context)
+                                return (0, slack, 1, position)
+                        return (1, 0.0, 0, position)
+                    if self.control_storage and self._is_storage_action_name(name):
+                        return (3, 0.0, 0, position)
+                    if self.control_deferrables and self._is_deferrable_action_name(name, obs_map):
+                        if self.prioritise_service_deadlines:
+                            slack = self._urgent_programme_slack_hours(obs, obs_map, name)
+                            if slack is not None:
+                                return (0, slack, 0, position)
+                        return (2, 0.0, 0, position)
+                    return (4, 0.0, 0, position)
 
                 for action_position, action_name in sorted(enumerate(action_names), key=priority):
                     bounds = self._get_action_bounds(agent_idx, action_position)
@@ -451,6 +467,14 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                                 obs, obs_map, prefix
                             ):
                                 value = 0.0
+                        if (
+                            value > 0.0
+                            and self.protect_running_programmes
+                            and self._should_wait_for_running_programmes(
+                                agent_idx, obs, obs_map, str(action_name)
+                            )
+                        ):
+                            value = 0.0
                         if self.thesis_thresholds and value > 0.0:
                             power = self._programme_start_kw(obs, obs_map, action_name)
                             phase = self._dataset_info["programme_phases"].get(
@@ -683,6 +707,64 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             # V2G/BESS energy is not fresh PV surplus for another battery.
         elif self.uses_community_dispatch and self.thesis_thresholds:
             self._consume_budget_kw(agent_idx, "community_import_kw", discharge_kw)
+
+    def _ev_charging_slack_hours(self, context):
+        energy = self._ev_service_gap(context) * float(context["capacity"])
+        effective_power = float(context["max_power"]) * float(context["charge_factor"])
+        return float(context["hours_to_departure"]) - energy / effective_power
+
+    def _urgent_programme_slack_hours(self, obs, obs_map, action_name):
+        prefix = self._resolve_deferrable_observation_prefix(action_name, obs_map)
+        if (
+            prefix is not None
+            and self._deferrable_is_startable(obs, obs_map, prefix)
+            and self._deferrable_must_start_now(obs, obs_map, prefix)
+        ):
+            return self._get_deferrable_value(obs, obs_map, prefix, "hours_until_latest_start")
+        return None
+
+    def _should_wait_for_running_programmes(self, agent_idx, obs, obs_map, action_name):
+        """Use announced peaks to defer a start when a running cycle can finish first."""
+        prefix = self._resolve_deferrable_observation_prefix(action_name, obs_map)
+        if prefix is None or self._deferrable_must_start_now(obs, obs_map, prefix):
+            return False
+
+        def observed(programme, field):
+            return self._get_deferrable_value(obs, obs_map, programme, field, default=math.nan)
+
+        slack = observed(prefix, "slack_steps")
+        peak = observed(prefix, "cycle_peak_power_kw")
+        if not (math.isfinite(slack) and math.isfinite(peak) and peak > 0.0):
+            return False
+
+        site = self._agent_buildings[agent_idx]
+        data = self._dataset_info or {}
+        service = data.get("electrical_service_info", {}).get(site)
+        declarations = data.get("programme_phases", {})
+        phases = self._phase_connection_to_phases(declarations.get((site, action_name)))
+        if service is None or not phases:
+            return False
+
+        running_peaks = dict.fromkeys(phases, 0.0)
+        for other in self._action_labels[agent_idx]:
+            if other == action_name or not self._is_deferrable_action_name(other, obs_map):
+                continue
+            other_prefix = self._resolve_deferrable_observation_prefix(other, obs_map)
+            if other_prefix is None or not observed(other_prefix, "running") > 0.5:
+                continue
+            remaining = observed(other_prefix, "remaining_duration_steps")
+            other_peak = observed(other_prefix, "cycle_peak_power_kw")
+            if not (0.0 < remaining <= slack and math.isfinite(other_peak) and other_peak > 0.0):
+                continue
+            other_phases = self._phase_connection_to_phases(declarations.get((site, other)))
+            for phase in running_peaks.keys() & set(other_phases):
+                running_peaks[phase] += other_peak / len(other_phases)
+
+        return any(
+            running_peak > 0.0
+            and running_peak + peak / len(phases) > service.phase_import_kw.get(phase, math.inf)
+            for phase, running_peak in running_peaks.items()
+        )
 
     def _programme_start_kw(self, obs, obs_map, action_name):
         prefix = self._resolve_deferrable_observation_prefix(action_name, obs_map)
@@ -1920,6 +2002,11 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         )
         if required_rate <= self.energy_epsilon:
             return 0.0
+
+        if self.thesis_thresholds and self._ev_service_is_urgent(ctx):
+            # A positive urgent service rate below the connector minimum
+            # would become zero. The available power is still checked before dispatch.
+            required_rate = max(required_rate, float(ctx["min_power"]) / float(ctx["max_power"]))
 
         hours = float(ctx["hours_to_departure"])
         if self._ev_departure_is_infeasible(ctx):
