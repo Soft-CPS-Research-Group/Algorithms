@@ -990,6 +990,33 @@ def test_last_start_reserves_the_previous_meter_reading(scope, share):
     assert cap(washer, supply=replace(limit, scope="group", constant=True)) == pytest.approx(3.49)
 
 
+@pytest.mark.parametrize("mode", ["IDLE", "CHARGE_EV"])
+def test_last_start_and_tiny_ev_shortfall_on_one_phase(mode):
+    # A cached EV solution just below the floor can appear feasible while
+    # the appliance's only remaining start competes for the same phase.
+    charge = PowerMode("CHARGE_EV", 1, 1.38, 3.68, 3.68)
+    car = Equipment("car", (IDLE, charge), Battery(60, 45 - 5e-7, charge_efficiency=0.95 * 0.96**0.5),
+                    90 * 900, 45, requested_departure_kwh=48)
+    washer = Equipment("washer", (IDLE, replace(START, available_now=False)),
+                       deadline_seconds=9 * 900, programme_kw=(1.412,) * 8)
+    phase = PowerLimit("L2", {"car": 1.0, "washer": 1.0}, "import", 3.49, constant=True, scope="phase")
+    site = SiteReservation(SiteInputs((car, washer), (phase,)), rolling_service_reserve=True)
+    assert site.protected == {"car": 1, "washer": 1}
+    assert mode in site.admissible_modes("car")
+    site.select_mode("car", mode)
+    site.select_mode("washer", "IDLE")
+    assert ("washer", 1, "START") in site.calendar
+    if mode == "IDLE":
+        assert ("car", 1, "CHARGE_EV") in site.calendar
+        assert site.early["car"] == 1800
+    else:
+        upper = site.fraction_bounds("car")[1]
+        assert upper * 3.68 == pytest.approx(3.49 - 1.412)
+        site.select_fraction("car", upper)
+        assert site.early["car"] == 900
+    assert site.diagnostics["verified"]
+
+
 def test_last_start_headroom_is_conditional_on_the_protected_programme():
     car = Equipment("car", (IDLE, CHARGE), Battery(60, 50), 900, 50.85)
     washer = Equipment("washer", (IDLE, START), deadline_seconds=1800, programme_kw=(1.0,))
