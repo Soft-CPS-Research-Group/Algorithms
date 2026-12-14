@@ -1110,6 +1110,36 @@ def test_ev_just_below_floor_keeps_a_feasible_charge_after_idle(offset):
         assert ("EV1", 1, "CHARGE_EV") in site.calendar
 
 
+@pytest.mark.parametrize("remaining", [91, 90, 89])
+def test_earliest_ev_completion_after_two_full_quarters_just_miss_the_floor(remaining):
+    # Use the binary SOC values. The rounded CSV moves this request below
+    # the energy deliverable in two quarters, reversing the expected answer.
+    charge = PowerMode("CHARGE_EV", 1, 1.38, 3.68, 3.68)
+    target = 0.7309684157371521
+    car = Equipment(
+        "EV1", (IDLE, charge), Battery(60, 0.6524236798286438 * 60, charge_efficiency=0.95 * 0.96**0.5),
+        remaining * 900, (target - 0.05) * 60, requested_departure_kwh=target * 60,
+    )
+    phase = PowerLimit("L2", {"EV1": 1.0}, "import", 5.75, constant=True, scope="phase")
+    site = SiteReservation(
+        SiteInputs((car,), (phase,)), rolling_service_reserve=True, block_offset_seconds=(91 - remaining) * 900,
+    )
+    assert "IDLE" in site.admissible_modes("EV1")
+    # Pick a valid cached solution independent of the solver's tie breaks.
+    old = site._fix_mode("EV1", "IDLE")
+    col = site.energy["EV1", 3]
+    witness = site.model.solve({col: -1.0})
+    assert site.model.verify(witness)
+    assert 1e-8 < car.target_kwh - witness[col] < 1e-6
+    site.mode_witnesses["EV1", "IDLE"] = witness
+    for column, bounds in old.items():
+        site.model.bound(column, *bounds)
+    site.select_mode("EV1", "IDLE")
+    assert site.early["EV1"] == 3600
+    assert all(("EV1", step, "CHARGE_EV") in site.calendar for step in (1, 2, 3))
+    assert site.diagnostics["verified"]
+
+
 def test_fixed_charger_calendar_preserves_continuous_power_tolerance():
     from algorithms.ti_marl.runtime.reservation_solver import LinearModel, ReservationInfeasible
 
