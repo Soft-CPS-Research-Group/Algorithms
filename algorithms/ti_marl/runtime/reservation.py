@@ -129,6 +129,7 @@ class SiteReservation:
         departure_margin_seconds=0.0,
         reserve_programmes_in_certified_window=False,
         rolling_service_reserve=False,
+        shared_ev_charge_margin=False,
         budget_seconds=5.0,
         envelopes=None,
         allow_partial_forecast_horizon=True,
@@ -157,6 +158,7 @@ class SiteReservation:
             departure_margin_seconds=departure_margin_seconds,
             reserve_programmes_in_certified_window=reserve_programmes_in_certified_window,
             rolling_service_reserve=rolling_service_reserve,
+            shared_ev_charge_margin=shared_ev_charge_margin,
             group_order=order,
             budget_seconds=remaining,
             allow_partial_forecast_horizon=allow_partial_forecast_horizon,
@@ -211,6 +213,7 @@ class SiteReservation:
         departure_margin_seconds=0.0,
         reserve_programmes_in_certified_window=False,
         rolling_service_reserve=False,
+        shared_ev_charge_margin=False,
         declared_modes=None,
         charging_rule_decisions=None,
         _forecast_alert=None,
@@ -256,6 +259,7 @@ class SiteReservation:
         self.early_reserve = {}
         self.rolling_reserve = {}
         self.rolling_service_reserve = rolling_service_reserve
+        self.shared_ev_charge_margin = shared_ev_charge_margin
         self.edges = self._edges(step_seconds)
         self.forecast_alert = _forecast_alert
         self.reserve_programmes_in_certified_window = reserve_programmes_in_certified_window
@@ -879,7 +883,8 @@ class SiteReservation:
         nominal_groups = self._fair_service_groups(self.coverage)
         buffer_groups = self._fair_service_groups(eligible)
         self.protected.update(self._maximise_levels(self.coverage, nominal_groups))
-        self._protect_simultaneous_charge()
+        if self.shared_ev_charge_margin:
+            self._protect_simultaneous_charge()
         # Secure an hour's share by the next clock hour, or earlier if the
         # verified window ends. The actor can wait when later slots suffice.
         # Site/phase power, efficiency, taper and other protected commitments

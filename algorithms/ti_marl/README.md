@@ -98,6 +98,25 @@ After encoding the sites together, the actor constructs their decisions concurre
 
 The simulator recipes record a failed construction as a site decision without an action. The SoftCPS adapter fills the absent slots with zeros. An operational integration with supervision can explicitly select `reservation_failure: verified_fallback` to use a certified command when the initial reservation was available. Decision traces distinguish those commands from decisions supplied by the actor.
 
+### Replaying the Chapter 7 household policy
+
+The [household evaluation recipe](../../configs/templates/rl/ti_marl_chapter7_household_evaluate.yaml) runs one frozen, 1,344-transition block at 15-minute resolution. Replace `seasonal-block` with the registered block name in the simulator, audit and policy settings. Replace `site-checkpoint` and `checkpoints/site.pth` with the registered weight resource and file. Match both seeds, the calendar, the schema hash and the checkpoint hash to the comparison. The extra entry in `simulator.dataset_paths` stages the checkpoint on workers. It does not select another episode.
+
+The recipe selects the V5 choice critic and the local phase of the per-site hierarchy. The learned coordinator needs its own training and evaluation. The household actor uses only the consecutive admitted forecasts for each EV. It can prefer stationary charging near a metered export limit or a confirmed solar peak. The recipe uses a solar gain of 0.1. The gain changes the mode preference and leaves the physical reservation solver in charge of feasibility. The recipe contains no fitted weights. A change to a checkpoint tensor requires its own recorded hash.
+
+Keep the following actor options at their defaults for this comparison. They reproduce separate research variants and do not add trainable parameters.
+
+| Actor setting | Default | Effect when enabled |
+| --- | --- | --- |
+| `ev_phase_headroom_ratio` | 0 | Leaves phase capacity for an idle programme when the EV dose permits it. |
+| `shared_ev_charge_margin` | false | Tests a 2% allowance for simultaneous charging on a shared phase after securing both departure optima. Requires rolling reserve. |
+| `ev_tariff_delay_gain`, `ev_tariff_buffer_quarters` | 0, 0 | Prefers a cheaper published charging window with spare time before departure. |
+| `ev_minimum_charge_gain` | 0 | Reduces the preference for a minimum charge that would increase target error. |
+| `stationary_outlook` | `complete` | With rolling reserve, `six_hours` accepts 24 complete quarters. `available` also accepts an earlier tariff expiry with at least two consecutive published prices. |
+| `stationary_community_surplus` | false | Uses admitted community export as a fallback for the solar incentive. |
+| `stationary_export_feedback` | false | Reduces discharge after measured battery discharge and simultaneous site and community exports. Use `no_pv` to require zero community production. |
+| `stationary_no_pv_idle_bias` | 0 | Favours idle storage when local and community PV are both zero and no immediate surplus is expected. |
+
 ### Chapter 7 charging comparisons
 
 The [fixed-allocation recipe](../../configs/templates/rl/ti_marl_chapter7_fixed_allocation.yaml) shares PASPO's declared modes, observations, lexicographic slot order and reservation model. Select `V2-Site-Return` or `V5-Choice-Critic` with `pipeline.0.hyperparameters.method_variant`. Both learn charging power. Fixed modes and singleton power intervals contribute zero policy likelihood. The reservation protects the service attainable under the declared modes. An idle stationary battery cannot supply charging power in the continuation. PASPO preparation archives for the shared domain use schema `paspo-debias-v4`.

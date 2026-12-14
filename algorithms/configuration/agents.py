@@ -892,6 +892,14 @@ class TIMARLBackboneConfig(BaseModel):
 class TIMARLActorConfig(BaseModel):
     readout: Literal["standard", "household", "household_start"] = "standard"
     stationary_export_solar_gain: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    ev_tariff_delay_gain: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    ev_tariff_buffer_quarters: int = Field(default=0, ge=0, strict=True)
+    ev_minimum_charge_gain: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    stationary_export_feedback: bool | Literal["no_pv"] = False
+    stationary_no_pv_idle_bias: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    stationary_community_surplus: bool = False
+    stationary_outlook: Literal["complete", "six_hours", "available"] = "complete"
+    shared_ev_charge_margin: bool = False
     stationary_solar_peak: bool = False
     ev_phase_headroom_ratio: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     d_model: int = Field(default=128, ge=16)
@@ -914,6 +922,24 @@ class TIMARLActorConfig(BaseModel):
     def validate_attention_width(self) -> "TIMARLActorConfig":
         if self.stationary_export_solar_gain and self.readout == "standard":
             raise ValueError("The stationary export solar gain requires a household actor")
+        if self.ev_tariff_delay_gain and self.readout == "standard":
+            raise ValueError("EV tariff delay requires a household actor")
+        if self.ev_tariff_buffer_quarters and not self.ev_tariff_delay_gain:
+            raise ValueError("EV tariff buffer requires an enabled EV tariff delay")
+        if self.ev_minimum_charge_gain and self.readout == "standard":
+            raise ValueError("EV minimum charge adjustment requires a household actor")
+        if self.stationary_export_feedback and self.readout == "standard":
+            raise ValueError("Stationary export feedback requires a household actor")
+        if self.stationary_no_pv_idle_bias and self.readout == "standard":
+            raise ValueError("The stationary idle bias requires a household actor")
+        if self.stationary_community_surplus and not self.stationary_export_solar_gain:
+            raise ValueError("Community surplus requires a positive export solar gain")
+        if (
+            self.stationary_outlook != "complete" or self.shared_ev_charge_margin
+        ) and self.readout == "standard":
+            raise ValueError(
+                "Partial battery forecasts and shared EV margins require a household actor"
+            )
         if self.stationary_solar_peak and not self.stationary_export_solar_gain:
             raise ValueError("The stationary solar peak requires a positive export solar gain")
         if self.ev_phase_headroom_ratio and self.readout == "standard":
@@ -1386,6 +1412,15 @@ class TIMARLHyperparameters(BaseModel):
 
     @model_validator(mode="after")
     def validate_learning_architecture(self) -> "TIMARLHyperparameters":
+        rolling = self.rolling_service_reserve
+        if rolling is None:
+            rolling = self.actor.readout == "household_start"
+        if not rolling and (
+            self.actor.stationary_outlook != "complete" or self.actor.shared_ev_charge_margin
+        ):
+            raise ValueError(
+                "Partial battery forecasts and shared EV margins require rolling service reserve"
+            )
         fixed = self.fixed_allocation_modes
         rule = self.charger_only_local_rule
         if fixed is not None or rule is not None:

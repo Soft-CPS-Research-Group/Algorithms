@@ -230,12 +230,16 @@ class TypedController(BaseAgent):
                 )
             ),
         )
-        if actor_cfg.get("stationary_export_solar_gain"):
-            self.actor_constructor["stationary_export_solar_gain"] = actor_cfg["stationary_export_solar_gain"]
-        if actor_cfg.get("stationary_solar_peak"):
-            self.actor_constructor["stationary_solar_peak"] = True
-        if actor_cfg.get("ev_phase_headroom_ratio"):
-            self.actor_constructor["ev_phase_headroom_ratio"] = actor_cfg["ev_phase_headroom_ratio"]
+        for option in (
+            "stationary_export_solar_gain", "stationary_solar_peak", "ev_phase_headroom_ratio",
+            "ev_tariff_delay_gain", "ev_tariff_buffer_quarters", "ev_minimum_charge_gain",
+            "stationary_export_feedback", "stationary_no_pv_idle_bias", "stationary_community_surplus",
+            "shared_ev_charge_margin",
+        ):
+            if actor_cfg.get(option):
+                self.actor_constructor[option] = actor_cfg[option]
+        if actor_cfg.get("stationary_outlook", "complete") != "complete":
+            self.actor_constructor["stationary_outlook"] = actor_cfg["stationary_outlook"]
         self.actor = actor_class(self.compiler.type_registry, **self.actor_constructor).to(self.device)
         rolling = hyper.get("rolling_service_reserve")
         if rolling is None:
