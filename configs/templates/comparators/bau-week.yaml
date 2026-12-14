@@ -9,7 +9,7 @@ tracking:
   action_audit:
     typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
     simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
-    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+    issued_forecasts_path: null
   mlflow_enabled: false
 simulator:
   dataset_name: core_30
@@ -42,6 +42,10 @@ evaluation:
     training_tariffs_path: ./datasets/rec_pt_2023_core_30_v2/shared/pricing_omie.parquet
 pipeline:
 - algorithm: NormalTargetPolicy
+  forecast_observations:
+    signals: [price_per_kwh, non_shiftable_kw, solar_kw]
+    hours: 24
+    method: daily_persistence
   count: 1
   hyperparameters:
     storage_min_soc: 0.1

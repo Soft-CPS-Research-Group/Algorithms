@@ -484,6 +484,12 @@ class RequestedActionAudit:
             controller._attach_model_environment_metadata(model=self.view)
             self.layout = controller._entity_topology_version
         payload = controller._entity_current_payload
+        # The independent reference must never see a perfect controller's future.
+        if (
+            payload.get("meta", {}).get("forecast_observations", {}).get("method")
+            == "actual_future"
+        ):
+            payload = {key: value for key, value in payload.items() if key != "forecasts"}
         self.view.set_entity_observation_context(
             observation_payload=payload,
             info=controller._timed_entity_info(controller._entity_current_info),

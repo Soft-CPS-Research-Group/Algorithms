@@ -248,6 +248,7 @@ class ForecastInputs:
                 i - HORIZON: {site: (row[i], 1) for site, row in initial_demand_kw.items()}
                 for i in range(HORIZON)
             }
+        self.startup_sites = frozenset(initial_demand_kw or ())
         self.policy_history = {}
         self.pv_history = {}
         self.policy_pv_history = {}
@@ -328,7 +329,7 @@ class ForecastInputs:
         self, base, issued: Mapping, now: float, *, error_kw=None, pv_lag_steps: int | None = 0,
         forecast_disturbances=None,
         load_lag_steps: int = 0,
-        native_margins=None, day_ahead_tariff=None, native_policy_price_only=False,
+        native_margins=None, day_ahead_tariff=None, native_policy_price_only=False, entity_windows=None,
     ) -> OperatingSnapshot:
         block = math.floor(now / BLOCK_SECONDS)
         if self.calibration_cutoff is None:
@@ -385,6 +386,22 @@ class ForecastInputs:
             minimum = maximum = None
             issue = receipt = error = prepared_margin = None
             timings, source_ids = (), None
+            # Reuse the delivery clock and policy encoder for native series. Keep
+            # external calibration and receipt-only certificates separate.
+            window = (entity_windows or {}).get(site)
+            if window is not None and record is None:
+                window = project_single(window, now)
+                allowed = {forecast_source_slot(name, now)[0] for name in admitted}
+                restricted = native.keys() - policy_native.keys()
+                timings, source_ids = self._overlay(
+                    window, now, block, (values, quality, native),
+                    (policy_values, policy_quality, policy_native),
+                    visible=allowed, restricted=restricted,
+                    startup=max(0, HORIZON - block) if site in self.startup_sites else 0,
+                )
+                if isinstance(window, JoinedForecast) and window.minimum is not None:
+                    minimum = np.where(np.isfinite(window.minimum), window.minimum, values)
+                    maximum = np.where(np.isfinite(window.maximum), window.maximum, values)
             if record is not None:
                 if record.get("site", site) != site:
                     raise ValueError(f"Forecast delivery for {site} identifies a different site")
@@ -638,7 +655,7 @@ class ForecastInputs:
         )
 
     @staticmethod
-    def _overlay(record, now, block, physical, policy):
+    def _overlay(record, now, block, physical, policy, *, visible=None, restricted=(), startup=0):
         """Install the same issued data in both views before applying disturbances."""
         window = DeliveryWindow.from_record(record)
         if window.receipt > now:
@@ -661,17 +678,21 @@ class ForecastInputs:
             for slot in range(size):
                 target = max(now, (block + slot) * BLOCK_SECONDS)
                 index = math.floor((target - window.start) / window.period)
+                if channel == 1 and slot < startup:
+                    continue
                 if index < 0 or index >= len(series) or series[index] is None:
                     continue
                 number = float(series[index])
                 if not math.isfinite(number) or (channel and number < 0):
                     raise ValueError(f"Invalid forecast for {key}")
                 firm = channel == 0 and index < len(published) and published[index] is True
-                for values, quality, native in (physical, policy):
+                admitted = visible is None or (channel in visible and (channel, slot) not in restricted)
+                for values, quality, native in ((physical, policy) if admitted else (physical,)):
                     values[channel, slot] = number
                     quality[channel, slot] = PUBLISHED if firm else ESTIMATED
                     native.pop((channel, slot), None)
-                source_ids[channel, slot] = record.source_ids[channel, index] if joined else 1
+                if admitted:
+                    source_ids[channel, slot] = record.source_ids[channel, index] if joined else 1
         return timings, source_ids
 
 

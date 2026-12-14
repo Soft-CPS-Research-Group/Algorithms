@@ -16,6 +16,7 @@ from algorithms.comparators.mpc_data import (
 from algorithms.oracles.citylearn_total_energy import _dataset_root
 from algorithms.runtime.atomic import file_hash
 from algorithms.runtime.day_ahead_tariff import publication_steps
+from algorithms.runtime.entity_forecasts import entity_deliveries
 from algorithms.runtime.forecast_publication import disturbed
 
 DAY = 96
@@ -86,7 +87,7 @@ def prepare_inputs(schema_path, history_schema, calibration_path):
 class MPCWindows:
     """Hold one copy of each physical input, never a timeline of issued windows."""
 
-    def __init__(self, schema_path, schema, path, *, perfect_boundary=None):
+    def __init__(self, schema_path, schema, path, *, perfect_boundary=None, observed=False):
         _check_grid(schema)
         root = _dataset_root(schema_path, schema)
         self.origin = calendar_origin(schema, root)
@@ -120,7 +121,11 @@ class MPCWindows:
             or len({b["pricing"] for b in models.values()}) != 1
         ):
             raise ValueError("MPC windows require the previous day of the shared tariff")
+        self.observed = observed
         self.series = {}
+        self.startup = {}
+        self.prior_prices = before
+        self.boundary = perfect_boundary
         tariffs = {}
         for site, model in models.items():
             calibration = data["calibration"][site]
@@ -138,6 +143,9 @@ class MPCWindows:
             prefix = np.asarray(history.get(site, np.zeros((DAY, 2))), dtype=float)
             if prefix.shape != (DAY, 2) or not np.isfinite(prefix).all() or (prefix < 0).any():
                 raise ValueError(f"{site}: invalid previous-day observations")
+            if observed:
+                self.startup[site] = (prefix, errors, (cutoff - self.origin).total_seconds())
+                continue
             physical = _measurements(schema, root, site, model)
             name = model["pricing"]
             if name not in tariffs:
@@ -170,10 +178,44 @@ class MPCWindows:
                 (cutoff - self.origin).total_seconds(),
             )
 
-    def at(self, now):
-        if now < 0 or now % 900:
-            raise ValueError("Expected an issue on the quarter-hour grid")
+    def from_observation(self, payload, sites, now):
+        """Keep calibration and the pre-episode prefix outside the rolling observation."""
+        perfect = self.boundary is not None
+        records = entity_deliveries(
+            payload, sites, now, 900, method="actual_future" if perfect else "daily_persistence"
+        )
+        if records.keys() != set(sites) or now % 900:
+            raise ValueError("Expected one entity window per active site on the quarter-hour grid")
         issue = int(now // 900)
+        starts = self._starts(issue)
+        for site, row in records.items():
+            previous, errors, cutoff = self.startup[site]
+            if any(
+                len(row.get(key, ())) != DAY
+                for key in ("price_eur_per_kwh", "non_shiftable_kw", "solar_kw")
+            ):
+                raise ValueError("LocalMPC needs all three 24 h signals")
+            row.update(
+                mpc_candidate="previous_day",
+                mpc_calendar_origin_utc=self.origin.isoformat(),
+                calibration_error_kw=errors,
+                calibration_end_seconds=cutoff,
+            )
+            # No previous-day data may cross a departure and re-admission.
+            if starts[site]:
+                row["meter_history"] = "settled_since_reset"
+            for slot in range(max(0, DAY - issue)):
+                if not row["published_price"][slot]:
+                    row["price_eur_per_kwh"][slot] = self.prior_prices[issue + slot]
+                if not perfect and not starts[site]:
+                    row["non_shiftable_kw"][slot], row["solar_kw"][slot] = (
+                        previous[issue + slot] * 4
+                    ).tolist()
+            if perfect:
+                row["actual_future"] = True
+        return records
+
+    def _starts(self, issue):
         starts = dict.fromkeys(self.initial, 0)
         for event in self.events:
             if event["time_step"] > issue:
@@ -183,6 +225,15 @@ class MPCWindows:
                 starts.pop(site, None)
             else:
                 starts[site] = DAY + event["time_step"]
+        return starts
+
+    def at(self, now):
+        if now < 0 or now % 900:
+            raise ValueError("Expected an issue on the quarter-hour grid")
+        issue = int(now // 900)
+        if self.observed:
+            raise ValueError("LocalMPC requires the current entity observation")
+        starts = self._starts(issue)
         records = {}
         for site, start in starts.items():
             physical, price, releases, errors, cutoff = self.series[site]

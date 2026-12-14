@@ -74,11 +74,46 @@ def test_timarl_phase_recipes_use_registered_inputs_and_budget(tmp_path):
     coordinator_config = training_job(
         reference, coordinator, registry, 22, "coordinator", Path("/data/checkpoints/prepared.pth")
     )
+    assert "forecast_observations" not in site_config["pipeline"][0]
+    assert (
+        site_config["tracking"]["action_audit"]["issued_forecasts_path"]
+        == example["issued_forecasts_path"]
+    )
     assert site_config["simulator"]["dataset_name"] == "cap7-draw-1"
     assert site_config["training"]["community_episodes"][0]["community_id"] == "draw-1"
     assert coordinator_config["checkpointing"]["resume_mode"] == "weights"
     assert coordinator_config["checkpointing"]["restore_optimizers"] is False
     assert coordinator_config["evaluation"]["episodes"] == 0
+
+
+@pytest.mark.parametrize("with_archive", [False, True])
+def test_timarl_calendar_observations_do_not_inherit_the_first_archive(tmp_path, with_archive):
+    first = {
+        "community_id": "one",
+        "dataset_path": "/data/datasets/one/schema.json",
+        "simulation_start_time_step": 0,
+        "simulation_end_time_step": 25,
+        "random_seed": 22,
+    }
+    second = {**first, "community_id": "two", "dataset_path": "/data/datasets/two/schema.json"}
+    if with_archive:
+        first["issued_forecasts_path"] = "/data/datasets/one/issued.jsonl"
+    calendar = tmp_path / "calendar.yaml"
+    calendar.write_text(yaml.safe_dump([first, second]))
+    config = training_job(
+        yaml.safe_load(REFERENCE.read_text()),
+        load_calendar(calendar, 50),
+        Path("/data/datasets/registry/interfaces"),
+        22,
+        "local",
+    )
+    stage = config["pipeline"][0]
+    assert stage["forecast_observations"]["hours"] == 24
+    assert stage["hyperparameters"]["issued_forecasts_path"] is None
+    assert config["tracking"]["action_audit"]["issued_forecasts_path"] is None
+    cases = config["training"]["community_episodes"]
+    assert cases[0].get("issued_forecasts_path") == first.get("issued_forecasts_path")
+    assert not cases[1].get("issued_forecasts_path")
 
 
 @pytest.mark.parametrize("recipe", ["padded-mappo", "mappo-lagrangian"])

@@ -98,3 +98,56 @@ def deliver_forecasts(model, requests, current, info, *, successor=None):
             hook = getattr(agent, "set_entity_transition_context", None)
             if callable(hook):
                 hook(observation_payload=observation, next_observation_payload=following, info=info)
+
+
+def entity_deliveries(payload, names, now, step_seconds, *, method="daily_persistence"):
+    """Read one entity observation in the order of its attached building table.
+
+    The simulator uses zero padding and a separate mask. The controllers consume
+    kW, currency/kWh and nullable samples on the absolute episode clock.
+    """
+    series = payload.get("forecasts")
+    if series is None:
+        return {}
+    meta = payload["meta"]
+    desc = meta["forecast_observations"]
+    if desc["method"] != method:
+        raise ValueError(f"Expected {method} entity forecasts")
+    if meta["seconds_per_time_step"] != step_seconds or desc["first_delivery"] != "current_step":
+        raise ValueError("Entity forecast clock does not match the decision clock")
+    count = steps_for(desc["hours"], step_seconds)
+    if count != desc["steps"] or not 0 < desc["hours"] <= 24 or len(set(names)) != len(names):
+        raise ValueError("Invalid entity forecast horizon or building identities")
+    shape = (len(names), count)
+    records = {
+        site: {
+            "site": site,
+            "issued_at_seconds": now,
+            "received_at_seconds": now,
+            "valid_from_seconds": now,
+            "interval_seconds": step_seconds,
+        }
+        for site in names
+    }
+    for signal in desc["signals"]:
+        key = "price_eur_per_kwh" if signal == "price_per_kwh" else signal
+        values = np.asarray(series[signal])
+        valid = np.asarray(series["valid"][signal], dtype=bool)
+        if values.shape != shape or valid.shape != shape:
+            raise ValueError(f"{signal} does not match the active buildings and horizon")
+        if not np.isfinite(values[valid]).all() or (
+            signal != "price_per_kwh" and (values[valid] < 0).any()
+        ):
+            raise ValueError(f"Invalid {signal} in entity forecasts")
+        if signal == "price_per_kwh":
+            published = np.asarray(series["published_price"], dtype=bool)
+            if published.shape != shape:
+                raise ValueError("Invalid published price mask")
+        for i, site in enumerate(names):
+            row = values[i].tolist()
+            for j in np.flatnonzero(~valid[i]):
+                row[j] = None
+            records[site][key] = row
+            if signal == "price_per_kwh":
+                records[site]["published_price"] = (valid[i] & published[i]).tolist()
+    return records

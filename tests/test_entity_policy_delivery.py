@@ -21,6 +21,9 @@ from tests.ti_marl_fixtures import entity_payload, entity_specs, write_typed_int
     "recipe",
     [
         "local-rbc",
+        "local-rbc-series",
+        "community-rbc-series",
+        "mappo-series",
         "community-rbc",
         "constructor-price-rule",
         "mappo",
@@ -37,6 +40,8 @@ from tests.ti_marl_fixtures import entity_payload, entity_specs, write_typed_int
     ],
 )
 def test_entity_delivery_round_trip(tmp_path, recipe):
+    series = recipe.endswith("-series")
+    recipe = recipe.removesuffix("-series")
     mid_episode = recipe.endswith("-mid-episode")
     recipe = recipe.removesuffix("-mid-episode")
     ev_controller = recipe in ("paspo", "gnn-dt")
@@ -177,6 +182,9 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
             outputs.clear()
         set_capture_step(unit, step)
         payload = entity_payload(sites, time_step=step)
+        if series:
+            from tests.ti_marl_fixtures import with_series
+            with_series(payload, sites, step=step)
         if mid_episode:
             load_column = specs["tables"]["building"]["features"].index("non_shiftable_load")
             payload["tables"]["building"][:, load_column] = [
@@ -221,6 +229,9 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
                 observation_payload=previous_payload, next_observation_payload=payload, info={}
             )
         unit.set_entity_observation_context(observation_payload=payload, info={})
+        if series:
+            by_site = {curve.site: curve for curve in unit.snapshot.outlooks}
+            assert by_site[sites[-1]].values[1][3] == pytest.approx(2.03 + step + len(sites) - 1)
         previous_payload = payload
         outputs.append(decide(unit, rows, True)[-1])
         if recipe == "paspo" and step == 1:
@@ -286,6 +297,12 @@ def test_entity_delivery_round_trip(tmp_path, recipe):
             frame["entity_frame"] = encode(
                 project_frame(decode(frame["entity_frame"]), specs, sites[-1])
             )
+            if series:
+                local = decode(frame["entity_frame"])["payload"]["forecasts"]
+                assert local["solar_kw"].shape == (1, 96)
+                assert local["valid"]["price_per_kwh"].shape == (1, 96)
+                assert local["published_price"].shape == (1, 96)
+                assert local["solar_kw"][0, 0] == pytest.approx(4 + frame["sequence"])
         execution = json.loads((delivery / "artifact_manifest.json").read_text())["execution"]
         assert execution["buildings"] == [sites[-1]]
         assert execution["step_seconds"] == 900

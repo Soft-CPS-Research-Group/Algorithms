@@ -6,14 +6,14 @@ The Core-30 recipe exercises the thesis controller with one short training episo
 
 ```bash
 recipe=configs/templates/rl/ti_marl_core30.yaml
-schema=datasets/pt_rec_30/evaluation/rec_30_normal.json
 mkdir -p runs/ti-marl-inputs
 python scripts/generate_typed_interfaces.py --config "$recipe" --output runs/ti-marl-inputs/interfaces
-python scripts/prepare_ti_marl_forecasts.py "$schema" runs/ti-marl-inputs/forecasts.jsonl --first 836 --last 852 --calibration-end 800
 algorithms-job --config "$recipe" --job_id ti-marl-core30
 ```
 
-For a frozen household policy, use [the evaluation recipe](../../configs/templates/rl/ti_marl_v5_choice_critic_evaluate.yaml). It loads a width-128 checkpoint through the standard job runner, runs one deterministic evaluation and exports final KPIs and time series. Match the actor settings, site bindings, reward coefficients and forecast interval to the checkpoint and study. In AI Training, place the checkpoint, bindings and forecasts in the versioned dataset and set their paths under its mounted directory. Select the Algorithms image version produced by CI for the merged commit.
+The nominal recipes receive the next 24 hours of price, non-shiftable demand and solar generation in `observation["forecasts"]`, starting at the current step. The controller reads the validity and price publication masks at both the decision and the successor. Each site keeps its existing policy permissions, meter history and reservation margins. Set `native_forecast_calibration_path` on the policy and audit to use a frozen calibration for the campaign. Ordinary runs use daily persistence and require no issued JSONL.
+
+For a frozen household policy, use [the evaluation recipe](../../configs/templates/rl/ti_marl_v5_choice_critic_evaluate.yaml). It loads a width-128 checkpoint through the standard job runner, runs one deterministic evaluation and exports final KPIs and time series. Match the actor settings, site bindings, reward coefficients and forecast interval to the checkpoint and study. In AI Training, place the checkpoint, bindings and any required calibration in the versioned dataset and set their paths under its mounted directory. Select the Algorithms image version produced by CI for the merged commit.
 
 | Configuration | Control and learning |
 |---|---|
@@ -29,7 +29,7 @@ Thesis variants start checkpoint initialisation with an empty on-policy rollout.
 
 The site encoder uses the typed links from chargers to vehicle sessions and includes equipment counts and rated powers by type. When a scenario exposes the SoftCPS demand-response bundle, regenerate its interfaces to include the active request in the authorised community view. The simulator's monetary settlement for the request enters the interval reward.
 
-The preparation script uses each site's previous-day non-shiftable demand and absolute PV by default. To fit a separate ridge forecast for each site's two meters, pass `--meter-fit-end STEP` using an exclusive cutoff at or before the first issue. The model uses seven days of historical readings and fits its 24-hour targets strictly before the cutoff. When using `--calibration-end` with fitted forecasts, leave a separate interval after fitting for one-step forecast errors. Use the same cutoffs and initial margins for all controllers in a comparison.
+For confirmation, disturbances or an external Predictor, remove `forecast_observations` from the stage and configure the received archive for both the policy and audit. For archive-based experiments, `scripts/prepare_ti_marl_forecasts.py` uses each site's previous-day non-shiftable demand and absolute PV by default. To fit a separate ridge forecast for each site's two meters, pass `--meter-fit-end STEP` using an exclusive cutoff at or before the first issue. The model uses seven days of historical readings and fits its 24-hour targets strictly before the cutoff. When using `--calibration-end` with fitted forecasts, leave a separate interval after fitting for one-step forecast errors. Use the same cutoffs and initial margins for all controllers in a comparison.
 
 Both meter modes take the current observed tariff as published. For datasets with a publication-aware market tariff and daily persistence, the preparation script applies the same per-delivery release times and estimates as the runtime. When using the declared sparse price horizons, a delivery is marked published when its source issue falls at or after the release time. Other sources use persistence from prices observed by the issue time. Regenerate archives from older versions of the script to recover the per-delivery publication flags.
 
@@ -62,7 +62,7 @@ With the SoftCPS decision and settlement clocks, the first interval uses the sim
 
 For the complete method, add `hierarchy: {signal: learned_per_site, training_phase: local}` to the V5-Choice-Critic hyperparameters. This stage prepares the site actor with independently varied 96-point curves at 15-minute decisions. The checkpoint records preparation after a sampled policy update involving those curves. Start a second job with `training_phase: coordinator`, `checkpointing.resume_training: true`, `checkpointing.resume_mode: weights` and the prepared site-policy checkpoint. The site actor and critic stay frozen while PPO fits the coordinator to the realised reward. Set each stage's episode and transition budget for the intended experiment.
 
-`python -m scripts.prepare_timarl_chapter7` writes the two training configs from prepared calendars. Provide `--site-calendar`, `--coordinator-calendar`, `--interfaces`, `--site-checkpoint`, `--budget`, `--seed` and `--output`. Each calendar supplies a schema and either an issued forecast archive or calibrated native forecasts per episode. For a Training workspace, register the assembled episode datasets and use `/data/datasets/<name>/schema.json` in the calendar. The forecast archives, registry, and prepared site checkpoint must be accessible at their configured paths on the worker. The site policy uses the common budget `B`. The coordinator adds `B/5` transitions, for `6B/5` overall. Use the same prepared site checkpoint for the learned common-curve control. Validate the saved checkpoints on the reserved validation blocks before testing.
+`python -m scripts.prepare_timarl_chapter7` writes the two training configs from prepared calendars. Provide `--site-calendar`, `--coordinator-calendar`, `--interfaces`, `--site-checkpoint`, `--budget`, `--seed` and `--output`. Each episode supplies a schema and may specify frozen calibration or a received forecast archive. An explicit archive takes precedence for that episode. For a Training workspace, register the assembled episode datasets and use `/data/datasets/<name>/schema.json` in the calendar. The registry, prepared site checkpoint and any named forecast inputs must be accessible at their configured paths on the worker. The site policy uses the common budget `B`. The coordinator adds `B/5` transitions, for `6B/5` overall. Use the same prepared site checkpoint for the learned common-curve control. Validate the saved checkpoints on the reserved validation blocks before testing.
 
 ### Chapter 7 budget pilot
 
@@ -142,7 +142,6 @@ training:
       simulation_end_time_step: 480
       random_seed: 41
       topology_mode: dynamic
-      issued_forecasts_path: datasets/chapter7/training-01/forecasts.jsonl
       bootstrap_on_end: true
     - community_id: training-02
       dataset_path: datasets/chapter7/training-02/schema.json

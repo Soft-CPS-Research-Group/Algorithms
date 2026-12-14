@@ -230,11 +230,7 @@ def prepare_calendar(args, *, checkpoint_interval=None, dataset_prefix=None):
                 "simulation_end_time_step": simulation[1],
                 "preparation_record_path": str(folder / "preparation.json"),
                 "random_seed": case["seed"],
-                "issued_forecasts_path": str(
-                    folder / "forecasts.jsonl"
-                    if dataset_prefix
-                    else mount / "forecasts" / (name + ".jsonl")
-                ),
+                "issued_forecasts_path": None,
                 "topology_mode": mode,
                 "bootstrap_on_end": bootstrap,
             }

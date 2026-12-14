@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from algorithms.configuration.agents import TIMARLHierarchyConfig, timarl_reward_penalties
+from algorithms.runtime.entity_forecasts import entity_deliveries
 from algorithms.ti_marl.contracts.models import ActionDecision
 from algorithms.ti_marl.learning.community_signal import CommunitySignal, CoordinatorContext
 from algorithms.ti_marl.runtime.forecasts import (
@@ -217,8 +218,14 @@ class OperatingControl:
         settled_meters = (
             meta.get("temporal_semantics", {}).get("realized_measurements") == "t_minus_1_settled"
         )
+        # The codec tracks the active building table, including reordering at admission.
+        windows = {}
+        if not archive_only and "forecasts" in payload:
+            windows = entity_deliveries(
+                payload, self.codec.building_names, now, self.forecasts.step_seconds,
+            )
         enriched = self.forecasts.snapshot(
-            snapshot, records, now, error_kw=self.reservation_error,
+            snapshot, records, now, error_kw=self.reservation_error, entity_windows=windows,
             load_lag_steps=int(settled_meters), pv_lag_steps=1 if settled_meters else pv_lag_steps,
             forecast_disturbances=forecast_disturbances,
             native_margins=getattr(self, "native_margins", None),

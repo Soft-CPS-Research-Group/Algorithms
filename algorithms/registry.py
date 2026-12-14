@@ -138,6 +138,7 @@ def _stage_to_agent_view(
         "hyperparameters": stage_cfg.get("hyperparameters", {}) or {},
     }
     for optional_key in (
+        "forecast_observations",
         "networks",
         "replay_buffer",
         "exploration",

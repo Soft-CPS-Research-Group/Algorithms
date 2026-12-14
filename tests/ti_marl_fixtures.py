@@ -9,6 +9,33 @@ import numpy as np
 import yaml
 
 
+SIGNALS = ["price_per_kwh", "non_shiftable_kw", "solar_kw"]
+
+
+def with_series(payload, sites, *, step=0, hours=24, seconds=900, method="daily_persistence"):
+    count = int(hours * 3600 / seconds)
+    shape = (len(sites), count)
+    payload["meta"].update(
+        seconds_per_time_step=seconds,
+        forecast_observations=dict(
+            method=method, signals=SIGNALS, steps=count, hours=hours, first_delivery="current_step"
+        ),
+    )
+    forecasts = {
+        key: (
+            np.arange(count, dtype=np.float32) / 100 + 1 + i + np.arange(len(sites))[:, None] + step
+        )
+        for i, key in enumerate(SIGNALS)
+    }
+    published = np.zeros(shape, dtype=np.int8)
+    published[:, :2] = 1
+    forecasts.update(
+        valid={k: np.ones(shape, dtype=np.int8) for k in SIGNALS}, published_price=published
+    )
+    payload["forecasts"] = forecasts
+    return payload
+
+
 def _all_health_outcomes(effect: str):
     return {
         state: effect

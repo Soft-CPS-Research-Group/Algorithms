@@ -47,8 +47,13 @@ before prediction. The entity hook sees the same mapping at
 available in `self.next_forecast_observations` and `next_observation_payload`.
 Rows follow the active building order, with just the member's row in an ensemble.
 Columns start at the current step. Read `valid[signal]` before using a value.
-Price requests include `published_price`. Existing scalar inputs and policy
-decisions stay unchanged until a policy explicitly uses the new fields.
+Price requests include `published_price`. Scalar inputs retain their original layout.
+
+[TI-MARL](../../algorithms/ti_marl/README.md) and the [Chapter 7 comparators](../../configs/templates/comparators/README.md)
+request all three series for 24 hours in nominal runs. Typed controllers keep
+their existing policy permissions. LocalMPC needs the complete window and
+its compact history and calibration file. BAU and the MILP references use
+the series only in their action audit.
 
 The default method is `daily_persistence`. Use `method: actual_future` only for
 perfect demand and solar benchmarks. Both methods respect tariff publication.

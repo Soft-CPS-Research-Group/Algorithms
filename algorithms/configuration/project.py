@@ -101,6 +101,12 @@ class ProjectConfig(BaseModel):
     @model_validator(mode="after")
     def validate_cross_constraints(self) -> "ProjectConfig":
         forecast_config = simulator_forecasts(self.pipeline, self.simulator.interface)
+        if forecast_config and forecast_config["method"] == "actual_future":
+            for stage in self.pipeline:
+                if isinstance(stage, TIMARLStageConfig) or hasattr(
+                    stage.hyperparameters, "typed_interfaces_dir"
+                ):
+                    raise ValueError("Thesis policies require causal entity forecasts")
         if self.experiment_protocol and self.experiment_protocol.phase == "confirmation":
             if forecast_config:
                 raise ValueError("Confirmation runs require the received forecast archive")

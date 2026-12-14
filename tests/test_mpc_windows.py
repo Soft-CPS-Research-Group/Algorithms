@@ -176,3 +176,40 @@ def test_native_forecast_rejects_mixed_inputs_and_invalid_calibration(tmp_path, 
     current.write_text(json.dumps(schema, indent=2))
     with pytest.raises(ValueError, match="do not match"):
         MPCWindows(current, schema, inputs)
+
+
+@pytest.mark.parametrize("perfect", [False, True])
+def test_entity_mpc_uses_observations_and_only_compact_startup(tmp_path, datasets, perfect, monkeypatch):
+    from tests.ti_marl_fixtures import with_series
+
+    current, *_ = datasets
+    inputs = tmp_path / "startup.json"
+    inputs.write_text(json.dumps(prepare_inputs(*datasets)))
+    mode = "perfect" if perfect else "issued"
+    legacy = policy(current, inputs, demand_and_solar=mode)
+    boundary = legacy.boundary if perfect else None
+    original = legacy._site_forecast("A", 96 * 900)
+    monkeypatch.setattr(
+        "algorithms.comparators.mpc_windows._measurements",
+        lambda *args: pytest.fail("The observed path must not reload the annual site meters"),
+    )
+    source = MPCWindows(current, json.loads(current.read_text()), inputs, observed=True, perfect_boundary=boundary)
+    payload = with_series({"meta": {}}, ["A"], method="actual_future" if perfect else "daily_persistence")
+    f = payload["forecasts"]
+    for signal in ("price_per_kwh", "solar_kw", "non_shiftable_kw", "published_price"):
+        key = "price_eur_per_kwh" if signal == "price_per_kwh" else signal
+        f[signal] = np.asarray([original[key]])
+    assert source.from_observation(payload, ["A"], 96 * 900)["A"] == original
+    f["solar_kw"][0, 10] = 4.25
+    f["valid"]["non_shiftable_kw"][0, 11] = 0
+    observed = source.from_observation(payload, ["A"], 96 * 900)["A"]
+    assert observed["solar_kw"][10] == 4.25
+    assert observed["non_shiftable_kw"][11] is None
+    assert not source.series
+    with pytest.raises(ValueError, match="current entity"):
+        source.at(0)
+    if not perfect:
+        f["published_price"][0, 2] = False
+        first = source.from_observation(payload, ["A"], 0)["A"]
+        assert first["non_shiftable_kw"] == legacy._site_forecast("A", 0)["non_shiftable_kw"]
+        assert first["price_eur_per_kwh"][2] == source.prior_prices[2]

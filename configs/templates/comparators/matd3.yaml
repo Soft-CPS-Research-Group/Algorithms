@@ -9,7 +9,7 @@ tracking:
   action_audit:
     typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
     simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
-    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+    issued_forecasts_path: null
   mlflow_enabled: false
 simulator:
   dataset_name: core_30
@@ -43,11 +43,15 @@ evaluation:
   episodes: 1
 pipeline:
 - algorithm: ThesisMATD3
+  forecast_observations:
+    signals: [price_per_kwh, non_shiftable_kw, solar_kw]
+    hours: 24
+    method: daily_persistence
   count: 1
   hyperparameters:
     typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
     simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
-    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
+    issued_forecasts_path: null
     reference_sites: 30
     actor_lr: 0.0003
     critic_lr: 0.001

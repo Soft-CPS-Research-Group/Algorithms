@@ -35,6 +35,7 @@ from algorithms.comparators.mpc_operating_profile import OperatingProfiles
 from algorithms.comparators.nominal_forecasts import build_nominal_mpc_archive
 from algorithms.comparators.observed_view import announced_runtime_status
 from algorithms.configuration.comparators import LocalMPCSettings
+from algorithms.configuration.forecasts import forecast_requests
 from algorithms.oracles.citylearn_contract import UnsupportedEquipmentModel
 from algorithms.oracles.citylearn_total_energy import (
     _dataset_root,
@@ -598,6 +599,22 @@ class SiteMPC(MILPPolicy):
                             "with a separate expected_arrivals_kw curve"
                         )
                 else:
+                    # An entity window stops at the episode boundary. Only the perfect
+                    # benchmark can use the existing measured continuation beyond it.
+                    if stage.demand_and_solar == "perfect" and self.end + 1 < end:
+                        offset = self.end + 1 - now
+                        if any(
+                            None in forecast[k][offset:size]
+                            for k in ("non_shiftable_kw", "solar_kw")
+                        ):
+                            tail = self.boundary.perfect(
+                                self.site, self._source(root, name), self.end + 1, end, scale
+                            )
+                            for key, column in (
+                                ("non_shiftable_kw", "non_shiftable_load"),
+                                ("solar_kw", "solar_generation"),
+                            ):
+                                forecast[key][offset:size] = (tail[column] * 4).tolist()
                     data = pd.DataFrame(
                         {
                             "non_shiftable_load": received("non_shiftable_kw", load_now, 0.25),
@@ -971,6 +988,7 @@ class LocalMPC(BaseAgent):
                 self.forecast.schema_path,
                 self.forecast.schema,
                 self.settings.mpc_window_inputs_path,
+                observed=bool(forecast_requests([self.config["algorithm"]])),
                 perfect_boundary=self.boundary
                 if self.settings.demand_and_solar == "perfect"
                 else None,
@@ -1109,6 +1127,14 @@ class LocalMPC(BaseAgent):
     def set_entity_observation_context(
         self, *, observation_payload: dict[str, Any], info: dict[str, Any] | None = None
     ) -> None:
+        start = (info or {}).get("episode_start_time_step", 0)
+        observed = getattr(self.archive, "observed", False)
+        if observed:
+            now = (start + observation_payload["meta"]["time_step"]) * 900
+            self._issued_records = self.archive.from_observation(
+                observation_payload, self.order, now
+            )
+            self._issue_time = now
         samples = getattr(self, "_export_references", None)
         capture = (
             samples is not None
@@ -1120,12 +1146,21 @@ class LocalMPC(BaseAgent):
         if capture:
             from algorithms.export.entity_policy import pack_deliveries
 
-            start = (info or {}).get("episode_start_time_step", 0)
             step = observation_payload["meta"]["time_step"]
+            # Replay consumes the calibrated delivery below. Do not retain a
+            # second copy of every raw window in the exported reference.
+            frame_payload = observation_payload
+            if observed:
+                frame_payload = dict(observation_payload)
+                frame_payload.pop("forecasts")
+                frame_payload["meta"] = dict(observation_payload["meta"])
+                frame_payload["meta"].pop("forecast_observations")
             self._export_mpc_frame = {
-                "payload": observation_payload,
+                "payload": frame_payload,
                 "episode_start_time_step": start,
-                "issued": pack_deliveries(self.archive.at((start + step) * 900)),
+                "issued": pack_deliveries(
+                    self._issued_records if observed else self.archive.at((start + step) * 900)
+                ),
                 "appliance_tables": {
                     site: self.sites[site].serving_evidence for site in self.order
                 },

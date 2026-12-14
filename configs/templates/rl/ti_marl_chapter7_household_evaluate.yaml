@@ -34,6 +34,10 @@ training:
   steps_between_training_updates: 1
 pipeline:
   - algorithm: TIMARL
+    forecast_observations:
+      signals: [price_per_kwh, non_shiftable_kw, solar_kw]
+      hours: 24
+      method: daily_persistence
     count: 1
     hyperparameters:
       method_variant: V5-Choice-Critic
