@@ -115,13 +115,67 @@ def dose_bounds(choice, rated_kw):
     return choice.lower * ratio, choice.upper * ratio
 
 
+def shared_appliance_port(snapshot, site, groups):
+    """Find a lone single-phase EV sharing its phase with an idle appliance."""
+    ports = [g for g in groups if g.enabled and g.group_type == "ev_session"]
+    if len(ports) != 1:
+        return None
+    port = ports[0]
+    phases = [phase for phase, weight in port.phase_weights if weight > 0]
+    if len(phases) != 1:
+        return None
+    sensors = {
+        g.module_id for g in groups if g.enabled and g.group_type == "deferrable"
+        and dict(g.phase_weights).get(phases[0], 0) > 0
+    }
+    if not sensors:
+        return None
+    required = {(sensor, key) for sensor in sensors for key in ("pending", "running")}
+    seen = set()
+    for part in snapshot.parts_for(site):
+        key = (part.sensor_id, part.observation_id)
+        if key not in required or part.owner_agent_id != site or not part.policy_input:
+            continue
+        if key in seen or not physical_reading(part) or part.values[0] != 0:
+            return None
+        seen.add(key)
+    return port.group_id if seen == required else None
+
+
+def phase_aware_dose(distribution, choice, ev, rated_kw, ratio):
+    """Leave a soft margin for unannounced starts when EV charging has slack.
+
+    The simulator checks starts against the previous settled phase power.
+    Change only the mean above the required average, retaining the feasible
+    interval and the same Beta concentration for rollout and policy replay.
+    """
+    site, downstream = choice.margins_kw
+    need, hours = ev[:2]  # remaining full-power quarters and time to departure
+    if (not ratio or site is None or downstream is None or not 0 < downstream < min(site, rated_kw)
+            or hours <= 0 or need <= 2.1):  # preserve the terminal dose curve
+        return distribution
+    lo, hi = choice.lower * choice.scale_kw, choice.upper * choice.scale_kw
+    if hi <= lo or abs(hi - downstream) > 1e-5:
+        return distribution
+    floor = max(lo, need * rated_kw / (4 * hours))
+    if floor >= hi:
+        return distribution
+    spare = (distribution.mean - (floor - lo) / (hi - lo)).clamp_min(0)
+    shift = spare * min(0.5, ratio * hi / (hi - floor))
+    a, b = distribution.concentration1, distribution.concentration0
+    change = shift * (a + b)
+    return Beta(a - change, b + change)
+
+
 class HouseholdActor(JointActor):
     """Per-port continuous EV head and learned adjustments for joint household decisions."""
 
-    def __init__(self, *args, stationary_export_solar_gain=0.0, stationary_solar_peak=False, **kwargs):
+    def __init__(self, *args, stationary_export_solar_gain=0.0, stationary_solar_peak=False,
+                 ev_phase_headroom_ratio=0.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.stationary_export_solar_gain = stationary_export_solar_gain
         self.stationary_solar_peak = stationary_solar_peak
+        self.ev_phase_headroom_ratio = ev_phase_headroom_ratio
         self.ev_gate = scalar_head(FEATURES + 4, self.d_model)
         self.ev_watts = ContinuousDose(scalar_head(FEATURES + 6, self.d_model))
         self.observe_programme_start_solar = False
@@ -149,9 +203,14 @@ class HouseholdActor(JointActor):
                 stop = np.flatnonzero(~valid)[0]
                 partial_ev_curves[curve.site] = np.asarray(values)[:, :stop]
         self.household_inputs = {}
+        self.phase_headroom_ports = set()
         for site in snapshot.agent_ids:
             obs = _parts_by_sensor(snapshot, site)
             groups = snapshot.groups_for(site)
+            if self.ev_phase_headroom_ratio:
+                port = shared_appliance_port(snapshot, site, groups)
+                if port is not None:
+                    self.phase_headroom_ports.add(port)
             household_curve = curves.get(site)
             ev_curve = partial_ev_curves.get(site, household_curve)
             outstanding = []
@@ -231,10 +290,13 @@ class HouseholdActor(JointActor):
                 )
             z = torch.cat((features, x.new_tensor(dose_bounds(c, rated_kw))))
             residual = self.ev_watts(z).squeeze().double().clamp(-14, 14)
-            return Beta(
+            dose = Beta(
                 base.concentration1.double() * residual.clamp_min(0).exp(),
                 base.concentration0.double() * (-residual).clamp_min(0).exp(),
             )
+            if c.group_id in self.phase_headroom_ports and modes[c.mode] == "CHARGE_EV":
+                return phase_aware_dose(dose, c, ev, rated_kw, self.ev_phase_headroom_ratio)
+            return dose
         if c.group_type == "stationary_storage" and c.stage == "power":
             # A separate learned magnitude can reduce a discharge even when the
             # physical decoder has enough headroom for the full battery rating.
