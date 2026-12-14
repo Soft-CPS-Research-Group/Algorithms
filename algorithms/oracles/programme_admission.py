@@ -28,7 +28,7 @@ def _net_energy_bounds(service, start, dt):
     return lower_kw * dt, upper_kw * dt
 
 
-def add_programme_admission_rows(problem, layout, upper_bounds, add_row):
+def add_programme_admission_rows(problem, layout, upper_bounds, add_row, *, soften_reserve=False):
     """A selected start must pass every preview interval without flexible EV/BESS power.
 
     Previously accepted profiles have already been written into the simulator's load
@@ -80,7 +80,11 @@ def add_programme_admission_rows(problem, layout, upper_bounds, add_row):
             need = lo + dt * exp_error - passive - energy
             room = hi - dt * imp_error - passive - energy
             other_max = sum(value for earlier, value in maximum.items() if earlier != rank)
-            if room < 0 or need > other_max:
+            imp_slack = int(layout.import_slack[t]) if soften_reserve else None
+            exp_slack = int(layout.export_slack[t]) if soften_reserve else None
+            imp_available = upper_bounds[imp_slack] if imp_slack is not None else 0.0
+            exp_available = upper_bounds[exp_slack] if exp_slack is not None else 0.0
+            if room + imp_available < 0 or need - exp_available > other_max:
                 upper_bounds[var] = 0.0
                 continue
             if need > 0 or room < other_max:
@@ -88,9 +92,11 @@ def add_programme_admission_rows(problem, layout, upper_bounds, add_row):
                     term for earlier, terms in prior.items() if earlier != rank for term in terms
                 ]
                 if need > 0:
-                    add_row([*entries, (var, -need)], 0.0, np.inf)
+                    slack = [(exp_slack, 1.0)] if exp_slack is not None else []
+                    add_row([*entries, *slack, (var, -need)], 0.0, np.inf)
                 if room < other_max:
-                    add_row([*entries, (var, other_max - room)], -np.inf, other_max)
+                    slack = [(imp_slack, -1.0)] if imp_slack is not None else []
+                    add_row([*entries, *slack, (var, other_max - room)], -np.inf, other_max)
             if energy:
                 prior[rank].append((var, energy))
                 maximum[rank] = max(maximum.get(rank, 0.0), energy)

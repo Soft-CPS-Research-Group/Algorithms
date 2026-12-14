@@ -37,6 +37,7 @@ class AnnualServiceReplay:
         }
         self.known_cycles = {c.cycle_id for c in problem.deferrable_cycles} | resolved
         self.running = running
+        self.planned_starts = None
         self.intervals = self.metered = self.violated = 0
         self.contiguous = True
         self.ratings = {
@@ -159,10 +160,22 @@ class AnnualServiceReplay:
             "measured_departures": len(measured),
             "unexpected_departures": unexpected,
             "ev_deficit_kwh": math.fsum(measured.values()) if complete else None,
+            # With a verified calendar, a charger and its last connected step
+            # identify the request. Omitted departures then have zero deficit.
+            "ev_shortfalls_by_departure": [
+                {"charger": charger, "last_connected_step": step, "deficit_kwh": float(deficit)}
+                for (charger, step), deficit in sorted(measured.items())
+                if deficit > 0
+            ]
+            if complete
+            else None,
         }
 
     def programme_shortfall(self, site, ledger):
         measured, unexpected = {}, 0
+        # A missed window alone does not establish that the solver requested a start.
+        unstarted = {"planned": 0, "omitted": 0, "unknown": 0}
+        examples = []
         summary = ledger.get("buildings", {}).get(site, {})
         for row in ledger.get("records", ()):
             if row["member_id"] != site or not row["included"]:
@@ -195,6 +208,27 @@ class AnnualServiceReplay:
             ):
                 continue
             measured[key] = unserved
+            if (
+                key not in self.running
+                and row["state"] == "missed"
+                and "start_time_step" in row
+                and row["start_time_step"] is None
+            ):
+                planned = None
+                category = "unknown"
+                if self.planned_starts is not None and key in self.planned_starts:
+                    planned = self.planned_starts[key]
+                    category = "omitted" if planned is None else "planned"
+                unstarted[category] += 1
+                if len(examples) < 10:
+                    examples.append(
+                        {
+                            "cycle": key,
+                            "plan": category,
+                            "planned_step": planned,
+                            "reason": row.get("reason"),
+                        }
+                    )
         balanced = all(
             finite(v) and abs(v) <= ENERGY_TOLERANCE_KWH
             for v in (
@@ -214,6 +248,8 @@ class AnnualServiceReplay:
             "measured_mandatory_programmes": len(measured),
             "unexpected_programmes": unexpected,
             "programme_deficit_kwh": math.fsum(measured.values()) if complete else None,
+            "unstarted_programmes_by_plan": unstarted if complete else None,
+            "unstarted_programme_examples": examples if complete else None,
         }
 
     def finish(self, record, building, env, ledger):
@@ -237,6 +273,14 @@ class AnnualServiceReplay:
                 missing.append(component)
         total = None if missing else evidence["ev_deficit_kwh"] + evidence["programme_deficit_kwh"]
         evidence["service_shortfall_kwh"] = total
+        incumbent = record.get("service_shortfall_incumbent_kwh")
+        evidence["difference_from_incumbent_kwh"] = (
+            total - incumbent
+            if total is not None
+            and finite(incumbent)
+            and record["replay_policy"] == "service_incumbent"
+            else None
+        )
         target = record["minimum_service_shortfall_kwh"]
         delta = total - target if total is not None and target is not None else None
         evidence["difference_from_model_minimum_kwh"] = delta

@@ -8,6 +8,7 @@ import math
 import shutil
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,7 +27,10 @@ from algorithms.oracles.rolling_energy import (
     BoundedDatasetForecast,
     update_measured_problem,
 )
-from algorithms.oracles.total_energy_milp import solve_total_energy_schedule
+from algorithms.oracles.total_energy_milp import (
+    solve_total_energy_schedule,
+    solve_weekly_total_energy_schedule,
+)
 
 
 class MILPPolicy(BaseAgent):
@@ -42,6 +46,7 @@ class MILPPolicy(BaseAgent):
         ).hyperparameters
         self.annual = isinstance(self.settings, AnnualServiceHyperparameters)
         self.weekly = isinstance(self.settings, WeeklyOracleHyperparameters)
+        self.requires_deterministic_transition_observation = self.weekly
         self.continuation_hours = self.settings.continuation_hours if self.weekly else 0
         simulator = config["simulator"]
         if (config.get("training") or {}).get("episodes", 0) != 0:
@@ -64,6 +69,11 @@ class MILPPolicy(BaseAgent):
         self.horizon_steps = int(round(steps))
         self.continuation_steps = int(round(self.continuation_hours / self.forecast.timestep_hours))
         week = (config.get("evaluation") or {}).get("comparison_week") or {}
+        self.weekly_comparison = self.weekly and bool(week)
+        if self.weekly and self.settings.community_import_limit_kw is not None and (
+            not self.weekly_comparison or not self.continuation_steps
+        ):
+            raise ValueError("A weekly community import limit requires a paired week and its continuation")
         scored_start = week.get("start_time_step", self.start)
         if self.continuation_hours and self.end - scored_start != self.horizon_steps + self.continuation_steps:
             raise ValueError("The thesis oracle requires one week and its 24-hour continuation in one episode")
@@ -116,6 +126,8 @@ class MILPPolicy(BaseAgent):
         self._decision_log = None
         self._plan_step = None
         self._planned_starts = {}
+        self._pending_programme_starts = None
+        self._programme_execution = None
 
     def _initial_inventory(self):
         return action_inventory(self.forecast.schema, self._site_names())
@@ -185,6 +197,8 @@ class MILPPolicy(BaseAgent):
         self._boundary_storage.clear()
         self._plan_step = None
         self._planned_starts.clear()
+        self._pending_programme_starts = None
+        self._programme_execution = None
         if self.annual:
             self.annual_plans.clear()
             self.annual_replay.clear()
@@ -193,6 +207,8 @@ class MILPPolicy(BaseAgent):
             self.bau.on_episode_start(episode=episode, training=training)
 
     def on_episode_end(self, *, episode, training):
+        if self._pending_programme_starts is not None:
+            raise RuntimeError("Weekly MILP ended without confirming its programme starts.")
         if self.annual and self.annual_result_path is not None:
             from algorithms.runtime.atomic import atomic_json
 
@@ -354,6 +370,9 @@ class MILPPolicy(BaseAgent):
             numerical_margin=not self.weekly,
         )
         if self.continuation_steps:
+            week_metadata = {**problem.metadata, "scored_week_steps": self.horizon_steps}
+            if self.settings.community_import_limit_kw is not None:
+                week_metadata["community_import_limit_kw"] = self.settings.community_import_limit_kw
             problem = replace(
                 problem,
                 stationary_storage=tuple(
@@ -366,7 +385,7 @@ class MILPPolicy(BaseAgent):
                     )
                     for asset in problem.stationary_storage
                 ),
-                metadata={**problem.metadata, "scored_week_steps": self.horizon_steps},
+                metadata=week_metadata,
             )
         block = None
         if self.weekly and self._decision_log is not None and self._temporary_log is None:
@@ -375,7 +394,8 @@ class MILPPolicy(BaseAgent):
             # Keep the measured boundary input even if native solving fails.
             (block / "problem.json").write_text(problem.to_json())
         prepared = time.perf_counter()
-        result = solve_total_energy_schedule(problem, options=self.options)
+        solve = solve_weekly_total_energy_schedule if self.weekly_comparison else solve_total_energy_schedule
+        result = solve(problem, options=self.options)
         solved = time.perf_counter()
         row = {
             "episode": self._episode,
@@ -417,6 +437,8 @@ class MILPPolicy(BaseAgent):
             grid = np.asarray(result.grid_import_kwh)[:, :self.horizon_steps]
             row["model_cost_scored_week_eur"] = float(np.sum(grid * prices))
             row["continuation_steps"] = self.continuation_steps
+            if self.settings.community_import_limit_kw is not None:
+                row["community_import_limit_kw"] = self.settings.community_import_limit_kw
         running_keys = {
             (c.building_id, c.action_name)
             for c in problem.deferrable_cycles
@@ -462,18 +484,63 @@ class MILPPolicy(BaseAgent):
 
     def _execute(self, observations, offset):
         actions = self.converter.predict_at_step(observations, schedule_step=offset)
-        for cycle in self._planned_starts.get(offset, ()):
-            aid = cycle.action_name.removeprefix("deferrable_appliance_")
-            if (
-                self._value(
-                    observations, cycle.building_id, "deferrable_appliance", aid, "can_start"
+        starts = self._planned_starts.get(offset, ())
+        if self.weekly:
+            if self._pending_programme_starts is not None:
+                raise RuntimeError(
+                    "Weekly MILP has unconfirmed programme starts from the previous step."
                 )
-                <= 0
-            ):
-                raise ValueError(f"Simulator cannot start the scheduled request {cycle.cycle_id}.")
-            self._started[cycle.cycle_id] = (self.start + self._step, cycle)
+            if starts:
+                # The causal can_start observation uses settled t-1 headroom.
+                # A perfect-information plan is checked against applied starts at t.
+                self._pending_programme_starts = (self._step, starts)
+        else:
+            for cycle in starts:
+                aid = cycle.action_name.removeprefix("deferrable_appliance_")
+                if (
+                    self._value(
+                        observations, cycle.building_id, "deferrable_appliance", aid, "can_start"
+                    )
+                    <= 0
+                ):
+                    raise ValueError(f"Simulator cannot start the scheduled request {cycle.cycle_id}.")
+                self._started[cycle.cycle_id] = (self.start + self._step, cycle)
         self._step += 1
         return actions
+
+    def set_entity_transition_context(self, *, observation_payload, next_observation_payload, info):
+        if self._pending_programme_starts is not None:
+            self._programme_execution = (info or {}).get("entity_action_execution")
+
+    def observe_transition(self, **kwargs):
+        self.confirm_programme_starts(self._programme_execution)
+        self._programme_execution = None
+
+    def confirm_programme_starts(self, ledger):
+        if self._pending_programme_starts is None:
+            return
+        step, starts = self._pending_programme_starts
+        entries = ledger.get("entries") if isinstance(ledger, Mapping) else None
+        if not isinstance(entries, (list, tuple)) or ledger.get("time_step") != step:
+            raise RuntimeError(f"Weekly MILP has no action execution evidence for step {step}.")
+        applied = {
+            (row["agent_id"], row["owner_module_id"]): row
+            for row in entries
+            if row["action_name"] == "start"
+        }
+        confirmed = {}
+        for cycle in starts:
+            appliance = cycle.action_name.removeprefix("deferrable_appliance_")
+            site = cycle.building_id
+            row = applied.get((site, f"{site}/{appliance}"), {})
+            if row.get("applied_value") != 1.0:
+                reasons = ", ".join(row.get("limitation_reasons") or ()) or "no applied start"
+                raise ValueError(
+                    f"Simulator did not start {cycle.cycle_id} at step {self.start + step}: {reasons}."
+                )
+            confirmed[cycle.cycle_id] = (self.start + step, cycle)
+        self._started.update(confirmed)
+        self._pending_programme_starts = None
 
     def _record(self, row):
         if self._decision_log is None:

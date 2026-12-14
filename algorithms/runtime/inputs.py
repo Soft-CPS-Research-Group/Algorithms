@@ -183,6 +183,7 @@ def validated_agent_assets(config):
         "bc_oracle_schedule_path",
         "issued_forecasts_path",
         "native_forecast_calibration_path",
+        "mpc_operating_profile_path",
         "perfect_continuation_path",
         "samples_path",
         "archive_path",
@@ -229,6 +230,7 @@ def validated_agent_assets(config):
     file_fields = {
         "issued_forecasts_path",
         "native_forecast_calibration_path",
+        "mpc_operating_profile_path",
         "perfect_continuation_path",
         "simulator_bindings_path",
         "samples_path",

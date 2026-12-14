@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -68,6 +69,27 @@ def test_forecast_cannot_see_changed_values_after_its_window():
     assert after.metadata["source_start_time_step"] == 10
     with pytest.raises(ValueError, match="24 hours"):
         forecast.problem(10, 107)
+
+
+def test_weekly_episode_only_counts_real_departures_at_the_last_interval():
+    forecast = BoundedDatasetForecast(SCHEMA, ["Building_1"], weekly=True, continuation_hours=24)
+    cut = forecast.problem(10, 20, episode_end=21).ev_sessions[0]
+    terminal = forecast.problem(10, 20, episode_end=20).ev_sessions[0]
+    rolling = BoundedDatasetForecast(SCHEMA, ["Building_1"]).problem(10, 20).ev_sessions[0]
+
+    assert terminal.end_time_step == cut.end_time_step == 9
+    assert cut.required_final_energy_kwh > cut.minimum_energy_kwh
+    assert cut.allow_departure_shortfall
+    assert rolling.required_final_energy_kwh > rolling.minimum_energy_kwh
+    assert terminal.required_final_energy_kwh == terminal.minimum_energy_kwh
+    assert not terminal.allow_departure_shortfall
+
+    charger = next(frame for frame in forecast._cache.values() if "electric_vehicle_id" in frame)
+    charger.loc[19, "electric_vehicle_departure_time"] = 1
+    departing = forecast.problem(10, 20, episode_end=20).ev_sessions[0]
+    assert departing.end_time_step == 9
+    assert departing.required_final_energy_kwh == cut.required_final_energy_kwh
+    assert departing.allow_departure_shortfall
 
 
 def test_new_measurements_replace_static_initial_energy_and_keep_fixed_reserve():
@@ -193,6 +215,53 @@ def test_entity_soc_uses_explicit_ratio_units_at_full_charge():
     assert MILPPolicy._soc(0.01) == 0.01
     with pytest.raises(ValueError, match="outside"):
         MILPPolicy._soc(50)
+
+
+@pytest.mark.parametrize("applied", [True, False])
+def test_weekly_programme_uses_applied_start_instead_of_causal_can_start(applied):
+    from algorithms.agents.milp_policy import MILPPolicy
+
+    oracle = object.__new__(MILPPolicy)
+    oracle.weekly = True
+    oracle.start = 96
+    oracle._step = 2
+    oracle._pending_programme_starts = None
+    oracle._started = {}
+    cycle = DeferrableCycle("home::washer::cycle", "home", "deferrable_appliance_washer", 2, 2, (1,))
+    oracle._planned_starts = {2: [cycle]}
+    oracle.converter = SimpleNamespace(
+        predict_at_step=lambda observations, schedule_step: [[1.0]]
+    )
+    oracle._owners = {"home": 0}
+    oracle._indices = [{"deferrable_appliance::home/washer::can_start": 0}]
+
+    assert oracle._execute([[0.0]], 2) == [[1.0]]
+    assert oracle._started == {}
+    execution = {
+        "time_step": 2,
+        "entries": [
+            {
+                "agent_id": "home",
+                "owner_module_id": "home/washer",
+                "action_name": "start",
+                "applied_value": float(applied),
+                "limitation_reasons": [] if applied else ["deferrable_window"],
+            }
+        ],
+    }
+    oracle.set_entity_transition_context(
+        observation_payload=None,
+        next_observation_payload=None,
+        info={"entity_action_execution": execution},
+    )
+    if applied:
+        oracle.observe_transition()
+        assert oracle._started == {cycle.cycle_id: (98, cycle)}
+        assert oracle._pending_programme_starts is None
+    else:
+        with pytest.raises(ValueError, match="step 98: deferrable_window"):
+            oracle.observe_transition()
+        assert oracle._started == {}
 
 
 def test_open_week_keeps_a_full_appliance_commitment_and_charges_only_executed_steps():
