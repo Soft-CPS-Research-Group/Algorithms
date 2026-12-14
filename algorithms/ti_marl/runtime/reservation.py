@@ -23,6 +23,8 @@ from .reservation_solver import LinearModel, ReservationInfeasible, ReservationU
 
 
 _EV_PACING_MARGIN_SECONDS = 45 * 60
+# Experimental tolerance for proportional clipping between metering and dispatch.
+_SHARED_EV_CLIPPING_FRACTION = 0.02
 
 
 def _mode_index(name):
@@ -719,6 +721,57 @@ class SiteReservation:
         else:
             self.notes += (f"{first}:{later}:shared_phase_charge_reserve",)
 
+    def _protect_simultaneous_charge(self):
+        """Avoid dropping a charger to zero after a small shared-phase derating."""
+        if (self.dt != 900 or not self.rolling_service_reserve or self.charging_rule_decisions
+                or self.declared_modes or len(self.coverage) != 2):
+            return
+        keys = sorted(self.coverage, key=lambda k: self.units[k].deadline_seconds)
+        first, later = keys
+        if (self.units[first].deadline_seconds == self.units[later].deadline_seconds
+                or self.protected[first] < 1 - 1e-8
+                or not 1e-8 < self.protected[later] < 1 - 1e-8):
+            return
+        shared = [
+            limit.current_kw for limit in self.limits
+            if limit.direction == "import" and limit.scope == "phase"
+            and limit.coefficients == dict.fromkeys(keys, 1.0)
+        ]
+        if not shared or any(k in keys and mode != "CHARGE_EV" for k, _, mode in self.controls):
+            return
+        ports = [(key, 0, "CHARGE_EV") for key in keys]
+        if any(port not in self.controls for port in ports):
+            return
+        modes = [self.modes[key]["CHARGE_EV"] for key in keys]
+        if any(m.min_kw <= 0 or m.forced_fraction is not None for m in modes):
+            return
+        targets = [m.min_kw / (1 - _SHARED_EV_CLIPPING_FRACTION) for m in modes]
+        cols = [self.controls[p] for p in ports]
+        bounds = [self.model.bounds[c] for c in cols]
+        if (sum(targets) > min(shared)
+                or any(t > hi for t, (_, hi) in zip(targets, bounds))
+                or all(lo >= t for t, (lo, _) in zip(targets, bounds))):
+            return
+        bits = [self.binary[p] for p in ports]
+        # Both departure optima are already fixed. Keep a feasible certificate
+        # before adding rows, including when a single charger is preferable.
+        if (all(self.witness[b] > 0.5 for b in bits)
+                and any(self.witness[c] < t for c, t in zip(cols, targets))):
+            try:
+                for c, t, (lo, hi) in zip(cols, targets, bounds):
+                    self.model.bound(c, max(lo, t), hi)
+                self.witness = self.model.solve()
+            except ReservationInfeasible:
+                return
+            finally:
+                for c, old in zip(cols, bounds):
+                    self.model.bound(c, *old)
+        # The extra margin is zero when either port is idle. No mode is forced.
+        for i, (c, t) in enumerate(zip(cols, targets)):
+            extra = t - modes[i].min_kw
+            self.model.row({c: 1.0, bits[i]: -t, bits[1 - i]: -extra}, lo=-extra)
+        self.notes += (f"{first}:{later}:simultaneous_charge_margin",)
+
     def _maximise_levels(self, fractions, groups):
         for col in fractions.values():
             self.model.bound(col, 1.0, 1.0)
@@ -797,6 +850,7 @@ class SiteReservation:
         nominal_groups = self._fair_service_groups(self.coverage)
         buffer_groups = self._fair_service_groups(eligible)
         self.protected.update(self._maximise_levels(self.coverage, nominal_groups))
+        self._protect_simultaneous_charge()
         # Secure an hour's share by the next clock hour, or earlier if the
         # verified window ends. The actor can wait when later slots suffice.
         # Site/phase power, efficiency, taper and other protected commitments
