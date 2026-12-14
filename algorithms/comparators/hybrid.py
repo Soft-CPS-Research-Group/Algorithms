@@ -40,8 +40,11 @@ def fallback_action_bindings(groups, outside_sites, uncovered_groups):
     outside = set(outside_sites)
     uncovered = set(uncovered_groups)
     return sorted(
-        (group.owner_agent_id, group.adapter_target_entity_id or group.module_id,
-         FALLBACK_ACTION_NAMES[group.group_type])
+        (
+            group.owner_agent_id,
+            group.adapter_target_entity_id or group.module_id,
+            FALLBACK_ACTION_NAMES[group.group_type],
+        )
         for group in groups
         if group.group_type in FALLBACK_ACTION_NAMES
         and not getattr(group, "retired_pending_service", False)

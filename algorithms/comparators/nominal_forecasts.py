@@ -38,7 +38,11 @@ def build_nominal_mpc_archive(preparation: Path, output: Path, candidate: str) -
     if candidate != "previous_day" or record.get("forecast_candidate") != candidate:
         raise ValueError("Compact nominal MPC preparation requires the previous-day candidate")
     name = record.get("reference_preparation")
-    if not isinstance(name, str) or Path(name).name != name or not name.endswith(".nominal-forecasts.json"):
+    if (
+        not isinstance(name, str)
+        or Path(name).name != name
+        or not name.endswith(".nominal-forecasts.json")
+    ):
         raise ValueError("The common forecast preparation must be in the same dataset directory")
 
     dataset = preparation.parent
@@ -46,7 +50,10 @@ def build_nominal_mpc_archive(preparation: Path, output: Path, candidate: str) -
         reference = Path(scratch) / "common-issued.jsonl"
         build_nominal_forecast_archive(dataset / name, reference)
         prepare(
-            dataset / "schema.json", reference, output, candidate,
+            dataset / "schema.json",
+            reference,
+            output,
+            candidate,
             history_schema=dataset / "forecast-history/schema.json",
         )
     if file_hash(output) != record["archive_sha256"]:

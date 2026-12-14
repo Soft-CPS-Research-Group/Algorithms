@@ -187,7 +187,10 @@ def _tariff_outlook(frame, settings, publication_steps, issue, targets, total, *
     if not np.isfinite(period_seconds) or period_seconds <= 0:
         raise ValueError("Invalid tariff persistence period")
     period = max(1, round(period_seconds / 900))
-    if publication_steps is not None and settings.get("price_unpublished_fallback") == "daily_persistence":
+    if (
+        publication_steps is not None
+        and settings.get("price_unpublished_fallback") == "daily_persistence"
+    ):
         return market_curve(actual.to_numpy(), publication_steps, issue, period, prefix=prefix)
     previous = targets - period
     known_steps = np.where((previous >= -prefix) & (previous <= issue), previous, issue)
@@ -214,7 +217,9 @@ def _tariff_outlook(frame, settings, publication_steps, issue, targets, total, *
             values[slots] = estimates[finite]
             if publication_steps is not None:
                 known_slots = slots[targets[slots] < len(publication_steps)]
-                published[known_slots] = origins[known_slots] >= publication_steps[targets[known_slots]]
+                published[known_slots] = (
+                    origins[known_slots] >= publication_steps[targets[known_slots]]
+                )
     values[0] = actual.iat[prefix + issue]
     published[0] = True
     known = np.isfinite(values) & ((targets < total) | (prefix > 0))
@@ -246,12 +251,24 @@ def prepare(
         raise ValueError("The requested issue range is outside the dataset")
     root = _dataset_root(schema_path, schema)
     if settled_cold_start and (
-        frozen_calibration is None or schema.get("topology_events") or any((
-            history_schema, calibration_end, meter_fit_end, weather_fit_end,
-            passive_export_history, programme_meter_history, published_release, development_meters,
-        ))
+        frozen_calibration is None
+        or schema.get("topology_events")
+        or any(
+            (
+                history_schema,
+                calibration_end,
+                meter_fit_end,
+                weather_fit_end,
+                passive_export_history,
+                programme_meter_history,
+                published_release,
+                development_meters,
+            )
+        )
     ):
-        raise ValueError("Settled cold start requires fixed membership, frozen margins and no pre-reset meters or fitting")
+        raise ValueError(
+            "Settled cold start requires fixed membership, frozen margins and no pre-reset meters or fitting"
+        )
     if published_release is not None:
         if any(
             (
@@ -449,9 +466,11 @@ def prepare(
             cutoff = (stamp - origin).total_seconds()
         sites[site] = physical, tariff_name, error, cutoff, model, next_values
     tariff_settings = schema.get("derived_forecasts") or {}
-    release_steps = (publication_steps(schema, total, calendar_origin(schema, root))
-                     if schema.get("timezone") and (schema.get("start_date") or schema.get("time_axis"))
-                     else None)
+    release_steps = (
+        publication_steps(schema, total, calendar_origin(schema, root))
+        if schema.get("timezone") and (schema.get("start_date") or schema.get("time_axis"))
+        else None
+    )
     with new_archive(output) as destination:
         for issue in range(first, last + 1):
             targets = issue + np.arange(96)
@@ -466,26 +485,36 @@ def prepare(
                 if name in native_tariffs:
                     native, before = native_tariffs[name]
                     observed = native.development_curve(issue, before)
-                    if tariff_settings.get("price_source") == "publication_aware_day_ahead_market_input":
+                    if (
+                        tariff_settings.get("price_source")
+                        == "publication_aware_day_ahead_market_input"
+                    ):
                         values = observed
                     else:
                         # Unpublished native forecast columns may contain future prices.
                         # Persistence uses only the actual district meter after disturbance.
-                        period = max(1, round(tariff_settings.get("persistence_period_seconds", 86400) / 900))
+                        period = max(
+                            1, round(tariff_settings.get("persistence_period_seconds", 86400) / 900)
+                        )
                         for i, t in enumerate(targets):
                             past = int(t - period)
                             if i == 0 or past < -prefix or past > issue:
                                 past = issue
                             value = native.now[0][past] if past >= 0 else before.now[0][past]
                             values[i] = float(value) if np.isfinite(value) else None
-                    published = [flag and value is not None for flag, value in zip(published, values)]
+                    published = [
+                        flag and value is not None for flag, value in zip(published, values)
+                    ]
                 prices[name] = values, published
             for site, (physical, tariff_name, error, cutoff, model, next_values) in sites.items():
                 if settled_cold_start:
                     forecast = settled_persistence(physical, issue, targets)
                 else:
-                    forecast = (physical[history] if model is None
-                                else model.predict(physical, issue, targets - issue))
+                    forecast = (
+                        physical[history]
+                        if model is None
+                        else model.predict(physical, issue, targets - issue)
+                    )
                 if history_schema and model is None and issue < 96:
                     earlier = targets < 96
                     forecast[earlier] = previous_meters[site][targets[earlier]]

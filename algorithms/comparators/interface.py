@@ -152,7 +152,9 @@ class ComparatorView:
                     raise
                 self._nominal_forecast_workspace = workspace
             archive_path = Path(self._nominal_forecast_workspace.name) / "issued-forecasts.jsonl"
-        self.archive, self.archive_only = attach_issued_forecasts(self.archive, archive_path, metadata)
+        self.archive, self.archive_only = attach_issued_forecasts(
+            self.archive, archive_path, metadata
+        )
         seconds = float(metadata["seconds_per_time_step"])
         if (metadata.get("community_episode") or {}).get("interface_paths"):
             self.compiler = self.compiler.for_community(metadata)

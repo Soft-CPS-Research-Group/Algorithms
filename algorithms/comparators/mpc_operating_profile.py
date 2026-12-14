@@ -30,8 +30,12 @@ class OperatingProfiles:
         self.peak_bands = tuple(float(x) for x in payload["import_excess_bands_kw"])
         if not all(math.isfinite(x) and x > 0 for x in (self.reserve_penalty, self.peak_penalty)):
             raise ValueError("An MPC profile requires positive finite penalty coefficients")
-        if not self.peak_bands or self.peak_bands[0] != 0.0 or any(
-            not math.isfinite(b) or a >= b for a, b in zip(self.peak_bands, self.peak_bands[1:])
+        if (
+            not self.peak_bands
+            or self.peak_bands[0] != 0.0
+            or any(
+                not math.isfinite(b) or a >= b for a, b in zip(self.peak_bands, self.peak_bands[1:])
+            )
         ):
             raise ValueError("MPC peak bands must start at zero and increase")
         self.sites = {}

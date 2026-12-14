@@ -110,10 +110,14 @@ def prepare(
     root = _dataset_root(schema_path, schema)
     if settled_cold_start and (
         candidate != "previous_day"
-        or any((history_schema, irradiance_path, arrivals_path, published_release, development_meters))
+        or any(
+            (history_schema, irradiance_path, arrivals_path, published_release, development_meters)
+        )
         or disturbed(schema)
     ):
-        raise ValueError("Settled cold start is a nominal previous-day candidate without pre-reset history")
+        raise ValueError(
+            "Settled cold start is a nominal previous-day candidate without pre-reset history"
+        )
     if published_release is not None:
         if any((irradiance_path, arrivals_path, history_schema, development_meters)):
             raise ValueError("Released MPC deliveries already contain the selected candidate")
@@ -194,11 +198,15 @@ def prepare(
                 )
             if settled_cold_start:
                 if record.get("meter_history") != "settled_since_reset":
-                    raise ValueError("Cold-start MPC requires the settled cold-start common archive")
+                    raise ValueError(
+                        "Cold-start MPC requires the settled cold-start common archive"
+                    )
                 for field in ("non_shiftable_kw", "solar_kw"):
                     samples = record.get(field)
-                    if not isinstance(samples, list) or len(samples) != 96 or (
-                        not seconds and any(value is not None for value in samples)
+                    if (
+                        not isinstance(samples, list)
+                        or len(samples) != 96
+                        or (not seconds and any(value is not None for value in samples))
                     ):
                         raise ValueError(f"{site}: invalid cold-start {field} at issue {seconds}")
                 record.update(mpc_candidate=candidate, mpc_calendar_origin_utc=origin.isoformat())
