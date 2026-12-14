@@ -1017,6 +1017,36 @@ def test_ev_just_below_floor_keeps_a_feasible_charge_after_idle(offset):
         assert ("EV1", 1, "CHARGE_EV") in site.calendar
 
 
+@pytest.mark.parametrize("remaining", [91, 90, 89])
+def test_earliest_ev_completion_after_two_full_quarters_just_miss_the_floor(remaining):
+    # Use the binary SOC values. The rounded CSV moves this request below
+    # the energy deliverable in two quarters, reversing the expected answer.
+    charge = PowerMode("CHARGE_EV", 1, 1.38, 3.68, 3.68)
+    target = 0.7309684157371521
+    car = Equipment(
+        "EV1", (IDLE, charge), Battery(60, 0.6524236798286438 * 60, charge_efficiency=0.95 * 0.96**0.5),
+        remaining * 900, (target - 0.05) * 60, requested_departure_kwh=target * 60,
+    )
+    phase = PowerLimit("L2", {"EV1": 1.0}, "import", 5.75, constant=True, scope="phase")
+    site = SiteReservation(
+        SiteInputs((car,), (phase,)), rolling_service_reserve=True, block_offset_seconds=(91 - remaining) * 900,
+    )
+    assert "IDLE" in site.admissible_modes("EV1")
+    # Pick a valid cached solution independent of the solver's tie breaks.
+    old = site._fix_mode("EV1", "IDLE")
+    col = site.energy["EV1", 3]
+    witness = site.model.solve({col: -1.0})
+    assert site.model.verify(witness)
+    assert 1e-8 < car.target_kwh - witness[col] < 1e-6
+    site.mode_witnesses["EV1", "IDLE"] = witness
+    for column, bounds in old.items():
+        site.model.bound(column, *bounds)
+    site.select_mode("EV1", "IDLE")
+    assert site.early["EV1"] == 3600
+    assert all(("EV1", step, "CHARGE_EV") in site.calendar for step in (1, 2, 3))
+    assert site.diagnostics["verified"]
+
+
 def test_fixed_charger_calendar_preserves_continuous_power_tolerance():
     from algorithms.ti_marl.runtime.reservation_solver import LinearModel, ReservationInfeasible
 
@@ -1149,3 +1179,67 @@ def test_shared_reserve_respects_service_and_electrical_constraints(change):
         # charge. Restore both bounds so the original schedule remains legal.
         assert site.protected["early"] == pytest.approx(1.0)
         assert site.protected["late"] > 0
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other_min", [1.38, 1.6])
+def test_simultaneous_charging_survives_phase_derating_after_meter_reading(
+    monkeypatch, reverse, other_min,
+):
+    # PT-S0001, quarter 476. The physical headroom fell by 38 W after
+    # scheduling, enough to turn a port at its exact threshold off.
+    params = dict(phase=3.682361, gap=1.25, deadline=3600, reverse=reverse, other_min=other_min)
+    with monkeypatch.context() as patch:
+        patch.setattr(SiteReservation, "_protect_simultaneous_charge", lambda self: None)
+        control = _shared_chargers(**params)
+    trial = _shared_chargers(**params)
+    assert trial.protected == pytest.approx(control.protected)
+    assert trial.protected["early"] == 1
+    assert 0 < trial.protected["late"] < 1
+    assert "early:late:simultaneous_charge_margin" in trial.notes
+    for site in (control, trial):
+        for key in site.group_order:
+            site.select_mode(key, "CHARGE_EV")
+    assert control.fraction_bounds("late")[1] * 3.68 == pytest.approx(other_min)
+    loads = {}
+    for key in trial.group_order:
+        lo, _ = trial.fraction_bounds(key)
+        loads[key] = lo * 3.68
+        trial.select_fraction(key, lo)
+    assert sum(loads.values()) == pytest.approx(3.682361)
+    assert loads["early"] * 3.644 / sum(loads.values()) > 1.38
+    assert loads["late"] * 3.644 / sum(loads.values()) > other_min
+    assert trial.diagnostics["verified"]
+
+
+def test_simultaneous_margin_permits_solo_charging():
+    site = _shared_chargers(phase=3.682361, gap=2.2, deadline=3600)
+    assert "early:late:simultaneous_charge_margin" in site.notes
+    site.select_mode("early", "CHARGE_EV")
+    site.select_mode("late", "IDLE")
+    assert site.fraction_bounds("early") == pytest.approx((1, 1))
+    site.select_fraction("early", 1.0)
+    assert site.diagnostics["verified"]
+
+
+def test_simultaneous_margin_cannot_reduce_later_contractual_service():
+    # One minimum packet already overshoots the first target. The remaining
+    # power is fully committed to the second port at its achievable optimum.
+    site = _shared_chargers(phase=3.55, gap=0.005, deadline=3600)
+    assert "early:late:simultaneous_charge_margin" not in site.notes
+    for key in site.group_order:
+        assert site.model.bounds[site.controls[key, 0, "CHARGE_EV"]] == (0.0, 3.68)
+        site.select_mode(key, "CHARGE_EV")
+    assert site.fraction_bounds("late")[0] * 3.68 == pytest.approx(3.55 - 1.38)
+    assert site.diagnostics["verified"]
+
+
+@pytest.mark.parametrize("change", [
+    {"rolling": False}, {"shared": False}, {"second_gap": 1.0},
+    {"deadline": 5400}, {"phase": 2.8},
+])
+def test_simultaneous_margin_only_protects_competing_charges(change):
+    params = dict(phase=3.682361, gap=1.25, deadline=3600)
+    site = _shared_chargers(**(params | change))
+    assert "early:late:simultaneous_charge_margin" not in site.notes
+    assert site.diagnostics["verified"]
