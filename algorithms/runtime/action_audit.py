@@ -403,9 +403,7 @@ class RequestedActionAudit:
         )
         self.folder.mkdir(parents=True, exist_ok=True)
         self.path = self.folder / f"{stream}-{episode}.jsonl"
-        self.step_export = controller.config.get("tracking", {}).get(
-            "action_audit_step_export", "full"
-        )
+        self.step_export = controller.config.get("tracking", {}).get("action_audit_step_export", "full")
         if self.step_export == "summary":
             self.path.unlink(missing_ok=True)
         self.first = True
@@ -646,10 +644,7 @@ class RequestedActionAudit:
             record = {
                 "step": record["step"],
                 "execution_available": record["execution_available"],
-                "sites": {
-                    site: {"correction": check["correction"]}
-                    for site, check in record["sites"].items()
-                },
+                "sites": {site: {"correction": check["correction"]} for site, check in record["sites"].items()},
             }
         with self.path.open("w" if self.first else "a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")

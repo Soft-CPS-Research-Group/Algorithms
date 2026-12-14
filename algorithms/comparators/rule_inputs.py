@@ -165,6 +165,8 @@ class ThesisRBC(ComparatorInterface):
                 },
             }
         )
+        self.rule.protect_running_programmes = True
+        self.rule.prioritise_service_deadlines = True
         self.rule_inputs = RuleInputs(self.rule)
 
     def attach_environment(self, **kwargs):

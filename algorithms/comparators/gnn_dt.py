@@ -627,6 +627,8 @@ class GNNDT(ComparatorInterface):
                 info, reference_sites=self.settings.reference_sites, penalties=self.penalties
             ).value
         feedback = self.info.get("entity_action_execution") or {}
+        if isinstance(self.teacher, MILPPolicy):
+            self.teacher.confirm_programme_starts(feedback)
         applied_kw = {
             (row["agent_id"], row["owner_module_id"]): row.get("applied_power_kw")
             for row in feedback.get("entries", ())

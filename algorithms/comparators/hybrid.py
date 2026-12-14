@@ -28,6 +28,26 @@ from algorithms.ti_marl.learning.operating_reward import operating_reward
 from algorithms.ti_marl.runtime.reservation_metrics import prelimit_exceedance_kwh
 from algorithms.ti_marl.runtime.reward_feedback import SoftCPSRewardFeedback
 
+FALLBACK_ACTION_NAMES = {
+    "deferrable": "start",
+    "ev_session": "electric_vehicle_storage",
+    "stationary_storage": "electrical_storage",
+}
+
+
+def fallback_action_bindings(groups, outside_sites, uncovered_groups):
+    """Keep the native owner and action names for commands supplied by the BAU fallback."""
+    outside = set(outside_sites)
+    uncovered = set(uncovered_groups)
+    return sorted(
+        (group.owner_agent_id, group.adapter_target_entity_id or group.module_id,
+         FALLBACK_ACTION_NAMES[group.group_type])
+        for group in groups
+        if group.group_type in FALLBACK_ACTION_NAMES
+        and not getattr(group, "retired_pending_service", False)
+        and (group.owner_agent_id in outside or group.group_id in uncovered)
+    )
+
 
 class HybridComparator(ComparatorInterface):
     """Apply the same individual masks and minimum-change repair across families."""
@@ -352,6 +372,9 @@ class HybridComparator(ComparatorInterface):
             "execution": self.info.get("entity_action_execution"),
             "outside_inventory_sites": self.frame["outside"],
             "outside_inventory_equipment": self.frame["uncovered"],
+            "bau_fallback_bindings": fallback_action_bindings(
+                self.snapshot.action_groups, self.frame["outside"], self.frame["uncovered"]
+            ),
             "requested_exceedance_kwh": self._exceedance(),
         }
         with self.action_log.open("a", encoding="utf-8") as stream:

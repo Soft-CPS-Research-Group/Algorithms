@@ -61,6 +61,36 @@ def scenario(root):
     return schema, path, prices
 
 
+def test_nominal_cold_start_uses_only_meters_settled_since_reset(tmp_path):
+    schema, path, _ = scenario(tmp_path)
+    schema.pop("robustness")
+    path.write_text(json.dumps(schema))
+    energy = pd.DataFrame({"non_shiftable_load": np.arange(200) / 4 + 0.25, "solar_generation": np.zeros(200)})
+    energy.to_parquet(tmp_path / "energy.parquet")
+    margins = tmp_path / "margins.json"
+    margins.write_text(json.dumps({"A": {"calibration_end_utc": "2025-01-01T00:00:00Z", "calibration_error_kw": [2, 0]}}))
+    common = tmp_path / "common.jsonl"
+    publish(path, common, 0, 96, frozen_calibration=margins, settled_cold_start=True)
+    rows = [json.loads(line) for line in common.read_text().splitlines()]
+    assert rows[0]["non_shiftable_kw"] == rows[0]["solar_kw"] == [None] * 96
+    assert rows[1]["non_shiftable_kw"] == [1.0] * 96
+    assert rows[96]["non_shiftable_kw"] == [float(i) for i in range(1, 97)]
+
+    energy.loc[96:, "non_shiftable_load"] += 1000
+    energy.to_parquet(tmp_path / "energy.parquet")
+    changed = tmp_path / "changed.jsonl"
+    publish(path, changed, 0, 96, frozen_calibration=margins, settled_cold_start=True)
+    assert changed.read_bytes() == common.read_bytes()
+
+    candidate = tmp_path / "mpc.jsonl"
+    prepare_mpc(path, common, candidate, "previous_day", settled_cold_start=True)
+    for row, issued in zip(rows, candidate.read_text().splitlines(), strict=True):
+        delivered = json.loads(issued)
+        assert delivered.pop("mpc_candidate") == "previous_day"
+        assert delivered.pop("mpc_calendar_origin_utc") == "2025-01-01T00:00:00+00:00"
+        assert delivered == row
+
+
 def release(
     path, schema_path, rows, method="reference", reference=None, period=(100, 101), gaps=None
 ):
