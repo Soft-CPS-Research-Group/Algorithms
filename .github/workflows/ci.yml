@@ -5,6 +5,7 @@ on:
     branches: 
       - main
       - gj/*
+      - c6/*
     tags: [ "v*" ]
   pull_request:
     branches: [ main ]

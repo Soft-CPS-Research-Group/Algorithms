@@ -156,6 +156,15 @@ def train_on_split(
     t0 = time.time()
     last_train_summary: Dict[str, Any] = {}
 
+    if config.gradient_steps is not None:
+        return _train_fixed_updates(
+            train, val, standardiser, output_dir, policy=policy, optimiser=optimiser,
+            val_loader=val_loader, obs_names=obs_names, action_names=action_names,
+            seed=seed, config=config, building_id=building_id, device=device,
+        )
+    if config.checkpoint == "final":
+        raise ValueError("checkpoint='final' requires gradient_steps")
+
     for epoch in range(config.epochs):
         policy.train()
         train_losses: List[float] = []
@@ -246,6 +255,76 @@ def train_on_split(
         "best_epoch": int(best_epoch),
         "best_val_mse": float(best_val),
         "best_val_per_dim_mse": list(best_per_dim),
+        "config": dataclasses.asdict(config),
+        "action_feature_names": list(action_names),
+    }
+    (output_dir / "seed_summary.json").write_text(json.dumps(summary, indent=2))
+    return summary
+
+
+def _train_fixed_updates(
+    train, val, standardiser, output_dir: Path, *, policy, optimiser, val_loader,
+    obs_names, action_names, seed: int, config: BCTrainingConfig,
+    building_id: str | None, device,
+) -> Dict[str, Any]:
+    """Fit a fixed number of minibatch updates, sampled with replacement like IQL."""
+    obs_all, act_all = train.tensors
+    n_train = len(obs_all)
+    if n_train == 0:
+        raise ValueError("BC training split is empty")
+    generator = torch.Generator(device="cpu").manual_seed(int(seed))
+    metrics_path = output_dir / "metrics.jsonl"
+    best_val, best_step, best_state = float("inf"), -1, None
+    last: Dict[str, Any] = {}
+    t0 = time.time()
+    policy.train()
+    for step in range(1, int(config.gradient_steps) + 1):
+        idx = torch.randint(0, n_train, (config.batch_size,), generator=generator)
+        obs = obs_all[idx].to(device, non_blocking=True)
+        action = act_all[idx].to(device, non_blocking=True)
+        loss = nn.functional.mse_loss(policy(obs), action)
+        optimiser.zero_grad()
+        loss.backward()
+        if config.gradient_clip_norm and config.gradient_clip_norm > 0:
+            torch.nn.utils.clip_grad_norm_(policy.parameters(), config.gradient_clip_norm)
+        optimiser.step()
+        if step % config.eval_every_n_steps == 0 or step == config.gradient_steps:
+            val_summary = _evaluate(policy, val_loader, device=device)
+            policy.train()
+            last = {"step": step, "train_batch_mse": float(loss.item()),
+                    "val_mse": val_summary["mse"], "val_per_dim_mse": val_summary["per_dim_mse"]}
+            with metrics_path.open("a") as handle:
+                handle.write(json.dumps(last) + "\n")
+            if config.checkpoint == "best_validation" and val_summary["mse"] < best_val:
+                best_val, best_step = float(val_summary["mse"]), step
+                best_state = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
+    duration = time.time() - t0
+    if config.checkpoint == "final" or best_state is None:
+        best_state = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
+        best_step = int(config.gradient_steps)
+    torch.save(best_state, output_dir / "policy.pt")
+    standardiser.save(output_dir / "obs_standardiser.npz")
+    arch = policy.architecture_summary()
+    arch["action_feature_names"] = list(action_names)
+    arch["obs_feature_names"] = list(obs_names)
+    if building_id is not None:
+        arch["building_id"] = building_id
+    (output_dir / "architecture.json").write_text(json.dumps(arch, indent=2))
+    summary: Dict[str, Any] = {
+        "seed": int(seed),
+        "output_dir": str(output_dir),
+        "n_train": n_train,
+        "n_val": len(val),
+        "obs_dim": int(standardiser.mean.shape[0]),
+        "action_dim": len(action_names),
+        "gradient_steps": int(config.gradient_steps),
+        "checkpoint": config.checkpoint,
+        "saved_step": int(best_step),
+        "duration_seconds": float(duration),
+        "final_val_mse": float(last.get("val_mse", float("nan"))),
+        "best_epoch": -1,
+        "best_val_mse": float(last.get("val_mse", float("nan")))
+        if config.checkpoint == "final" else float(best_val),
         "config": dataclasses.asdict(config),
         "action_feature_names": list(action_names),
     }
