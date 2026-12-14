@@ -1,0 +1,77 @@
+# Frozen site-policy evaluation. Bind the prepared seasonal block and its matching
+# checkpoint resource before use. The coordinator is not trained in this stage.
+schema_version: algorithms.config.v1
+metadata:
+  experiment_name: TI-MARL Chapter 7
+  run_name: V5-Choice-Critic household site evaluation
+tracking:
+  action_audit:
+    typed_interfaces_dir: /data/datasets/seasonal-block/interfaces
+    simulator_bindings_path: /data/datasets/seasonal-block/interfaces/technology_bindings/simulator.yaml
+    issued_forecasts_path: null
+    native_forecast_calibration_path: /data/datasets/seasonal-block/native-calibration.json
+  mlflow_enabled: false
+  system_metrics_enabled: false
+simulator:
+  dataset_name: seasonal-block
+  dataset_path: /data/datasets/seasonal-block/schema.json
+  dataset_paths: [/data/datasets/site-checkpoint/schema.json]
+  interface: entity
+  central_agent: false
+  topology_mode: static
+  entity_encoding: {enabled: false}
+  reward_function: IndividualScorecardAlignedRewardV3
+  simulation_start_time_step: 0
+  simulation_end_time_step: 1344
+  episode_time_steps: 1345
+  repeat_episode_scenario: true
+  random_seed: 7002
+  export: {profile: final, mode: end, include_business_as_usual: false}
+training:
+  episodes: 0
+  seed: 72201
+  determinism: strict
+  steps_between_training_updates: 1
+pipeline:
+  - algorithm: TIMARL
+    count: 1
+    hyperparameters:
+      method_variant: V5-Choice-Critic
+      typed_interfaces_dir: /data/datasets/seasonal-block/interfaces
+      simulator_bindings_path: /data/datasets/seasonal-block/interfaces/technology_bindings/simulator.yaml
+      issued_forecasts_path: null
+      native_forecast_calibration_path: /data/datasets/seasonal-block/native-calibration.json
+      operating_reward: thesis_common_reward_v1
+      backbone: {name: mappo}
+      critic: {kind: set}
+      hierarchy: {signal: learned_per_site, training_phase: local}
+      rolling_service_reserve: true
+      actor:
+        d_model: 128
+        attention_heads: 4
+        relation_layers: 2
+        group_context_kind: action_conditioned
+        readout: household_start
+        stationary_export_solar_gain: 0.1
+        stationary_solar_peak: true
+      rollout_steps: 64
+      minibatch_steps: 32
+      ppo_epochs: 4
+      clip_eps: 0.2
+      max_grad_norm: 0.5
+      target_kl: 0.03
+      learning_rate: 0.0003
+      entropy_coeff: 0.01
+      critic_loss: mse
+      gamma: 0.99
+      discount_timebase_seconds: 3600
+checkpointing:
+  checkpoint_local_path: /data/datasets/site-checkpoint/checkpoints/site.pth
+  resume_training: true
+  restore_optimizers: false
+  restore_replay_buffer: false
+  save_final: false
+evaluation: {episodes: 1}
+job: {profile: evaluate}
+outputs: {model_artifacts: none}
+bundle: {require_deployable: false}

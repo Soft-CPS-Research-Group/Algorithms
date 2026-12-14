@@ -1108,6 +1108,16 @@ def test_validate_config_rejects_invalid_per_agent_artifact_config(base_config):
         validate_config(config)
 
 
+def test_additional_worker_inputs_preserve_primary_scenario(base_config):
+    config = copy.deepcopy(base_config)
+    primary = config["simulator"]["dataset_path"]
+    inputs = ["/data/datasets/next-episode/schema.json", "/data/datasets/initial-weights/schema.json"]
+    config["simulator"]["dataset_paths"] = inputs
+    simulator = validate_config(config).simulator
+    assert simulator.dataset_path == primary
+    assert simulator.model_dump()["dataset_paths"] == inputs
+
+
 def test_validate_config_accepts_simulator_export_and_time_controls(base_config):
     config = copy.deepcopy(base_config)
     config["tracking"]["progress_updates_enabled"] = False

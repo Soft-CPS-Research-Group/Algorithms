@@ -3,8 +3,10 @@
 import math
 from pathlib import Path
 from shutil import copyfile
+from tempfile import TemporaryDirectory
 
 from algorithms.agents.base_agent import BaseAgent
+from algorithms.comparators.nominal_forecasts import build_nominal_forecast_archive
 from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.runtime.randomness import training_job_seed
 from algorithms.ti_marl.operational import OperatingControl
@@ -93,6 +95,7 @@ class ComparatorView:
         )
         self.codec = CityLearnTypedActionCodec()
         self.archive = None  # The first attachment selects the correct community feed.
+        self._nominal_forecast_workspace = None
         self._native_calibration_path = None
         self.native_margins = None
         self.startup_demand = {}
@@ -131,8 +134,26 @@ class ComparatorView:
 
             self.native_margins, self.startup_demand = load_native_calibration(calibration)
             self._native_calibration_path = calibration
+        archive_path = self.settings.issued_forecasts_path
+        if (
+            archive_path
+            and str(archive_path).endswith(".nominal-forecasts.json")
+            and not metadata.get("confirmation_forecasts_path")
+            and not (metadata.get("community_episode") or {}).get("issued_forecasts_path")
+        ):
+            if self._nominal_forecast_workspace is None:
+                workspace = TemporaryDirectory(prefix="nominal-forecasts-")
+                try:
+                    build_nominal_forecast_archive(
+                        Path(archive_path), Path(workspace.name) / "issued-forecasts.jsonl"
+                    )
+                except BaseException:
+                    workspace.cleanup()
+                    raise
+                self._nominal_forecast_workspace = workspace
+            archive_path = Path(self._nominal_forecast_workspace.name) / "issued-forecasts.jsonl"
         self.archive, self.archive_only = attach_issued_forecasts(
-            self.archive, self.settings.issued_forecasts_path, metadata
+            self.archive, archive_path, metadata
         )
         seconds = float(metadata["seconds_per_time_step"])
         if (metadata.get("community_episode") or {}).get("interface_paths"):

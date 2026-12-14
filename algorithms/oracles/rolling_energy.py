@@ -107,6 +107,10 @@ class BoundedDatasetForecast:
         problem = built.problem
         if self.weekly and built.diagnostics.runtime_drift_initial_soc_ev_session_ids:
             raise ValueError("Weekly oracle requires known arrival SOC for future EV sessions.")
+        at_episode_end = episode_end == end
+        open_at_episode_end = (
+            set(built.diagnostics.right_truncated_ev_session_ids) if at_episode_end else set()
+        )
         sessions = []
         continuing_sessions = []
         for session in problem.ev_sessions:
@@ -117,9 +121,13 @@ class BoundedDatasetForecast:
                 cut = source.iloc[start - 1 : start + 1]
                 if any(a == 0 and b == 2 for a, b, _ in _connected_intervals(cut)):
                     continuing_sessions.append(session.session_id)
-            # A right-censored connection has no invented departure. Its
-            # announced user target is nevertheless the horizon reserve; this
-            # prevents endless deferral and borrowing charge beyond the job.
+            if session.session_id in open_at_episode_end:
+                # The last evaluation interval has no departure for this EV.
+                # Keep the physical energy floor without a service deficit.
+                sessions.append(replace(session, allow_departure_shortfall=False))
+                continue
+            # At a rolling horizon its announced target also acts as a reserve
+            # for a future departure so that charging is not deferred repeatedly.
             row = frame.iloc[session.end_time_step if self.weekly else session.start_time_step]
             raw_target = float(row["electric_vehicle_required_soc_departure"])
             if self.physics == "simulator_linear":
@@ -146,6 +154,9 @@ class BoundedDatasetForecast:
                 "source_start_time_step": start,
                 "source_end_time_step_exclusive": end,
                 "continuing_ev_sessions_at_boundary": continuing_sessions,
+                "terminal_ev_policy": (
+                    "departures_within_episode" if at_episode_end else "announced_user_target"
+                ),
                 "forecast": f"perfect_dataset_values_bounded_to_{limit}h",
                 "global_optimum_claim": False,
             },
@@ -231,7 +242,7 @@ def update_measured_problem(
         metadata={
             **problem.metadata,
             "terminal_storage_soc": terminal_storage_soc,
-            "terminal_ev_policy": "announced_user_target",
+            "terminal_ev_policy": problem.metadata.get("terminal_ev_policy", "announced_user_target"),
             "measured_state": True,
             "carried_running_programmes": sorted(running_actions),
             "stationary_model": "measured initial energy, declared physics profile, fixed terminal SOC reserve",

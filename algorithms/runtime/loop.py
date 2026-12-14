@@ -217,6 +217,7 @@ def run_episodes(
             recorder = BAUHandoverRecorder(self, handover_step)
         annual = getattr(self.model, "annual", False)
         if annual:
+            from algorithms.runtime.action_audit import capture_applied_meter, read_applied_meter
             from algorithms.runtime.comparison_week import pass_service_boundary, stationary_energy
 
             records = [
@@ -226,6 +227,8 @@ def run_episodes(
 
             self.model.annual_origin = verify_annual_origin(self)
             pass_service_boundary(self, stationary_energy(self.env), records)
+            annual_buildings = {building.name: building for building in self.env.buildings}
+            annual_step_seconds = float(self.env.seconds_per_time_step)
         audit = (
             RequestedActionAudit(self, audit_view, episode, episode_deterministic)
             if audit_view is not None
@@ -256,6 +259,12 @@ def run_episodes(
         time_step = comparison.start if comparison else 0
         episode_rewards = RewardStatistics()
         last_rewards = None
+        transition_log = None
+        transition_settings = tracking.get("offline_transitions")
+        if transition_settings and episode_deterministic:
+            from algorithms.runtime.offline_transitions import OfflineTransitionRecorder
+
+            transition_log = OfflineTransitionRecorder(self, transition_settings, episode)
         recording = None
         if episode_deterministic and getattr(self.model, "_export_references", None) is not None:
             from algorithms.export.recorded import DecisionRecording, needs_recording
@@ -409,6 +418,11 @@ def run_episodes(
                 # The successor can already contain a different set of sites and actuators.
                 decision_buildings = tuple(self._resolve_building_names())
                 decision_labels = tuple(tuple(row) for row in self.action_names)
+            if annual and not audit:
+                annual_meters = {
+                    site: capture_applied_meter(annual_buildings[site])
+                    for site in self.model.annual_replay
+                }
             simulator_step = self.simulator.step(env_actions)
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
@@ -430,9 +444,17 @@ def run_episodes(
             if audit:
                 audit.after(audit_record, step_info)
             if annual:
-                checks = audit_record["sites"] if audit else {}
                 for site, replay in self.model.annual_replay.items():
-                    replay.observe(time_step, self.env.time_step, checks.get(site, {}))
+                    check = (
+                        audit_record["sites"].get(site, {})
+                        if audit
+                        else {
+                            "applied_electrical": read_applied_meter(
+                                annual_meters[site], annual_step_seconds
+                            )
+                        }
+                    )
+                    replay.observe(time_step, self.env.time_step, check)
             if comparison:
                 comparison.record(self.env, time_step)
             if self._entity_interface_mode:
@@ -548,6 +570,15 @@ def run_episodes(
                 global_step_total=global_step_total,
                 rewards=rewards,
             )
+            if transition_log is not None:
+                transition_log.append(
+                    time_step,
+                    step_observations,
+                    actions,
+                    rewards,
+                    next_observations,
+                    terminated or truncated,
+                )
             episode_rewards.observe(rewards)
             last_rewards = rewards
 
@@ -941,6 +972,8 @@ def run_episodes(
             collector.finish_episode(time_step)
             if episode + 1 == episodes - int(bool(deterministic_finish)):
                 collector.close()
+        if transition_log is not None:
+            transition_log.finish()
         if audit:
             audit.finish()
         if recorder is not None and not recorder.written:

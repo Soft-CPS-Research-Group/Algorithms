@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
-import json
 from collections import defaultdict
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -25,6 +25,7 @@ from algorithms.ti_marl.runtime.issued_forecasts import (
 from algorithms.ti_marl.runtime.issued_forecasts import (
     IssuedForecastArchive as IssuedForecastArchive,
 )
+from algorithms.ti_marl.runtime.net_meter import NetMeterBounds
 from algorithms.ti_marl.runtime.passive_export import PassiveExportFeedback
 from algorithms.ti_marl.runtime.programme_envelope import ProgrammeMeterEnvelope
 
@@ -39,9 +40,9 @@ def causal_native_forecast(signal, config):
     return config.get("load_pv_method") == "daily_persistence"
 
 
-def load_native_calibration(path):
+def load_native_calibration(path, *, include_programme_bounds=False):
     if not path:
-        return None, {}
+        return (None, {}, {}) if include_programme_bounds else (None, {})
     record = json.loads(Path(path).read_text(encoding="utf-8"))
     values = record["margins_kw"]
     if not values or any(len(pair) != 2 or any(
@@ -62,7 +63,26 @@ def load_native_calibration(path):
                     type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in row
                 ) for row in demand.values())):
             raise ValueError("Invalid site or readings in startup demand history")
-    return {site: tuple(pair) for site, pair in values.items()}, demand
+    curves = {}
+    if "programme_meter" in record:
+        cfg = record["programme_meter"]
+        stop = record.get("start_step")
+        if (not isinstance(cfg, dict) or type(stop) is not int or stop < 14 * HORIZON
+                or cfg.get("cutoff_step") != stop or cfg.get("unit") != "kW"
+                or cfg.get("seconds_per_step") != BLOCK_SECONDS
+                or not isinstance(cfg.get("sites"), dict) or not cfg["sites"].keys() <= values.keys()):
+            raise ValueError("Invalid native programme meter calibration")
+        for site, pair in cfg["sites"].items():
+            if (not isinstance(pair, list) or len(pair) != 2
+                    or any(not isinstance(row, list) or len(row) != HORIZON
+                           or any(type(v) not in (int, float) for v in row) for row in pair)):
+                raise ValueError(f"{site}: invalid signed programme meter bounds")
+            array = np.asarray(pair, dtype=float)
+            if not np.isfinite(array).all() or np.any(array.sum(axis=0) < -1e-8):
+                raise ValueError(f"{site}: invalid signed programme meter bounds")
+            curves[site] = np.roll(array, -(stop % HORIZON), axis=1)
+    result = {site: tuple(pair) for site, pair in values.items()}, demand
+    return (*result, curves) if include_programme_bounds else result
 
 
 def native_calibration(path):
@@ -98,6 +118,7 @@ class SiteOutlook:
     # Independent demand/PV extrema within each delivery quarter (kW).
     physical_min_kw: tuple[tuple[float, ...], ...] = ()
     physical_max_kw: tuple[tuple[float, ...], ...] = ()
+    native_net_upper_kw: tuple[tuple[float | None, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -206,7 +227,8 @@ class ForecastInputs:
 
     def __init__(
         self, step_seconds: float, *, metered_export_reserve=False, adaptive_reservation_error=None,
-        frozen_calibration=False, initial_demand_kw=None,
+        frozen_calibration=False, initial_demand_kw=None, rolling_service_reserve=False,
+        programme_meter_curves=None,
     ):
         from algorithms.ti_marl.runtime.forecast_disturbances import ForecastDisturbances
 
@@ -240,6 +262,12 @@ class ForecastInputs:
         )
         self.historical_export_feedback = {}
         self.programme_feedback = defaultdict(ProgrammeMeterEnvelope)
+        self.net_meters = (
+            defaultdict(NetMeterBounds) if rolling_service_reserve and step_seconds == BLOCK_SECONDS else None
+        )
+        if self.net_meters is not None:
+            for site, curves in (programme_meter_curves or {}).items():
+                self.net_meters[site].programme_curves = curves
         self.last_timestamp = None
         self.disturbances = ForecastDisturbances()
         self.live = LiveForecasts()
@@ -459,9 +487,22 @@ class ForecastInputs:
                     pv_lag_steps,
                     load_lag_steps=load_lag_steps,
                 )
+            programme_bounds = ()
+            native_net_upper = ()
+            if self.net_meters is not None and now == block * BLOCK_SECONDS and record is None:
+                meter = self.net_meters[site]
+                if meter.programme_curves is not None:
+                    programme_bounds = meter.programme_bounds(
+                        block, feedback.completed_passive_export_kw, 2 * (error_kw or 0.0)
+                    )
+                leads = meter.leads
+                valid = (quality[1, leads] == ESTIMATED) & (quality[2, leads] == ESTIMATED)
+                predicted = np.where(valid, values[1, leads] - values[2, leads], np.nan)
+                native_net_upper = meter.update(
+                    block, feedback.completed_passive_export_kw, predicted, 2 * (error_kw or 0.0)
+                )
             export_errors = ()
             historical_upper = ()
-            programme_bounds = ()
             if not self.frozen_calibration and self.export_feedback is not None and now == block * BLOCK_SECONDS:
                 paired = self.export_feedback[site]
                 eligible = self._paired_slots(record, now, paired.LEADS)
@@ -519,6 +560,7 @@ class ForecastInputs:
                     export_errors,
                     historical_upper,
                     programme_bounds,
+                    native_net_upper_kw=native_net_upper,
                     policy_values=tuple(map(tuple, policy_values.tolist())),
                     policy_quality=tuple(map(tuple, policy_quality.tolist())),
                     physical_min_kw=tuple(map(tuple, minimum[1:].tolist())) if minimum is not None else (),
@@ -771,6 +813,10 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
         rated_load = spec.get("non_controllable_demand", {}).get("max")
         if rated_load is not None and (not math.isfinite(rated_load) or rated_load < 0):
             raise ValueError(f"{site}: invalid non-controllable demand limit")
+        share = 1.0
+        if phase:
+            weights = spec.get("background_phase_weights", {})
+            share = weights.get(phase[1]) if isinstance(weights, Mapping) else None
         bounds = []
         for load, pv, lq, pq in zip(
             curve.values[1], curve.values[2], curve.quality[1], curve.quality[2]
@@ -790,19 +836,31 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
             # become a calibrated lower bound on demand or future solar.
             load_calibrated = margin is not None and lq not in (MISSING, PERSISTENCE)
             pv_calibrated = margin is not None and pq not in (MISSING, PERSISTENCE)
-            if not export and not load_calibrated and rated_load is None:
-                break
-            if export and not pv_calibrated and rated_pv is None:
+            # These are independently validated meter readings by delivery
+            # quarter. They remain available during gaps in load/PV forecasts,
+            # including the first day before daily persistence has any history.
+            meter_upper = None
+            if (curve.programme_meter_bounds and constant and share is not None
+                    and 0 < lead <= len(curve.programme_meter_bounds[int(export)])):
+                meter_upper = max(0.0, share * curve.programme_meter_bounds[int(export)][lead - 1])
+                if export:
+                    meter_upper = max(rating, meter_upper)
+            if ((not export and not load_calibrated and rated_load is None)
+                    or (export and not pv_calibrated and rated_pv is None)):
+                if meter_upper is not None:
+                    bounds.append(float(rating) - meter_upper)
+                    continue
+                if lead == 0 and curve.programme_meter_bounds and share is not None:
+                    # Slot zero is enforced by the live meter. Retain its index
+                    # so a valid future quarter cannot be shifted into the present.
+                    bounds.append(0.0)
+                    continue
                 break
             # Independent physical envelopes cannot cross zero. Split passive
             # demand and PV by their declared electrical connection if available.
             load_lo = max(0.0, load_min - margin[0]) if load_calibrated else 0.0
             pv_lo = max(0.0, pv_min - margin[1]) if pv_calibrated else 0.0
             pv_hi = pv_max + margin[1] if pv_calibrated else rated_pv
-            share = 1.0
-            if phase:
-                weights = spec.get("background_phase_weights", {})
-                share = weights.get(phase[1]) if isinstance(weights, Mapping) else None
             if export:
                 background = pv_hi if share is None else share * (pv_hi - load_lo)
                 lead = len(bounds)
@@ -823,17 +881,15 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
                 load_hi = load_max + margin[0] if load_calibrated else rated_load
                 background = load_hi if share is None else share * (load_hi - pv_lo)
             lead = len(bounds)
-            if (
-                curve.programme_meter_bounds and constant
-                and pv_calibrated and load_calibrated
-                and share is not None
-                and lq == pq == ESTIMATED
-                and 0 < lead <= len(curve.programme_meter_bounds[int(export)])
-            ):
-                upper = max(0.0, share * curve.programme_meter_bounds[int(export)][lead - 1])
-                # A consuming programme may use certified import headroom. A
-                # less pessimistic export estimate grants no discretionary export.
-                background = min(background, max(rating, upper) if export else upper)
+            if meter_upper is not None:
+                background = min(background, meter_upper)
+            if (curve.native_net_upper_kw and constant and load_calibrated and pv_calibrated
+                    and share is not None and lq == pq == ESTIMATED
+                    and 0 < lead <= len(curve.native_net_upper_kw[int(export)])):
+                upper = curve.native_net_upper_kw[int(export)][lead - 1]
+                if upper is not None:
+                    net_bound = share * upper
+                    background = min(background, max(rating, net_bound) if export else net_bound)
             bounds.append(float(rating) - background)
         result[constraint.constraint_id] = tuple(bounds)
     return result

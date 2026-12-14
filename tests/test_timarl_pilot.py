@@ -278,3 +278,21 @@ def test_startup_demand_uses_only_complete_prior_training_day_and_initial_member
         "seconds_per_step": 900,
         "unit": "kW",
     }
+
+
+def test_programme_meter_uses_earlier_eligible_days_by_delivery_quarter():
+    from scripts.timarl_pilot import programme_meter_calibration
+
+    days = np.zeros((23, 96, 2))
+    days[:8, 3, 0] = 2
+    days[10:17, 3, 0] = 3
+    days[10:17, 7, 1] = 4
+    days[8:10, :, 0] = 999  # excluded validation block
+    days[17:, :, 1] = 999  # later than the episode origin
+    meters = days.reshape(-1, 2)
+    eligible = [(0, 8 * 96), (10 * 96, 23 * 96)]
+    limits = programme_meter_calibration(meters, eligible, 17 * 96)
+    assert limits[0][3] == pytest.approx(3.1)
+    assert limits[1][7] == pytest.approx(4.4)
+    assert limits[0][7] == 0 and limits[1][3] == -2
+    assert programme_meter_calibration(meters, eligible, 10 * 96) is None

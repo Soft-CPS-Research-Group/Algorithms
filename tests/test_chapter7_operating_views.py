@@ -1,5 +1,7 @@
 """Public operating evidence and fixed-policy fallback on synthetic records."""
 
+import hashlib
+import json
 from dataclasses import replace
 from types import SimpleNamespace as NS
 
@@ -18,6 +20,7 @@ from algorithms.comparators.hybrid_layout import (
     topology_vector,
 )
 from algorithms.comparators.interface import ComparatorView
+from algorithms.comparators.nominal_forecasts import build_nominal_forecast_archive
 from algorithms.comparators.observed_view import release_parts
 from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.comparators.rule_inputs import RuleInputs
@@ -50,6 +53,36 @@ def test_hybrid_forecasts_expose_only_values_admitted_to_the_policy():
     np.testing.assert_array_equal(outlook_vector(curve, 0), before)
     curve.policy_quality[0, 0] = 0.0
     assert before[0] != 0 and outlook_vector(curve, 0)[0] == 0
+
+
+def test_nominal_forecast_preparation_requires_the_expected_bytes(tmp_path, monkeypatch):
+    manifest = tmp_path / "stage1.nominal-forecasts.json"
+    output = tmp_path / "issued.jsonl"
+    contents = b'{"site":"example"}\n'
+    record = {
+        "version": "algorithms.nominal-forecast-preparation.v1",
+        "first_step": 0,
+        "last_step": 6,
+        "archive_sha256": hashlib.sha256(contents).hexdigest(),
+    }
+    manifest.write_text(json.dumps(record))
+
+    def prepare(schema, dest, first, last, calibration_end, *, history_schema, frozen_calibration):
+        assert (first, last, calibration_end) == (0, 6, None)
+        assert schema == tmp_path / "schema.json"
+        assert history_schema == tmp_path / "forecast-history/schema.json"
+        assert frozen_calibration == tmp_path / "forecast-calibration.json"
+        dest.write_bytes(contents)
+
+    monkeypatch.setattr("algorithms.forecasting.reference_archive.prepare", prepare)
+    build_nominal_forecast_archive(manifest, output)
+    assert output.read_bytes() == contents
+    output.unlink()
+
+    manifest.write_text(json.dumps({**record, "archive_sha256": "0" * 64}))
+    with pytest.raises(ValueError, match="Prepared forecasts do not match"):
+        build_nominal_forecast_archive(manifest, output)
+    assert not output.exists()
 
 
 def reading(sensor, kind, field, value, *, valid=True):
