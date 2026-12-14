@@ -139,7 +139,7 @@ def validate_chapter7(stage, wrapper):
         from algorithms.configuration.comparators import LocalMPCSettings
 
         ForecastBoundary.from_job(wrapper.config["simulator"], LocalMPCSettings.model_validate(hp))
-    sources = ["issued_forecasts_path"]
+    sources = ["issued_forecasts_path", "mpc_window_inputs_path"]
     if hp.get("phase") == "fit":
         sources.extend(("archive_path", "validation_archive_path"))
     if hp.get("phase") == "train":

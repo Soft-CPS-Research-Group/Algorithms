@@ -12,6 +12,7 @@ from algorithms.configuration.baseline_defaults import (
     EV_SERVICE_SOC_TOLERANCE,
     policy_defaults,
 )
+from algorithms.configuration.forecasts import AgentStage
 from algorithms.configuration.model import StrictModel as BaseModel
 
 
@@ -578,7 +579,7 @@ class BuildingAgentHyperparameters(BaseModel):
     constraint_penalty_weight: float = Field(default=0.5, ge=0)
 
 
-class CommunityCoordinatorAlgorithmConfig(BaseModel):
+class CommunityCoordinatorAlgorithmConfig(AgentStage):
     algorithm: Literal["CommunityCoordinator"]
     count: int = Field(default=1, ge=1, description="Number of identical agents at this level")
     frozen: bool = False
@@ -587,14 +588,14 @@ class CommunityCoordinatorAlgorithmConfig(BaseModel):
     )
 
 
-class CCLevel1AlgorithmConfig(BaseModel):
+class CCLevel1AlgorithmConfig(AgentStage):
     algorithm: Literal["CCLevel1"]
     count: int = Field(default=1, ge=1, description="Number of identical agents at this level")
     frozen: bool = False
     hyperparameters: CCLevel1Hyperparameters = Field(default_factory=CCLevel1Hyperparameters)
 
 
-class FixedPriceSignalAlgorithmConfig(BaseModel):
+class FixedPriceSignalAlgorithmConfig(AgentStage):
     algorithm: Literal["FixedPriceSignal"]
     count: Literal[1] = 1
     frozen: bool = True
@@ -603,7 +604,7 @@ class FixedPriceSignalAlgorithmConfig(BaseModel):
     )
 
 
-class CausalPriceSignalAlgorithmConfig(BaseModel):
+class CausalPriceSignalAlgorithmConfig(AgentStage):
     algorithm: Literal["CausalPriceSignal"]
     count: Literal[1] = 1
     frozen: Literal[True] = True
@@ -645,7 +646,7 @@ class CCLevel2CapacityHyperparameters(ExperimentalPPOHyperparameters):
     pass
 
 
-class CCLevel2CapacityAlgorithmConfig(BaseModel):
+class CCLevel2CapacityAlgorithmConfig(AgentStage):
     """Historical capacity-aware manager, separate from the current CCLevel2."""
 
     algorithm: Literal["CCLevel2Capacity"]
@@ -656,14 +657,14 @@ class CCLevel2CapacityAlgorithmConfig(BaseModel):
     )
 
 
-class CCLevel2AlgorithmConfig(BaseModel):
+class CCLevel2AlgorithmConfig(AgentStage):
     algorithm: Literal["CCLevel2"]
     count: int = Field(default=1, ge=1, description="Number of identical agents at this level")
     frozen: bool = False
     hyperparameters: CCLevel2Hyperparameters = Field(default_factory=CCLevel2Hyperparameters)
 
 
-class BuildingAgentStageConfig(BaseModel):
+class BuildingAgentStageConfig(AgentStage):
     """Pipeline stage describing a BuildingAgent (per-building PPO worker)."""
 
     algorithm: Literal["BuildingAgent"]
@@ -677,7 +678,7 @@ class BuildingAgentStageConfig(BaseModel):
     exploration: None = None
 
 
-class ActorStageConfig(BaseModel):
+class ActorStageConfig(AgentStage):
     @model_validator(mode="after")
     def validate_extension_parameters(self):
         if self.exploration is not None:
@@ -699,7 +700,7 @@ class ActorCriticAlgorithmConfig(ActorStageConfig):
     exploration: ExplorationParams
 
 
-class RuleBasedAlgorithmConfig(BaseModel):
+class RuleBasedAlgorithmConfig(AgentStage):
     algorithm: Literal[
         "RandomPolicy",
         "NormalPolicy",
@@ -757,7 +758,7 @@ class RuleBasedAlgorithmConfig(BaseModel):
     exploration: Optional[ExplorationParams] = None
 
 
-class SingleAgentRLStageConfig(BaseModel):
+class SingleAgentRLStageConfig(AgentStage):
     """Pipeline stage placeholder for SingleAgentRL (no runtime impl yet)."""
 
     algorithm: Literal["SingleAgentRL"]
@@ -868,7 +869,7 @@ class TransformerPPOBehaviorCloningConfig(BaseModel):
         return self
 
 
-class TransformerPPOStageConfig(BaseModel):
+class TransformerPPOStageConfig(AgentStage):
     algorithm: Literal["AgentTransformerPPO"]
     count: int = 1
     frozen: bool = False
@@ -1557,7 +1558,7 @@ class TIMARLHyperparameters(BaseModel):
         return self
 
 
-class TIMARLStageConfig(BaseModel):
+class TIMARLStageConfig(AgentStage):
     algorithm: Literal["TIMARL"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -1606,7 +1607,7 @@ class TransformerMATD3BehaviorCloningConfig(BaseModel):
     )
 
 
-class TransformerMATD3StageConfig(BaseModel):
+class TransformerMATD3StageConfig(AgentStage):
     model_config = ConfigDict(extra="forbid")
 
     algorithm: Literal["AgentTransformerMATD3"]
@@ -1802,7 +1803,7 @@ class OfflineAgentHyperparameters(BaseModel):
         return self
 
 
-class OfflineAgentStageConfig(BaseModel):
+class OfflineAgentStageConfig(AgentStage):
     """Offline optimization followed by the shared simulation/evaluation lifecycle."""
 
     algorithm: Literal["BCAgent", "IQLAgent", "BCEntityAgent", "IQLEntityAgent", "CQLEntityAgent"]

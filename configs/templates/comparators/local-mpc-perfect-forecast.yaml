@@ -10,11 +10,10 @@ tracking:
   action_audit:
     typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces
     simulator_bindings_path: ./datasets/thesis-controller-inputs/interfaces/technology_bindings/simulator.yaml
-    issued_forecasts_path: ./datasets/thesis-controller-inputs/issued-forecasts.jsonl
   mlflow_enabled: false
 simulator:
   dataset_name: core_30
-  dataset_path: ./datasets/rec_pt_2023_core_30_v2/evaluation/core_30_normal.json
+  dataset_path: ./datasets/stage1_normal/schema.json
   interface: entity
   topology_mode: static
   central_agent: false
@@ -44,8 +43,8 @@ pipeline:
   hyperparameters:
     decision_log: summary
     forecast_candidate: previous_day
-    issued_forecasts_path: ./datasets/thesis-controller-inputs/mpc-previous-day.jsonl
-    # Load and PV margins come from the frozen reservation calibration in this archive.
+    # One day of settled inputs plus frozen margins. No annual forecast archive.
+    mpc_window_inputs_path: ./datasets/thesis-controller-inputs/mpc-window-inputs.json
     time_limit_seconds: 10
     mip_relative_gap: 0.01
     # For a paired end-of-release sensitivity set both recipes to shorten_at_dataset_end.

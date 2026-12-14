@@ -375,8 +375,11 @@ def test_dynamic_attachment_fault_and_recovery(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("demand_and_solar", ["issued", "perfect"])
-@pytest.mark.parametrize("candidate", ["previous_day", "four_matching_days_with_ev"])
-def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_solar, candidate):
+@pytest.mark.parametrize(
+    ("candidate", "windows"),
+    [("previous_day", False), ("previous_day", True), ("four_matching_days_with_ev", False)],
+)
+def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_solar, candidate, windows):
     # An intentionally absent charger file ensures an EV cannot be selected by peeking at its calendar.
     battery = {
         "capacity": 20,
@@ -420,34 +423,59 @@ def test_builds_site_problem_from_current_vehicle_and_caps(tmp_path, demand_and_
     pd.DataFrame(
         {"non_shiftable_load": np.full(96, 0.75), "solar_generation": np.full(96, 100.0)}
     ).to_parquet(tmp_path / "load.parquet")
-    issued = tmp_path / "issued.jsonl"
-    issued.write_text(
-        json.dumps(
-            {
-                "site": "A",
-                "issued_at_seconds": 0,
-                "received_at_seconds": 0,
-                "valid_from_seconds": 0,
-                "interval_seconds": 900,
-                "mpc_candidate": candidate,
-                **(
-                    {"expected_arrivals_kw": [0] + [3] * 95}
-                    if candidate == "four_matching_days_with_ev"
-                    else {}
-                ),
-                "non_shiftable_kw": [2] * 96,
-                "solar_kw": [8] * 96,
-                "price_eur_per_kwh": [0.1] * 96,
-            }
+    if windows:
+        from algorithms.comparators.mpc_windows import FORMAT
+        from algorithms.runtime.atomic import file_hash
+
+        schema.update(
+            start_date="2025-01-01", timezone="UTC",
+            derived_forecasts={
+                "price_source": "publication_aware_day_ahead_market_input",
+                "price_publication_time_local": "13:00",
+                "price_unpublished_fallback": "daily_persistence",
+            },
         )
-        + "\n"
-    )
+        path.write_text(json.dumps(schema))
+        pd.DataFrame({"electricity_pricing": np.full(96, 0.1)}).to_parquet(tmp_path / "price.parquet")
+        issued = tmp_path / "startup.json"
+        issued.write_text(json.dumps({
+            "version": FORMAT, "schema_sha256": file_hash(path),
+            "start_utc": "2025-01-01T00:00:00+00:00",
+            "previous_day_kwh": {"A": [[0.5, 2.0]] * 96},
+            "previous_day_price": [0.1] * 96,
+            "calibration": {"A": {
+                "calibration_end_utc": "2025-01-01T00:00:00Z", "calibration_error_kw": [0.5, 0.5]
+            }},
+        }))
+    else:
+        issued = tmp_path / "issued.jsonl"
+        issued.write_text(
+            json.dumps(
+                {
+                    "site": "A",
+                    "issued_at_seconds": 0,
+                    "received_at_seconds": 0,
+                    "valid_from_seconds": 0,
+                    "interval_seconds": 900,
+                    "mpc_candidate": candidate,
+                    **(
+                        {"expected_arrivals_kw": [0] + [3] * 95}
+                        if candidate == "four_matching_days_with_ev"
+                        else {}
+                    ),
+                    "non_shiftable_kw": [2] * 96,
+                    "solar_kw": [8] * 96,
+                    "price_eur_per_kwh": [0.1] * 96,
+                }
+            )
+            + "\n"
+        )
     policy = LocalMPC(
         {
             "simulator": {"dataset_path": str(path), "simulation_end_time_step": 1},
             "algorithm": {
                 "hyperparameters": {
-                    "issued_forecasts_path": str(issued),
+                    ("mpc_window_inputs_path" if windows else "issued_forecasts_path"): str(issued),
                     "demand_and_solar": demand_and_solar,
                     "forecast_candidate": candidate,
                     "forecast_error_kw": 0.5,

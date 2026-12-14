@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from algorithms.configuration.forecasts import AgentStage
 from algorithms.configuration.model import StrictModel
 
 
@@ -48,7 +49,7 @@ class AnnualServiceHyperparameters(MILPHyperparameters):
         return self
 
 
-class MILPStageConfig(StrictModel):
+class MILPStageConfig(AgentStage):
     algorithm: Literal["MILP"]
     count: Literal[1] = 1
     frozen: bool = False

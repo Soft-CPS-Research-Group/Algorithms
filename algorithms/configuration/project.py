@@ -28,6 +28,7 @@ from algorithms.configuration.common import (
     TrackingConfig,
     TrainingConfig,
 )
+from algorithms.configuration.forecasts import simulator_forecasts
 from algorithms.configuration.migration import SCHEMA_VERSION, normalize_config
 from algorithms.configuration.model import StrictModel as BaseModel
 from algorithms.configuration.profiles import resolve_profile, validate_capabilities
@@ -99,7 +100,10 @@ class ProjectConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_cross_constraints(self) -> "ProjectConfig":
+        forecast_config = simulator_forecasts(self.pipeline, self.simulator.interface)
         if self.experiment_protocol and self.experiment_protocol.phase == "confirmation":
+            if forecast_config:
+                raise ValueError("Confirmation runs require the received forecast archive")
             for stage in self.pipeline:
                 settings = stage.hyperparameters
                 if (
@@ -455,6 +459,8 @@ class ProjectConfig(BaseModel):
         for stage in payload.get("pipeline", []) or []:
             if not isinstance(stage, dict):
                 continue
+            if stage.get("forecast_observations") is None:
+                stage.pop("forecast_observations", None)
             hyperparameters = stage.get("hyperparameters")
             if isinstance(hyperparameters, dict) and agent_spec(
                 stage["algorithm"]

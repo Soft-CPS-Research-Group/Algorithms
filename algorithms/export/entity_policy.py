@@ -170,6 +170,7 @@ def export(unit, directory, native, seed):
             for space in attach[key]
         ]
     if mpc:
+        settings.pop("mpc_window_inputs_path", None)
         from algorithms.comparators.mpc_inventory import current_declarations
 
         equipment = dict(unit.forecast.schema)

@@ -6,6 +6,7 @@ from pydantic import Field, model_validator
 
 from algorithms.configuration.agents import RuleBasedHyperparameters, TIMARLRewardPenalties
 from algorithms.configuration.common import ActionAuditConfig as ComparatorInterface
+from algorithms.configuration.forecasts import AgentStage
 from algorithms.configuration.milp import WeeklyOracleHyperparameters
 from algorithms.configuration.model import StrictModel
 
@@ -25,7 +26,7 @@ def check_rule(settings, *, shared=False):
         raise ValueError("The Chapter 7 rule uses forecast-relative prices and disables V2G")
 
 
-class ConstructorPriceStage(StrictModel):
+class ConstructorPriceStage(AgentStage):
     algorithm: Literal["ConstructorPriceRule"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -42,7 +43,8 @@ class LocalMPCSettings(StrictModel):
         "previous_day", "four_matching_days", "four_matching_days_with_ev"
     ] = "previous_day"
     demand_and_solar: Literal["issued", "perfect"] = "issued"
-    issued_forecasts_path: str
+    issued_forecasts_path: str | None = Field(default=None, min_length=1)
+    mpc_window_inputs_path: str | None = Field(default=None, min_length=1)
     horizon_boundary: Literal["full_24h", "shorten_at_dataset_end"] = "full_24h"
     perfect_continuation_path: str | None = None
     forecast_error_kw: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -60,6 +62,10 @@ class LocalMPCSettings(StrictModel):
 
     @model_validator(mode="after")
     def check_continuation(self):
+        if bool(self.issued_forecasts_path) == bool(self.mpc_window_inputs_path):
+            raise ValueError("Choose exactly one issued archive or simulator window input file")
+        if self.mpc_window_inputs_path and self.forecast_candidate != "previous_day":
+            raise ValueError("Simulator windows require the previous_day candidate")
         if self.prioritize_earlier_ev_departures and not self.protect_service_deadlines:
             raise ValueError("EV departure priority requires service deadline protection")
         if self.mpc_operating_profile_path and self.reserve_slack_eur_per_kwh is not None:
@@ -79,7 +85,7 @@ class LocalMPCSettings(StrictModel):
         return self
 
 
-class LocalMPCStage(StrictModel):
+class LocalMPCStage(AgentStage):
     algorithm: Literal["LocalMPC"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -164,7 +170,7 @@ class MATD3Settings(MADDPGSettings):
     target_clip: float = Field(default=0.5, ge=0, allow_inf_nan=False)
 
 
-class MAPPOStage(StrictModel):
+class MAPPOStage(AgentStage):
     algorithm: Literal["ThesisMAPPO"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -279,7 +285,7 @@ class GNNDTSettings(LearnedSettings):
         return self
 
 
-class GNNDTStage(StrictModel):
+class GNNDTStage(AgentStage):
     algorithm: Literal["GNNDT"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -317,14 +323,14 @@ class PASPOSettings(LearnedSettings):
         return self
 
 
-class PASPOStage(StrictModel):
+class PASPOStage(AgentStage):
     algorithm: Literal["PASPO"]
     count: Literal[1] = 1
     frozen: bool = False
     hyperparameters: PASPOSettings
 
 
-class ThesisRuleStage(StrictModel):
+class ThesisRuleStage(AgentStage):
     algorithm: Literal["ThesisLocalRBC", "ThesisCommunityRBC"]
     count: Literal[1] = 1
     frozen: bool = False
@@ -364,6 +370,13 @@ def validate_comparator_job(stage, project):
         )
     hp = stage.hyperparameters
     profile = project.job.profile
+    if (
+        isinstance(stage, LocalMPCStage)
+        and hp.mpc_window_inputs_path
+        and project.experiment_protocol is not None
+        and project.experiment_protocol.phase == "confirmation"
+    ):
+        raise ValueError("Confirmation requires a released Predictor archive")
     if (
         isinstance(stage, (MADDPGStage, MATD3Stage))
         and project.simulator.topology_mode == "dynamic"
