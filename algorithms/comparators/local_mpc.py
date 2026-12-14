@@ -581,7 +581,9 @@ class SiteMPC(MILPPolicy):
             nonlocal passive_frame
             name = str(filename)
             if name == str(definition["energy_simulation"]):
-                if stage.demand_and_solar == "perfect":
+                if stage.demand_and_solar == "perfect" and not (
+                    stage.mpc_window_inputs_path and forecast.get("actual_future")
+                ):
                     data = self.boundary.perfect(
                         self.site, self._source(root, name), now, end, scale
                     )
@@ -920,7 +922,6 @@ class LocalMPC(BaseAgent):
         self.config = config
         self.settings = LocalMPCSettings.model_validate(config["algorithm"]["hyperparameters"])
         self._forecast_workspace = None
-        self.archive = archive if archive is not None else self._load_forecast_archive()
         self.calendar_origin: str | None = None
         self._issue_time: int | None = None
         self._calibration_cutoff: int | None = None
@@ -947,6 +948,7 @@ class LocalMPC(BaseAgent):
             self.settings,
             serving_lengths=serving_lengths,
         )
+        self.archive = archive if archive is not None else self._load_forecast_archive()
         self.operating_profiles = None
         if self.settings.mpc_operating_profile_path:
             root = _dataset_root(self.forecast.schema_path, self.forecast.schema)
@@ -960,6 +962,20 @@ class LocalMPC(BaseAgent):
         self.episode = 0
 
     def _load_forecast_archive(self):
+        if self.settings.mpc_window_inputs_path:
+            from algorithms.comparators.mpc_windows import MPCWindows
+
+            if (self.config.get("experiment_protocol") or {}).get("phase") == "confirmation":
+                raise ValueError("Confirmation requires a released Predictor archive")
+            return MPCWindows(
+                self.forecast.schema_path,
+                self.forecast.schema,
+                self.settings.mpc_window_inputs_path,
+                perfect_boundary=self.boundary
+                if self.settings.demand_and_solar == "perfect"
+                else None,
+            )
+        assert self.settings.issued_forecasts_path is not None
         path = Path(self.settings.issued_forecasts_path)
         if not path.name.endswith(".nominal-mpc-forecasts.json"):
             return IssuedForecastArchive(path)
