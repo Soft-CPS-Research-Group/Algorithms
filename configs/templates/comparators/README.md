@@ -50,7 +50,7 @@ The Local MPC templates also set `decision_log: summary` in the controller hyper
 
 For controllers using the reservation model, inspect each site's `controller_interventions`. A fallback with `verified: true` used a complete command checked against the site's constraints. A fallback with `verified: false` issued idle commands because the controller could not certify a feasible action. The service and meter records show what happened after dispatch.
 
-The standard and Union builds use SoftCPS 3.1.0 and validate the bundled recipes and their stage implementations. The legacy Jetson image uses an older simulator. Datasets, forecasts, preparation archives and learned weights must be supplied to each job. Preparation writes `gnn-dt-trajectories.jsonl` or `paspo-bau-domains.json` in the job's `offline_training/` directory. Add `--set outputs.model_artifacts=bundle` when the worker only returns declared artifacts, then mount the archive in the subsequent job.
+The standard and Union builds use SoftCPS 3.2.0 and validate the bundled recipes and their stage implementations. The legacy Jetson image uses an older simulator. Datasets, forecasts, preparation archives and learned weights must be supplied to each job. Preparation writes `gnn-dt-trajectories.jsonl` or `paspo-bau-domains.json` in the job's `offline_training/` directory. Add `--set outputs.model_artifacts=bundle` when the worker only returns declared artifacts, then mount the archive in the subsequent job.
 
 ## LocalMPC on the simulator grid
 

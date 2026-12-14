@@ -17,8 +17,8 @@ escape hatch for unknown top-level keys.
 ## Forecast series per agent
 
 With `simulator.interface: entity`, put `forecast_observations` on a pipeline stage.
-This feature requires a Simulator build that exposes `forecast_observations` on
-`CityLearnEnv`. The original PyPI 3.1.0 build only supports the separate window API.
+SoftCPS REC Simulator 3.2.0 exposes these arrays in the entity observation
+returned by `reset` and `step`.
 
 ```yaml
 pipeline:
