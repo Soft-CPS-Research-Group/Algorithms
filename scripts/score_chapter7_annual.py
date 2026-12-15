@@ -85,6 +85,20 @@ def event_service_profile(events, departures, elapsed_intervals):
     return profile
 
 
+def validate_episode(manifest, window_steps, kpis_path):
+    # Keep both audited export formats readable. The ladder still requires
+    # identical simulator and physics versions within each comparison.
+    version = manifest["simulator_version"]
+    if (
+        version not in ("3.0.2", "3.2.0")
+        or (version == "3.2.0" and manifest.get("physics_version") != 2)
+        or manifest["completed_intervals"] != window_steps
+        or manifest["seconds_per_time_step"] != 900
+        or manifest["episode_start_time_step"] != 0
+    ):
+        raise ValueError(f"Unexpected episode in {kpis_path}")
+
+
 def score(
     results, schema_path, *, event_service=False, validation_block=False,
     include_session_ledger=False, expected_annual_steps=35040, use_declared_calendar=False,
@@ -98,9 +112,7 @@ def score(
     manifest_path = kpis_path.with_suffix(".manifest.json")
     manifest = read_json(manifest_path)
     window_steps = 1344 if validation_block else expected_annual_steps
-    if (manifest["simulator_version"], manifest["completed_intervals"],
-        manifest["seconds_per_time_step"], manifest["episode_start_time_step"]) != ("3.0.2", window_steps, 900, 0):
-        raise ValueError(f"Unexpected episode in {kpis_path}")
+    validate_episode(manifest, window_steps, kpis_path)
     kpis = pd.read_parquet(kpis_path).set_index("KPI")
     district = kpis["District"]
     schema = read_json(schema_path)
