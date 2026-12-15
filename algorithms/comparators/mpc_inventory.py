@@ -21,6 +21,7 @@ def current_declarations(
     buildings = deepcopy(schema["buildings"])
     declarations = {event["id"]: event for event in (schema.get("topology_events") or ())}
     unknown_sites = set()
+    storage_phases = {}
     for event_id, affected_site in applied:
         event = declarations.get(event_id)
         if event is None or event["target_member_id"] != affected_site:
@@ -44,6 +45,14 @@ def current_declarations(
         owner = buildings[site]
         dest = owner.setdefault(group, {}) if group else owner
         key = target if group else kind
+        if kind == "electrical_storage" and site not in storage_phases:
+            # SoftCPS keeps the receiving building's wiring across battery swaps.
+            # Remember it before removal, including for zero-capacity placeholders.
+            attributes = (owner.get(kind) or {}).get("attributes") or {}
+            mode = str((owner.get("electrical_service") or {}).get("mode")).strip().lower()
+            storage_phases[site] = attributes.get("phase_connection") or (
+                "all_phases" if mode == "three_phase" else "L1"
+            )
         if op == "remove_asset":
             dest.pop(key, None)
         elif op == "add_asset":
@@ -58,6 +67,8 @@ def current_declarations(
                 continue
             declaration = deepcopy(template)
             declaration.setdefault("attributes", {}).update(deepcopy(event.get("overrides", {})))
+            if kind == "electrical_storage":
+                declaration["attributes"]["phase_connection"] = storage_phases[site]
             dest[key] = declaration
     return {site: model for site, model in buildings.items() if site not in unknown_sites}
 
