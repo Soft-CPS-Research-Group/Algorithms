@@ -63,6 +63,39 @@ def test_only_applied_equipment_changes_modify_the_attached_site():
         validate_static_oracle_schema(schema)
 
 
+@pytest.mark.parametrize(
+    ("phase", "mode", "expected"),
+    [
+        ("L1", "three_phase", "L1"),
+        ("L3", "three_phase", "L3"),
+        ("all_phases", "three_phase", "all_phases"),
+        (None, "three_phase", "all_phases"),
+        (None, "single_phase", "L1"),
+    ],
+)
+@pytest.mark.parametrize("removed_first", [False, True])
+def test_commissioned_battery_uses_receiving_site_wiring(phase, mode, expected, removed_first):
+    source = {"capacity": 8, "nominal_power": 4, "phase_connection": "L2"}
+    receiver = {"capacity": 0, "nominal_power": 0, "phase_connection": phase}
+    asset = dict(target_member_id="B", target_asset_type="electrical_storage", target_asset_id="b")
+    schema = {
+        "buildings": {
+            "A": {"electrical_storage": {"attributes": source}},
+            "B": {"electrical_storage": {"attributes": receiver}, "electrical_service": {"mode": mode}},
+        },
+        "topology_events": [
+            dict(asset, id="out", operation="remove_asset"),
+            dict(asset, id="in", operation="add_asset", source_member_id="A", overrides={"capacity": 6}),
+        ],
+    }
+    applied = [("out", "B")] if removed_first else []
+    after = current_declarations(schema, [*applied, ("in", "B")])
+    assert after["B"]["electrical_storage"]["attributes"] == {
+        "capacity": 6, "nominal_power": 4, "phase_connection": expected,
+    }
+    assert source["phase_connection"] == "L2" and receiver["capacity"] == 0
+
+
 def test_current_connections_and_faults_are_site_local():
     tables = {"charger": {"ids": ["B/c", "A/c"]}, "ev": {"ids": ["first", "second"]}}
     edges = {

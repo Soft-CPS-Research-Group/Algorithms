@@ -3,7 +3,27 @@ import json
 import pytest
 
 from scripts import score_chapter7_ladder as ladder
+from scripts.score_chapter7_annual import validate_episode
 from scripts.score_chapter7_ladder import losses_by_request
+
+
+def test_annual_exports_are_readable_but_versions_are_not_interchangeable():
+    current = dict(
+        simulator_version="3.2.0", physics_version=2, completed_intervals=35040,
+        seconds_per_time_step=900, episode_start_time_step=0, random_seed=1,
+        community_market={}, data_files_sha256={}, effective_schema={},
+    )
+    previous = dict(current, simulator_version="3.0.2")
+    for manifest in (previous, current):
+        validate_episode(manifest, 35040, "annual")
+    assert ladder.physical_scenario(current) != ladder.physical_scenario(previous)
+    for change in (
+        dict(simulator_version="3.1.0"), dict(physics_version=3),
+        dict(completed_intervals=35039), dict(seconds_per_time_step=60),
+        dict(episode_start_time_step=1),
+    ):
+        with pytest.raises(ValueError, match="Unexpected episode"):
+            validate_episode(current | change, 35040, "annual")
 
 
 def test_lower_net_deficit_does_not_hide_a_newly_missed_departure():
