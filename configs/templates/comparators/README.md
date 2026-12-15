@@ -50,7 +50,7 @@ Every recipe enables `tracking.action_audit`. Keep the audit bindings, forecast 
 
 The Local RBC, Community RBC, constructor and Local MPC templates set `tracking.action_audit_step_export` to `summary` for aggregate reporting. For disturbance recovery, use `corrections` on both the Normal and disturbed runs to retain the per-site correction status and execution coverage read by the recovery scorer. Use `full` when the analysis needs the individual commands.
 
-The Local MPC templates also set `decision_log: summary` in the controller hyperparameters. The solver export records outcome counts and failed solves per site.
+The Local MPC templates also set `decision_log: summary` in the controller hyperparameters. The solver export records outcome counts and failed solves per site. In `mpc-decision-summary.json`, each site's `mip_gap` gives the count, mean and maximum of reported relative economic gaps as fractions (0.01 means 1%). It includes feasible plans returned at the time limit. Feasible plans without a finite nonnegative gap count as `unavailable`. Failed solves and steps without a solve are excluded. The mean and maximum are null when no gap is available. To combine sites, weight their means by `count`.
 
 For controllers using the reservation model, inspect each site's `controller_interventions`. A fallback with `verified: true` used a complete command checked against the site's constraints. A fallback with `verified: false` issued idle commands because the controller could not certify a feasible action. The service and meter records show what happened after dispatch.
 

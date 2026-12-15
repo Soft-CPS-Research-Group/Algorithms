@@ -6,7 +6,7 @@ import math
 from collections import Counter
 from collections.abc import Callable
 from copy import copy
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -60,6 +60,24 @@ EntityIndices = dict[str, tuple[dict[str, int], dict[str, int]]]
 RunningCycles = dict[str, tuple[int, DeferrableCycle]]
 
 
+@dataclass
+class _MipGapSummary:
+    """Relative economic gaps for feasible plans, including time-limited incumbents."""
+
+    count: int = 0
+    unavailable: int = 0
+    mean: float | None = None
+    maximum: float | None = None
+
+    def add(self, gap: float | None) -> None:
+        if gap is None or not math.isfinite(gap) or gap < 0:
+            self.unavailable += 1
+            return
+        self.count += 1
+        self.mean = gap if self.mean is None else self.mean + (gap - self.mean) / self.count
+        self.maximum = gap if self.maximum is None else max(self.maximum, gap)
+
+
 class SiteMPC(MILPPolicy):
     """Reuse the oracle's service-first objectives and CityLearn action conversion."""
 
@@ -81,6 +99,7 @@ class SiteMPC(MILPPolicy):
         self.operating_profiles = operating_profiles
         self.decision_counts: Counter[str] = Counter()
         self.failed_solves = 0
+        self.mip_gap = _MipGapSummary()
         super().__init__(
             {
                 **config,
@@ -226,6 +245,8 @@ class SiteMPC(MILPPolicy):
             self.decision_counts[status] += 1
             if row.get("failed") or (solver and not solver.get("has_solution")):
                 self.failed_solves += 1
+            elif solver:
+                self.mip_gap.add(solver.get("mip_gap"))
             return
         super()._record(
             {
@@ -1187,6 +1208,7 @@ class LocalMPC(BaseAgent):
             unit.live = None
             unit.decision_counts.clear()
             unit.failed_solves = 0
+            unit.mip_gap = _MipGapSummary()
             unit.on_episode_start(episode=episode, training=training)
 
     def on_episode_end(self, *, episode: int, training: bool) -> None:
@@ -1199,6 +1221,7 @@ class LocalMPC(BaseAgent):
                         name: {
                             "outcomes": dict(unit.decision_counts),
                             "failed_solves": unit.failed_solves,
+                            "mip_gap": asdict(unit.mip_gap),
                         }
                         for name, unit in self.sites.items()
                     },

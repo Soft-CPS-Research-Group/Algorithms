@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from algorithms.comparators.local_mpc import LocalMPC
+from algorithms.comparators.local_mpc import LocalMPC, SiteMPC
 from algorithms.comparators.mpc_windows import MPCWindows, prepare_inputs
 from algorithms.configuration.comparators import LocalMPCSettings
 from algorithms.forecasting.local_mpc_archive import prepare as issue_mpc
@@ -72,6 +72,51 @@ def policy(current, inputs, **settings):
             },
         }
     )
+
+
+def test_summary_retains_achieved_gaps_without_decision_files(tmp_path, datasets):
+    inputs = tmp_path / "startup.json"
+    inputs.write_text(json.dumps(prepare_inputs(*datasets)))
+    agent = policy(datasets[0], inputs, decision_log="summary")
+    unit = SiteMPC(
+        agent.config, "A", agent.settings, agent._site_forecast, agent.forecast, agent.boundary
+    )
+    agent.sites["A"] = unit
+    logs = tmp_path / "logs"
+    agent.prepare_training(logs)
+    agent.on_episode_start(episode=0, training=False)
+    for status, value in [
+        ("optimal", 0.0),
+        ("within_tolerance", 0.005),
+        ("limit_reached", 0.04),
+        ("optimal", None),
+        ("limit_reached", float("inf")),
+    ]:
+        unit._record({"solver": {"status": status, "has_solution": True, "mip_gap": value}})
+    unit._record({"solver": {"status": "infeasible", "has_solution": False, "mip_gap": 0.0}})
+    unit._record({"reason": "no active controls"})
+    agent.on_episode_end(episode=0, training=False)
+
+    summary = logs / "mpc-decision-summary.json"
+    assert list(logs.iterdir()) == [summary]
+    site = json.loads(summary.read_text())["sites"]["A"]
+    assert site["failed_solves"] == 1
+    assert sum(site["outcomes"].values()) == 7
+    assert site["mip_gap"] == {
+        "count": 3,
+        "unavailable": 2,
+        "mean": pytest.approx(0.015),
+        "maximum": 0.04,
+    }
+
+    agent.on_episode_start(episode=1, training=False)
+    agent.on_episode_end(episode=1, training=False)
+    assert json.loads(summary.read_text())["sites"]["A"]["mip_gap"] == {
+        "count": 0,
+        "unavailable": 0,
+        "mean": None,
+        "maximum": None,
+    }
 
 
 @pytest.mark.parametrize("mode", ["issued", "perfect"])
