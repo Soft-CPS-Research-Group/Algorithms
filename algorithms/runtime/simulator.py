@@ -15,7 +15,21 @@ from algorithms.configuration.forecasts import forecast_requests, simulator_fore
 from algorithms.contracts import SimulatorStep
 from algorithms.registry import ENCODED_OBSERVATION_ALGORITHMS
 from algorithms.runtime.entity_forecasts import steps_for, with_published_prices
+from algorithms.runtime.forecast_publication import disturbed
 from algorithms.runtime.inputs import unique_object, validate_inputs
+
+
+def _market_calendar(env, schema):
+    settings = schema.get("derived_forecasts") or {}
+    return (
+        getattr(env, "seconds_per_time_step", None) == 900
+        and schema.get("seconds_per_time_step") == 900
+        and settings.get("price_source") == "publication_aware_day_ahead_market_input"
+        and settings.get("price_unpublished_fallback") == "daily_persistence"
+        and settings.get("price_publication_time_local")
+        and schema.get("timezone")
+        and (schema.get("start_date") or (schema.get("time_axis") or {}).get("calendar_file"))
+    )
 
 
 class SimulatorAdapter:
@@ -77,18 +91,17 @@ class SimulatorAdapter:
         forecast_config = meta.get("forecast_config") or {}
         schema = getattr(env, "schema", None)
         schema = schema if isinstance(schema, Mapping) else {}
-        tariff_config = schema.get("derived_forecasts") or {}
         forecasts = observations.get("forecasts")
+        received = (
+            forecasts is not None
+            and (meta.get("forecast_observations") or {}).get("disturbances_applied") is True
+        )
+        # A second market overlay could restore a disconnected site's prices.
         if (
-            (forecasts is None or "price_per_kwh" in forecasts)
-            and getattr(env, "seconds_per_time_step", None) == 900
-            and schema.get("seconds_per_time_step") == 900
+            not received
+            and (forecasts is None or "price_per_kwh" in forecasts)
             and forecast_config.get("price_source") == "publication_aware_day_ahead_market_input"
-            and tariff_config.get("price_source") == forecast_config["price_source"]
-            and tariff_config.get("price_unpublished_fallback") == "daily_persistence"
-            and tariff_config.get("price_publication_time_local")
-            and schema.get("timezone")
-            and (schema.get("start_date") or (schema.get("time_axis") or {}).get("calendar_file"))
+            and _market_calendar(env, schema)
         ):
             from algorithms.runtime.day_ahead_tariff import DayAheadTariff
 
@@ -106,7 +119,7 @@ class SimulatorAdapter:
                 steps = forecasts["price_per_kwh"].shape[1]
                 board = self._day_ahead_tariff.at(issue, sites, steps=steps)
                 observations = with_published_prices(observations, env.buildings, board)
-        disturbance = self._forecast_disturbances(env, meta)
+        disturbance = None if received else self._forecast_disturbances(env, meta)
         if disturbance is not None:
             meta = {**meta, "algorithms_forecast_disturbances": disturbance}
             observations = {**observations, "meta": meta}
@@ -598,6 +611,20 @@ def create_environment(config, simulation_data_dir, *, env_factory=None):
             raise RuntimeError("Entity forecasts require the matching Simulator checkout")
         for request in forecast_requests(pipeline).values():
             steps_for(request.hours, env.seconds_per_time_step)
+        schema = getattr(env, "schema", None) or {}
+        if (
+            "price_per_kwh" in forecasts["signals"]
+            and isinstance(schema, Mapping)
+            and disturbed(schema)
+            and _market_calendar(env, schema)
+        ):
+            from algorithms.runtime.day_ahead_tariff import DayAheadTariff
+
+            # Only the release clock crosses the boundary. The simulator reads
+            # its own prices and applies reception faults after publication.
+            env.set_forecast_price_release_steps(
+                DayAheadTariff(schema, env.root_directory).releases
+            )
     except Exception:
         env.close()
         raise

@@ -20,6 +20,32 @@ TEMPLATES = Path(__file__).parents[1] / "configs/templates"
 RECIPES = sorted(TEMPLATES.glob("comparators/*.yaml")) + sorted(TEMPLATES.glob("rl/ti_marl*.yaml"))
 
 
+@pytest.mark.parametrize("seconds", [900, 300])
+def test_received_gaps_cannot_be_filled_from_a_clean_scalar(tmp_path, seconds):
+    from algorithms.ti_marl.runtime.forecasts import MISSING
+
+    sites = ("Building_1",)
+    _, base = compile_snapshot(tmp_path, buildings=sites)
+    payload = with_series(entity_payload(sites), sites, hours=2)
+    payload["meta"]["seconds_per_time_step"] = seconds
+    payload["meta"]["forecast_observations"].update(
+        hours=8 * seconds / 3600,
+        disturbances_applied=True,
+    )
+    signal = payload["forecasts"]
+    signal["valid"]["price_per_kwh"][0, 900 // seconds : 1800 // seconds] = 0
+    rows = entity_deliveries(payload, sites, 0, seconds)
+    curve = ForecastInputs(seconds).snapshot(base, {}, 0, entity_windows=rows).outlooks[0]
+    assert curve.quality[0][1] == curve.policy_quality[0][1] == MISSING
+    assert curve.values[0][1] == curve.policy_values[0][1] == 0
+    assert curve.quality[1][1] != MISSING
+    assert curve.quality[0][0] != MISSING
+    assert (
+        curve.values[0][8:]
+        == ForecastInputs(seconds).snapshot(base, {}, 0).outlooks[0].values[0][8:]
+    )
+
+
 @pytest.mark.parametrize("recipe", RECIPES, ids=lambda p: p.stem)
 def test_nominal_recipes_request_bounded_native_series(recipe):
     config = validate_config(yaml.safe_load(recipe.read_text())).to_dict()

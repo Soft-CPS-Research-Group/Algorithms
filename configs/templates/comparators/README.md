@@ -4,7 +4,7 @@ The recipes use the common Algorithms job and the SoftCPS entity interface. Each
 
 The nominal recipes request price, non-shiftable demand and solar generation in `observation["forecasts"]`. The current step is the first of 96 quarter-hour slots. The typed comparators and TI-MARL share the same validity masks, tariff publication rules and observation permissions. BAU and the weekly and annual MILP references use this window for independent action auditing only. BAU keeps its original rules and each MILP retains its full planning horizon.
 
-For confirmation or disturbances, remove `forecast_observations` from the stage and supply the received Predictor archive to the policy and audit as required by the protocol. Earlier archive-based configurations also work without the stage setting.
+For Smart and Community validation under known faults, keep the causal window. SoftCPS 3.2.1 applies the relevant faults before delivery, so no additional Predictor files are needed. For confirmation, remove `forecast_observations` from the stage and supply the received Predictor archive to the policy and audit as required by the protocol. Earlier archive-based configurations also work without the stage setting.
 
 For a nominal evaluation with a comparator that uses the shared typed view, `issued_forecasts_path` can name a `*.nominal-forecasts.json` preparation file in the registered dataset root. It contains `version: algorithms.nominal-forecast-preparation.v1`, the inclusive `first_step` and `last_step`, and the `archive_sha256` of the original JSONL. Include the dataset `schema.json`, `forecast-history/schema.json` and its warm-up meter and price files, and `forecast-calibration.json`. The worker writes the forecasts in its temporary storage and checks the expected hash before starting evaluation. Disturbed confirmation still uses the publisher's received archive.
 
@@ -54,7 +54,7 @@ The Local MPC templates also set `decision_log: summary` in the controller hyper
 
 For controllers using the reservation model, inspect each site's `controller_interventions`. A fallback with `verified: true` used a complete command checked against the site's constraints. A fallback with `verified: false` issued idle commands because the controller could not certify a feasible action. The service and meter records show what happened after dispatch.
 
-The standard and Union builds use SoftCPS 3.2.0 and validate the bundled recipes and their stage implementations. The legacy Jetson image uses an older simulator. Mount the dataset and any preparation archives, calibration files or learned weights named by the recipe. Preparation writes `gnn-dt-trajectories.jsonl` or `paspo-bau-domains.json` in the job's `offline_training/` directory. Add `--set outputs.model_artifacts=bundle` when the worker only returns declared artifacts, then mount the archive in the subsequent job.
+The standard and Union builds use SoftCPS 3.2.1 and validate the bundled recipes and their stage implementations. The legacy Jetson image uses an older simulator. Mount the dataset and any preparation archives, calibration files or learned weights named by the recipe. Preparation writes `gnn-dt-trajectories.jsonl` or `paspo-bau-domains.json` in the job's `offline_training/` directory. Add `--set outputs.model_artifacts=bundle` when the worker only returns declared artifacts, then mount the archive in the subsequent job.
 
 ## LocalMPC on the simulator grid
 
