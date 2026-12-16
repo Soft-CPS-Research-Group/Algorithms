@@ -90,8 +90,8 @@ def validate_episode(manifest, window_steps, kpis_path):
     # identical simulator and physics versions within each comparison.
     version = manifest["simulator_version"]
     if (
-        version not in ("3.0.2", "3.2.0")
-        or (version == "3.2.0" and manifest.get("physics_version") != 2)
+        version not in ("3.0.2", "3.2.0", "3.2.1")
+        or (version in ("3.2.0", "3.2.1") and manifest.get("physics_version") != 2)
         or manifest["completed_intervals"] != window_steps
         or manifest["seconds_per_time_step"] != 900
         or manifest["episode_start_time_step"] != 0

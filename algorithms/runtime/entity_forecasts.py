@@ -129,6 +129,7 @@ def entity_deliveries(payload, names, now, step_seconds, *, method="daily_persis
         }
         for site in names
     }
+    gaps = set()
     for signal in desc["signals"]:
         key = "price_eur_per_kwh" if signal == "price_per_kwh" else signal
         values = np.asarray(series[signal])
@@ -145,9 +146,48 @@ def entity_deliveries(payload, names, now, step_seconds, *, method="daily_persis
                 raise ValueError("Invalid published price mask")
         for i, site in enumerate(names):
             row = values[i].tolist()
-            for j in np.flatnonzero(~valid[i]):
+            missing = np.flatnonzero(~valid[i])
+            if missing.size and desc.get("disturbances_applied") is True:
+                gaps.add(site)
+            for j in missing:
                 row[j] = None
             records[site][key] = row
             if signal == "price_per_kwh":
                 records[site]["published_price"] = (valid[i] & published[i]).tolist()
+    for site in gaps:
+        records[site] = _received_with_gaps(records[site], now)
     return records
+
+
+def _received_with_gaps(row, now):
+    """Prevent scalar fallback from filling an explicitly unavailable delivery."""
+    from algorithms.ti_marl.runtime.issued_forecasts import (
+        BLOCK_SECONDS,
+        CHANNELS,
+        HORIZON,
+        JoinedForecast,
+        project_single,
+    )
+
+    projected = project_single(row, now)
+    size = HORIZON + int(now % BLOCK_SECONDS != 0)
+    targets = (now // BLOCK_SECONDS + np.arange(size)) * BLOCK_SECONDS
+    targets[0] = now
+    indices = ((targets - now) // row["interval_seconds"]).astype(int)
+    if not isinstance(projected, JoinedForecast):
+        # Aligned intervals normally take the fast path without a coverage mask.
+        values = []
+        for key in CHANNELS:
+            samples = row.get(key, ())
+            values.append([samples[i] if i < len(samples) else None for i in indices])
+        flags = row.get("published_price", ())
+        published = [i < len(flags) and flags[i] for i in indices]
+        sources = np.array([[int(v is not None) for v in curve] for curve in values])
+        projected = JoinedForecast(row, targets, values, published, [row], sources)
+    if projected.partial is None:
+        projected.partial = np.zeros((len(CHANNELS), size), dtype=bool)
+    for channel, key in enumerate(CHANNELS):
+        # Leave unrequested signals and slots beyond the subscription alone.
+        covered = indices < len(row.get(key, ()))
+        projected.partial[channel] |= covered & (projected.source_ids[channel] == 0)
+    return projected

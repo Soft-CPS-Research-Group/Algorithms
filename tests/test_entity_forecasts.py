@@ -232,4 +232,15 @@ def test_adapter_limits_market_reads_to_subscribed_window_and_preserves_legacy_b
     assert "algorithms_day_ahead_tariff" not in selected["meta"]
     legacy = adapter._with_decision_evidence({"meta": meta})
     assert "algorithms_day_ahead_tariff" in legacy["meta"]
+
+    def no_replay(*args):
+        pytest.fail("A received forecast must not be perturbed a second time")
+
+    adapter._forecast_disturbances = no_replay
+    received = {
+        "meta": {**meta, "forecast_observations": {"disturbances_applied": True}},
+        "forecasts": {"price_per_kwh": data, "valid": {"price_per_kwh": data}},
+    }
+    result = adapter._with_decision_evidence(received)
+    assert not result["forecasts"]["valid"]["price_per_kwh"].any()
     assert widths == [8, 96]

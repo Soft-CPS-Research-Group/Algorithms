@@ -17,7 +17,7 @@ escape hatch for unknown top-level keys.
 ## Forecast series per agent
 
 With `simulator.interface: entity`, put `forecast_observations` on a pipeline stage.
-SoftCPS REC Simulator 3.2.0 exposes these arrays in the entity observation
+SoftCPS REC Simulator 3.2.1 exposes these arrays in the entity observation
 returned by `reset` and `step`.
 
 ```yaml
@@ -57,8 +57,12 @@ the series only in their action audit.
 
 The default method is `daily_persistence`. Use `method: actual_future` only for
 perfect demand and solar benchmarks. Both methods respect tariff publication.
-All requests in one simulation must share a method. Confirmation runs and
-disturbed scenarios require their received forecasts.
+All requests in one simulation must share a method. During development with
+known faults, the simulator applies disturbances to the causal window. The
+adapter provides the publication calendar before reset and respects received
+values and availability masks. Confirmation still requires the received
+Predictor archive. Hidden faults and perfect forecasts under disturbances
+are outside the entity window contract.
 
 ## Resolution and nulls
 

@@ -51,12 +51,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      - name: Checkout Simulator 3.2.0 benchmark data
+      - name: Checkout Simulator 3.2.1 benchmark data
         uses: actions/checkout@v4
         with:
           repository: Soft-CPS-Research-Group/Simulator
-          # Exact source commit for the softcpsrecsimulator-v3.2.0 release.
-          ref: 892fa726dc9fe51cdbc864ba0ab50397aa83927c
+          # Exact source commit for the softcpsrecsimulator-v3.2.1 release.
+          ref: ad54e914991f1241757c1a60713cfd4f5feb813b
           path: .ci/Simulator
           # Source attestation plus the exact fixtures exercised by this suite.
           sparse-checkout: |
