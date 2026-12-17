@@ -622,9 +622,14 @@ def create_environment(config, simulation_data_dir, *, env_factory=None):
 
             # Only the release clock crosses the boundary. The simulator reads
             # its own prices and applies reception faults after publication.
-            env.set_forecast_price_release_steps(
-                DayAheadTariff(schema, env.root_directory).releases
-            )
+            releases = DayAheadTariff(schema, env.root_directory).releases
+            if schema.get("terminal_observation_padding"):
+                end = env.episode_tracker.simulation_end_time_step
+                if end == len(releases):
+                    # The simulator repeats the last price for the terminal state.
+                    # Never publish that synthetic row as a future delivery.
+                    releases = np.append(releases, end)
+            env.set_forecast_price_release_steps(releases)
     except Exception:
         env.close()
         raise
