@@ -180,6 +180,52 @@ def test_short_tariff_uses_only_published_deliveries():
     assert not data.any()
 
 
+@pytest.mark.parametrize("padding, end, rows", [(True, 8, 9), (True, 7, 8), (False, 7, 8)])
+def test_received_tariff_only_extends_for_a_synthetic_terminal_row(tmp_path, padding, end, rows):
+    from citylearn.forecast import forecast_window
+
+    config = recipe()
+    config["pipeline"][0]["forecast_observations"] = PRICE
+    (tmp_path / "prices.csv").write_text("electricity_pricing\n" + "0.1\n" * 8)
+    clocks = []
+
+    def factory(**kwargs):
+        return SimpleNamespace(
+            root_directory=tmp_path,
+            seconds_per_time_step=900,
+            episode_tracker=SimpleNamespace(simulation_end_time_step=end),
+            entity_specs={"forecasts": {}},
+            set_forecast_price_release_steps=clocks.append,
+            schema={
+                "buildings": {"A": {"pricing": "prices.csv"}},
+                "terminal_observation_padding": padding,
+                "robustness": {"enabled": True},
+                "seconds_per_time_step": 900,
+                "timezone": "Europe/Lisbon",
+                "start_date": "2025-01-01",
+                "derived_forecasts": {
+                    "price_source": "publication_aware_day_ahead_market_input",
+                    "price_unpublished_fallback": "daily_persistence",
+                    "price_publication_time_local": "13:00",
+                },
+            },
+        )
+
+    create_environment(validate_config(config).to_dict(), tmp_path, env_factory=factory)
+    (clock,) = clocks
+    np.testing.assert_array_equal(clock[:8], np.full(8, -44))
+    window = forecast_window(
+        issue_step=6,
+        steps=3,
+        seconds_per_time_step=900,
+        non_shiftable_kwh=np.zeros(rows),
+        solar_kwh=np.zeros(rows),
+        price_per_kwh=np.full(rows, 0.1),
+        price_release_steps=clock,
+    )
+    np.testing.assert_array_equal(window.published_price, [True, True, False])
+
+
 def test_adapter_limits_market_reads_to_subscribed_window_and_preserves_legacy_board():
     from algorithms.runtime.day_ahead_tariff import market_curve
     from algorithms.runtime.simulator import SimulatorAdapter
