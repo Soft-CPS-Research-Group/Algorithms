@@ -9,6 +9,7 @@ from algorithms.comparators.rule_inputs import RuleInputs
 from algorithms.configuration.comparators import ConstructorPriceSettings
 from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
 from algorithms.ti_marl.contracts.profile_registry import ACTION_PROFILES
+from algorithms.ti_marl.runtime.forecasts import load_native_calibration
 from algorithms.ti_marl.runtime.reservation_solver import ReservationUnavailable
 
 MODES = {
@@ -122,6 +123,7 @@ class ConstructorPriceRule(ComparatorInterface):
     def __init__(self, config):
         settings = ConstructorPriceSettings.model_validate(config["algorithm"]["hyperparameters"])
         super().__init__(config, settings)
+        self._algorithm_config = config["algorithm"]
         self.rule = RBCSmartLocalPolicy(
             {
                 **config,
@@ -138,6 +140,24 @@ class ConstructorPriceRule(ComparatorInterface):
     def attach_environment(self, **kwargs):
         super().attach_environment(**kwargs)
         self.rule_inputs.attach(**kwargs)
+
+    def evaluation_policy_state(self):
+        """Identify the rule and its effective calibration across paired episodes."""
+        # Each scenario needs its own schema-bound file even when the controller
+        # receives exactly the same margins and startup readings. The input
+        # manifest retains the file digest and verifies the schema separately.
+        if self._attachment is None:
+            margins, startup = load_native_calibration(
+                self.settings.native_forecast_calibration_path
+            )
+        else:
+            margins, startup = self.native_margins, self.startup_demand
+        if margins is None:
+            return self._algorithm_config, {}
+        parameters = dict(self._algorithm_config["hyperparameters"])
+        parameters.pop("native_forecast_calibration_path", None)
+        parameters["native_calibration"] = {"margins_kw": margins, "startup_demand": startup}
+        return {**self._algorithm_config, "hyperparameters": parameters}, {}
 
     def on_episode_start(self, *, episode, training):
         if training:

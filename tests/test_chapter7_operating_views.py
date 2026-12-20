@@ -42,6 +42,60 @@ from tests.ti_marl_fixtures import (
 )
 
 
+def test_constructor_identity_uses_calibration_values_across_scenarios(tmp_path):
+    from algorithms.registry import build_execution_unit
+    from algorithms.runtime.evaluation import policy_digest
+    from algorithms.ti_marl.runtime.forecasts import load_native_calibration
+
+    interfaces = write_typed_interfaces(tmp_path / "interfaces", ("home",))
+    bindings = tmp_path / "bindings.yaml"
+    bindings.write_text("{}")
+
+    def identity(name, margin=2.0, demand=1.0, threshold=0.6):
+        path = tmp_path / f"{name}.json"
+        calibration = {
+            "schema_sha256": hashlib.sha256(name.encode()).hexdigest(),
+            "start_step": 96,
+            "margins_kw": {"home": [margin, 0.0]},
+            "startup_demand": {
+                "step_window": [0, 96],
+                "seconds_per_step": 900,
+                "unit": "kW",
+                "sites": {"home": [demand] * 96},
+            },
+        }
+        path.write_text(json.dumps(calibration))
+        stage = {
+            "algorithm": "ConstructorPriceRule",
+            "hyperparameters": {
+                "typed_interfaces_dir": str(interfaces),
+                "simulator_bindings_path": str(bindings),
+                "native_forecast_calibration_path": str(path),
+                "local_rule": {
+                    "thesis_thresholds": {
+                        "pv_surplus": 0.025,
+                        "local_import": threshold,
+                        "low_headroom": 0.2,
+                    }
+                },
+            },
+        }
+        unit = build_execution_unit({"pipeline": [stage]})
+        before = policy_digest(unit)
+        # After attachment the episode uses the values already in memory.
+        unit.native_margins, unit.startup_demand = load_native_calibration(path)
+        unit._attachment = {}
+        path.unlink()
+        assert policy_digest(unit) == before
+        return before
+
+    normal = identity("normal")
+    assert normal == identity("disturbed")
+    assert normal != identity("normal", margin=3.0)
+    assert normal != identity("normal", demand=0.5)
+    assert normal != identity("normal", threshold=0.7)
+
+
 def test_hybrid_forecasts_expose_only_values_admitted_to_the_policy():
     curve = NS(
         values=np.full((3, 96), 40.0), quality=np.ones((3, 96)),
