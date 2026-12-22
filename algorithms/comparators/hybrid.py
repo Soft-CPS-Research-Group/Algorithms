@@ -70,9 +70,8 @@ class HybridComparator(ComparatorInterface):
         self.padded = self.family == "PaddedMAPPO"
         self.off_policy = self.family in {"ThesisMADDPG", "ThesisMATD3"}
         self.warmup = self.off_policy and settings.warmup_steps > 0
-        self.changed_inventory = (
-            self.off_policy and config["simulator"]["topology_mode"] == "dynamic"
-        )
+        fixed = self.off_policy or self.family == "ThesisMAPPO"
+        self.changed_inventory = fixed and config["simulator"]["topology_mode"] == "dynamic"
         self.seed = config["training"]["seed"]
         self.layout = (
             PaddedInventory(settings, self.compiler.interface_registry) if self.padded else None
@@ -106,6 +105,12 @@ class HybridComparator(ComparatorInterface):
         ).transition_info
 
     def prepare_training(self, output_dir, context=None):
+        tracking = (context or {}).get("config", {}).get("tracking", {})
+        if tracking.get("action_audit_step_export", "full") in {"summary", "corrections"}:
+            # The shared audit owns compact evidence. Do not duplicate every
+            # controller proposal, execution and fallback in the offline folder.
+            self.action_log = None
+            return
         self.action_log = Path(output_dir) / "chapter7-actions.jsonl"
         self.action_log.parent.mkdir(parents=True, exist_ok=True)
 
@@ -593,8 +598,12 @@ class PaddedMAPPO(HybridComparator):
     handles_cross_topology_transitions = True
 
 
-class FixedOffPolicyComparator(HybridComparator):
+class FixedInventoryComparator(HybridComparator):
     """Keep the trained actors in place during frozen reconfiguration panels."""
 
     supports_dynamic_topology = True
     handles_cross_topology_transitions = True
+
+
+# Keep the loader path used by earlier MADDPG and MATD3 configurations.
+FixedOffPolicyComparator = FixedInventoryComparator

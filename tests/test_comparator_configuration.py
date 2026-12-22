@@ -82,7 +82,7 @@ def test_evaluation_cannot_run_preparation(name):
     validate_config(config)
 
 
-@pytest.mark.parametrize("name", ["maddpg", "matd3"])
+@pytest.mark.parametrize("name", ["maddpg", "matd3", "mappo"])
 def test_changed_inventory_panel_requires_a_fixed_trained_policy(name):
     config = recipe(name)
     config["simulator"]["topology_mode"] = "dynamic"
@@ -90,6 +90,8 @@ def test_changed_inventory_panel_requires_a_fixed_trained_policy(name):
         validate_config(config)
     config["job"]["profile"] = "evaluate"
     config["training"]["episodes"] = 0
+    with pytest.raises(ValueError):
+        validate_config(config)
     config["checkpointing"] = {"resume_training": True, "checkpoint_local_path": "weights.pth"}
     validate_config(config)
 
