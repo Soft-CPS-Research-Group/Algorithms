@@ -7,6 +7,7 @@ from pathlib import Path
 from time import perf_counter
 
 from algorithms.runtime.atomic import atomic_json
+from algorithms.runtime.command_coverage import record_commands
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
 from algorithms.ti_marl.runtime.reservation_solver import (
     ReservationInfeasible,
@@ -203,6 +204,89 @@ def _requested_measurement(building, devices, limits, seconds):
         for phase, power_kw in ops._split_power_by_connection(power, device["phase"]).items():
             phases[phase] += power_kw
     return _electrical_measurement(total, phases, limits, seconds)
+
+
+def _post_device_request(building, devices, actions, limits, seconds):
+    """Preview the allocator input without advancing appliance schedules or battery state."""
+    from citylearn.internal.electrical_limits import electrical_service_violation_kw
+
+    ops = building._ops_service
+    if not limits or building.power_outage:
+        return None
+    # SoftCPS includes a newly started appliance in the base. Its preview can
+    # advance the cycle ledger, so reuse the read-only start sample from the audit.
+    total, _ = ops._estimate_non_controllable_base_power()
+    total += math.fsum(
+        d["electrical_request_kw"] for d in devices.values() if d["feature"] == "start"
+    )
+    phases = ops._split_unassigned_power(total)
+    for slot, device in devices.items():
+        feature = device["feature"]
+        power = device["electrical_request_kw"]
+        if feature == "start":
+            continue
+        if feature == "electric_vehicle_storage":
+            charger = building._charger_lookup[device["owner"].split("/", 1)[1]]
+            power = ops._feasible_charger_power_kw(charger, actions[slot], power)
+        elif feature == "electrical_storage":
+            power = ops._feasible_storage_power_kw(power)
+        else:
+            return None
+        if abs(power) <= 1e-9:
+            continue
+        total += power
+        for phase, part in ops._split_power_by_connection(power, device["phase"]).items():
+            phases[phase] += part
+    # First reconcile the unsuppressed peak with the simulator, then apply
+    # the protocol's tolerance separately to each import and export limit.
+    raw = electrical_service_violation_kw(
+        total, phases, limits.get("total", {}), limits.get("per_phase", {}), tuple(phases)
+    )
+    filtered = _electrical_measurement(total, phases, limits, seconds)["exceedance_kwh"]
+    if filtered is None or not math.isfinite(raw):
+        return None
+    return {"raw_kw": raw, "filtered_kwh": filtered}
+
+
+def _verified_post_device_kwh(building, step, preview):
+    """Use only the current allocation, before site projection and settlement."""
+    native = getattr(building, "_electrical_service_allocation", None)
+    if native is None or native[0] != step:
+        return None
+    raw = _finite(native[1])
+    if raw is None or raw < 0:
+        return None
+    # All excesses are nonnegative. When their maximum is within tolerance
+    # each individual excess is too, even if a preview was unavailable.
+    if raw <= TOLERANCE_KW:
+        return 0.0
+    if preview is None or not math.isclose(preview["raw_kw"], raw, rel_tol=1e-9, abs_tol=1e-9):
+        return None
+    return preview["filtered_kwh"]
+
+
+def _record_import_limit(rows, site, step, limits, controller_snapshot):
+    """Keep the first change per site and what was visible before its dispatch."""
+    actual = _finite((limits.get("total") or {}).get("import_kw"))
+    if actual is None:
+        return
+    if site not in rows:
+        rows[site] = {"initial_kw": actual, "last_kw": actual, "changes": 0}
+        return
+    row = rows[site]
+    if math.isclose(actual, row["last_kw"], abs_tol=TOLERANCE_KW):
+        return
+    row["changes"] += 1
+    row["last_kw"] = actual
+    if row["changes"] == 1:
+        declarations = getattr(controller_snapshot, "electrical_declarations", None) or {}
+        declaration = declarations.get(site, {}).get("grid_import") or {}
+        observed = (
+            _finite(declaration.get("max"))
+            if getattr(controller_snapshot, "time_step", None) == step
+            else None
+        )
+        row["first_change"] = {"step": step, "actual_kw": actual, "controller_kw": observed}
 
 
 def _service_limits_at(building):
@@ -403,6 +487,16 @@ class RequestedActionAudit:
         )
         self.folder.mkdir(parents=True, exist_ok=True)
         self.path = self.folder / f"{stream}-{episode}.jsonl"
+        self.import_limits = defaultdict(dict)
+        self.command_rows = (
+            defaultdict(dict)
+            if deterministic
+            and controller.config.get("tracking", {}).get("action_audit_first_commands", False)
+            else None
+        )
+        self.post_device = controller.config.get("tracking", {}).get(
+            "action_audit_post_device", False
+        )
         self.step_export = controller.config.get("tracking", {}).get(
             "action_audit_step_export", "full"
         )
@@ -527,6 +621,21 @@ class RequestedActionAudit:
             self.live[site] = capture_applied_meter(building)
             _, _, limits, _ = self.live[site]
             checked = self._site(site, building, actions, limits)
+            if self.post_device:
+                _record_import_limit(
+                    self.import_limits[period],
+                    site,
+                    step,
+                    limits,
+                    getattr(controller.model, "snapshot", None),
+                )
+            if self.post_device and "devices" in checked:
+                try:
+                    checked["post_device_request"] = _post_device_request(
+                        building, checked["devices"], actions, limits, self.seconds
+                    )
+                except ReservationUnavailable as exc:
+                    checked["post_device_reason"] = str(exc)
             declaration = (getattr(self.view.snapshot, "electrical_declarations", None) or {}).get(
                 site, {}
             )
@@ -549,6 +658,19 @@ class RequestedActionAudit:
                 if proposed is None
                 else _action_change(building, groups, proposed, before_clip, self.seconds / 3600)
             )
+            if self.command_rows is not None:
+                # The two direct RBCs have no BAU substitution. The inventory
+                # controllers explicitly mark entire sites and individual groups.
+                bindings_known = not self.independent or {"outside", "uncovered"} <= frame.keys()
+                for group in groups:
+                    if getattr(group, "retired_pending_service", False):
+                        continue
+                    target = group.adapter_target_entity_id or group.module_id
+                    slot = CityLearnTypedActionCodec._flat_action_name(group.group_type, target)
+                    device = checked.get("devices", {}).get(slot)
+                    if device is not None and bindings_known:
+                        fallback = site in frame.get("outside", ()) or group.group_id in uncovered
+                        device["command_source"] = "bau" if fallback else "policy"
             incomplete = site in frame.get("outside", ()) or any(
                 g.group_id in uncovered for g in groups
             )
@@ -619,6 +741,27 @@ class RequestedActionAudit:
             check["applied_exceedance_kwh"] = (
                 None if check.get("contract_rating_issue") else applied["exceedance_kwh"]
             )
+            if self.command_rows is not None:
+                if "devices" not in check and check["requested"]:
+                    counts["unbound_command_site_steps"] += 1
+                record_commands(
+                    self.command_rows[record["period"]],
+                    record["step"],
+                    site,
+                    check,
+                    entries.get(site, {}),
+                )
+            if self.post_device:
+                amount = (
+                    None
+                    if check.get("contract_rating_issue")
+                    else _verified_post_device_kwh(building, step, check.get("post_device_request"))
+                )
+                check["post_device_pre_site_excess_kwh"] = amount
+                if amount is None:
+                    counts["unknown_post_device"] += 1
+                else:
+                    counts["observed_post_device_kwh"] += amount
             check["correction"] = _corrections(
                 check, entries.get(site), building, step, self.seconds
             )
@@ -691,6 +834,16 @@ class RequestedActionAudit:
                     observed = counts[f"observed_{kind}_{unit}"]
                     result["observed_" + key] = observed
                     result[key] = None if counts["unknown_" + kind] else observed
+            if self.post_device:
+                result["import_limit_changes"] = {
+                    site: row for site, row in self.import_limits[period].items() if row["changes"]
+                }
+                result["post_device_pre_site_excess_kwh"] = (
+                    None if counts["unknown_post_device"] else counts["observed_post_device_kwh"]
+                )
+            if self.command_rows is not None:
+                rows = self.command_rows[period]
+                result["first_commands"] = [rows[key] for key in sorted(rows)]
             periods[period] = result
         atomic_json(
             self.path.with_suffix(".summary.json"),

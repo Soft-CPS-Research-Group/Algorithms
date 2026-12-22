@@ -224,6 +224,23 @@ class ProjectConfig(BaseModel):
                 raise ValueError(
                     "Multiple simulators currently support MADDPG without an external teacher or base policy"
                 )
+        if self.tracking.action_audit_first_commands and (
+            self.tracking.action_audit is None
+            or self.pipeline[0].algorithm
+            not in {
+                "ThesisLocalRBC",
+                "ThesisCommunityRBC",
+                "ThesisMADDPG",
+                "ThesisMATD3",
+                "ThesisMAPPO",
+                "PaddedMAPPO",
+            }
+        ):
+            raise ValueError(
+                "First commands require tracking.action_audit and a controller with known BAU bindings"
+            )
+        if self.tracking.action_audit_post_device and self.tracking.action_audit is None:
+            raise ValueError("tracking.action_audit_post_device requires tracking.action_audit")
         if self.tracking.action_audit is not None and (
             self.simulator.interface != "entity"
             or self.simulator.central_agent

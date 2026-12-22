@@ -69,6 +69,26 @@ Offline `prepare_training` runs once before environment attachment, within the
 job's output tree. The four offline agents share validated trainer settings with
 their research CLIs. Frozen/evaluation jobs must not request offline optimization.
 
+## Compact comparator measurements
+
+With `tracking.action_audit` configured, use `tracking.action_audit_step_export: summary` for
+a single summary per episode. Both options below default to false.
+
+- `tracking.action_audit_post_device` records `post_device_pre_site_excess_kwh` after
+  equipment feasibility limits and before site and phase allocation. It checks the raw
+  excess against the same simulator step and suppresses each excess at or below
+  0.00001 kW. An unavailable or inconsistent measurement leaves the period total null.
+  `requested_exceedance_kwh` retains the controller intent used by the existing reward.
+  `import_limit_changes` records the first change per site and the limit in the
+  controller snapshot at that decision, if available.
+- `tracking.action_audit_first_commands` records one row per site, equipment owner and
+  action during evaluation of the direct thesis RBCs and fixed or padded inventory
+  policies. It matches requests to the simulator execution ledger. An explicit idle
+  command counts as an output. The first nonzero command and BAU fallback are tracked
+  separately. Check the first and last steps and interval counts against each unit's
+  lifetime. Missing bindings, gaps or unverified intervals prevent a claim of full
+  coverage. An absent row alone cannot establish that the unit stayed under BAU.
+
 ## Training with several simulators
 
 Use `training.simulators: N` with the fixed-layout `MADDPG` stage. The default
