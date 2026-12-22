@@ -33,12 +33,14 @@ class UniformJointReplay:
 
 
 class OffPolicyLearner(nn.Module):
-    def __init__(self, family, input_size, slots, sites, settings):
+    def __init__(self, family, input_size, slots, sites, settings, *, actors_only=False):
         super().__init__()
         self.settings = settings
         self.slots = slots
         self.twin = family == "ThesisMATD3"
         self.actors = nn.ModuleList(mlp(input_size, settings.hidden_size, slots * 6) for _ in sites)
+        if actors_only:
+            return
         self.critics = nn.ModuleList(
             nn.ModuleList(
                 mlp(len(sites) * (input_size + slots * 4), settings.hidden_size, 1)

@@ -400,9 +400,9 @@ def validate_comparator_job(stage, project):
     ):
         raise ValueError("Confirmation requires a released Predictor archive")
     if (
-        isinstance(stage, (MADDPGStage, MATD3Stage))
+        stage.algorithm in {"ThesisMADDPG", "ThesisMATD3", "ThesisMAPPO"}
         and project.simulator.topology_mode == "dynamic"
-        and profile != "evaluate"
+        and (profile != "evaluate" or not project.checkpointing.resume_training)
     ):
         raise ValueError(
             "Changed-inventory panels require evaluation of a trained fixed-layout checkpoint"

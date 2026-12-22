@@ -58,6 +58,8 @@ class HybridComparator(ComparatorInterface):
     supports_dynamic_topology = False
     requires_deterministic_transition_observation = True
     requires_raw_observation_context = True
+    actors_only = False
+    _save_actors_only = False
 
     def __init__(self, config):
         stage = config["algorithm"]
@@ -70,9 +72,11 @@ class HybridComparator(ComparatorInterface):
         self.padded = self.family == "PaddedMAPPO"
         self.off_policy = self.family in {"ThesisMADDPG", "ThesisMATD3"}
         self.warmup = self.off_policy and settings.warmup_steps > 0
-        self.changed_inventory = (
-            self.off_policy and config["simulator"]["topology_mode"] == "dynamic"
+        fixed = self.off_policy or self.family == "ThesisMAPPO"
+        self._save_actors_only = (
+            fixed and (config.get("checkpointing") or {}).get("checkpoint_mode") == "inference"
         )
+        self.changed_inventory = fixed and config["simulator"]["topology_mode"] == "dynamic"
         self.seed = config["training"]["seed"]
         self.layout = (
             PaddedInventory(settings, self.compiler.interface_registry) if self.padded else None
@@ -106,6 +110,12 @@ class HybridComparator(ComparatorInterface):
         ).transition_info
 
     def prepare_training(self, output_dir, context=None):
+        tracking = (context or {}).get("config", {}).get("tracking", {})
+        if tracking.get("action_audit_step_export", "full") in {"summary", "corrections"}:
+            # The shared audit owns compact evidence. Do not duplicate every
+            # controller proposal, execution and fallback in the offline folder.
+            self.action_log = None
+            return
         self.action_log = Path(output_dir) / "chapter7-actions.jsonl"
         self.action_log.parent.mkdir(parents=True, exist_ok=True)
 
@@ -120,6 +130,8 @@ class HybridComparator(ComparatorInterface):
             self.fallback.attach_environment(**{**kwargs, "observation_names": raw_names})
 
     def on_episode_start(self, *, episode, training):
+        if training and self.actors_only:
+            raise ValueError("An actor-only checkpoint cannot resume training")
         super().on_episode_start(episode=episode, training=training)
         if self.fallback is not None:
             self.fallback.on_episode_start(episode=episode, training=training)
@@ -170,7 +182,7 @@ class HybridComparator(ComparatorInterface):
         sites = self.snapshot.agent_ids if self.padded else self.layout.sites
         if self.off_policy:
             self.network = self.learner = OffPolicyLearner(
-                self.family, inputs, slots, sites, self.settings
+                self.family, inputs, slots, sites, self.settings, actors_only=self.actors_only
             )
         else:
             self.network = OnPolicyNetwork(
@@ -180,8 +192,11 @@ class HybridComparator(ComparatorInterface):
                 len(sites),
                 self.settings,
                 layout=self.layout if self.padded else None,
+                actors_only=self.actors_only,
             )
-            self.learner = OnPolicyLearner(self.network, self.settings)
+            self.learner = (
+                None if self.actors_only else OnPolicyLearner(self.network, self.settings)
+            )
         if self.pending_restore is not None:
             state, self.pending_restore = self.pending_restore, None
             if getattr(self, "_serving_weights_only", False):
@@ -198,6 +213,7 @@ class HybridComparator(ComparatorInterface):
                 raise ValueError("Padded MAPPO equipment ceilings differ from the serving layout")
             self.layout = trained
         self._serving_weights_only = True
+        self.actors_only = state.get("checkpoint_mode") == "inference"
         self.pending_restore = state
 
     def _inputs(self, snapshot, selected, slots):
@@ -494,10 +510,10 @@ class HybridComparator(ComparatorInterface):
         folder = Path(output_dir)
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"chapter7-{step}.pth"
-        self._save(path)
+        self._save(path, actors_only=self._save_actors_only)
         return str(path)
 
-    def _save(self, path):
+    def _save(self, path, *, actors_only=False):
         state = {
             "chapter7_schema": "inventory-observed-topology-ppo-v4",
             "training_seed": self.checkpoint_training_seed,
@@ -506,6 +522,12 @@ class HybridComparator(ComparatorInterface):
             "layout": self.layout.signature,
             "model": self.network.state_dict(),
         }
+        if actors_only or self.actors_only:
+            # Use precisely the parameters that define the evaluation policy digest.
+            state["model"] = self.evaluation_policy_state()[1]
+            state["checkpoint_mode"] = "inference"
+            atomic_save(state, path)
+            return
         if self.family == "MAT":
             state["actor_architecture"] = "site_encoder_causal_decoder"
         if self.padded:
@@ -534,9 +556,13 @@ class HybridComparator(ComparatorInterface):
         ):
             raise ValueError("MAT requires a checkpoint trained with the encoder–decoder actor")
         self.network.load_state_dict(state["model"])
+        if self.actors_only:
+            self.network.requires_grad_(False).eval()
 
     def _restore(self, state):
         self._restore_model(state)
+        if self.actors_only:
+            return
         if self.off_policy:
             for kind in ("actor_optimizers", "critic_optimizers"):
                 for opt, value in zip(getattr(self.learner, kind), state[kind], strict=True):
@@ -556,6 +582,18 @@ class HybridComparator(ComparatorInterface):
             )
         if state.get("family") != self.family:
             raise ValueError("Chapter 7 checkpoint family differs from the job")
+        mode = state.get("checkpoint_mode", "full")
+        if mode not in {"full", "inference"}:
+            raise ValueError("Unknown Chapter 7 checkpoint mode")
+        if mode == "inference":
+            if not self.off_policy and self.family != "ThesisMAPPO":
+                raise ValueError("Actor-only checkpoints require a fixed inventory policy")
+            if self.training_episodes or self.training_episode:
+                raise ValueError("An actor-only checkpoint cannot resume training")
+        if self.actors_only != (mode == "inference"):
+            # Construct only the required modules, even when replacing a loaded policy.
+            self.network = self.learner = None
+            self.actors_only = mode == "inference"
         if (
             self.padded
             and state.get("critic_pooling", "legacy_site") != self.settings.critic_pooling
@@ -593,8 +631,12 @@ class PaddedMAPPO(HybridComparator):
     handles_cross_topology_transitions = True
 
 
-class FixedOffPolicyComparator(HybridComparator):
+class FixedInventoryComparator(HybridComparator):
     """Keep the trained actors in place during frozen reconfiguration panels."""
 
     supports_dynamic_topology = True
     handles_cross_topology_transitions = True
+
+
+# Keep the loader path used by earlier MADDPG and MATD3 configurations.
+FixedOffPolicyComparator = FixedInventoryComparator

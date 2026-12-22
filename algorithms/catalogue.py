@@ -962,10 +962,10 @@ for _rule in ("ThesisLocalRBC", "ThesisCommunityRBC"):
 
 # Chapter 7 learning adaptations coexist with the legacy experiment recipes.
 _learning_comparators: tuple[tuple[str, str, str, LearningKind, bool], ...] = (
-    ("ThesisMAPPO", "hybrid:HybridComparator", "MAPPOStage", "rollout", False),
+    ("ThesisMAPPO", "hybrid:FixedInventoryComparator", "MAPPOStage", "rollout", True),
     ("MAT", "hybrid:HybridComparator", "MATStage", "rollout", False),
-    ("ThesisMADDPG", "hybrid:FixedOffPolicyComparator", "MADDPGStage", "replay", True),
-    ("ThesisMATD3", "hybrid:FixedOffPolicyComparator", "MATD3Stage", "replay", True),
+    ("ThesisMADDPG", "hybrid:FixedInventoryComparator", "MADDPGStage", "replay", True),
+    ("ThesisMATD3", "hybrid:FixedInventoryComparator", "MATD3Stage", "replay", True),
     ("PaddedMAPPO", "hybrid:PaddedMAPPO", "PaddedStage", "rollout", True),
     ("MAPPOLagrangian", "lagrangian:MAPPOLagrangian", "LagrangianStage", "rollout", True),
     ("GNNDT", "gnn_dt:GNNDT", "GNNDTStage", "offline", True),
