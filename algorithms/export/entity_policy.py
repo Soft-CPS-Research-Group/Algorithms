@@ -13,7 +13,10 @@ from algorithms.export.support import ENTITY_POLICIES as SUPPORTED
 from algorithms.registry import agent_spec, import_symbol
 from algorithms.runtime.atomic import atomic_json
 from algorithms.ti_marl.runtime.issued_forecasts import (
-    DeliveryWindow, JoinedForecast, LiveForecasts, select_deliveries,
+    DeliveryWindow,
+    JoinedForecast,
+    LiveForecasts,
+    select_deliveries,
 )
 
 FORMAT = "algorithms_entity_policy"
@@ -127,6 +130,8 @@ def export_weights(unit, directory, native):
             "layout": unit.layout.signature,
             "model": unit.network.state_dict(),
         }
+        if getattr(unit, "actors_only", False):
+            state["checkpoint_mode"] = "inference"
         if unit.family == "MAT":
             state["actor_architecture"] = "site_encoder_causal_decoder"
     torch.save(state, directory / "serving.pth")

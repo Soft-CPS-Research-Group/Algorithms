@@ -135,6 +135,14 @@ With the final simulator, first verify the common BAU handover, an EV and a runn
 
 ## Select a Chapter 7 checkpoint
 
+For a fixed MAPPO, MADDPG or MATD3 run that will only be evaluated, set
+`outputs.model_artifacts` to `checkpoint`, `checkpointing.save_final` to
+`true` and `checkpointing.checkpoint_mode` to `inference`. The checkpoint
+keeps the actors, original inventory, acting settings and training seed.
+Use `job.profile: evaluate` with zero training episodes to reload it. The
+default `full` checkpoint retains training state for further optimisation.
+Setting `outputs.model_artifacts` to `none` disables the final checkpoint.
+
 For each MAPPO, MAT, MADDPG, MATD3, Padded MAPPO or MAPPO-Lagrangian checkpoint, run one frozen evaluation job per block. Use days 1–14 of February, May, August and November in 2023 and 2024 on the UTC dataset clock. For a first step `S`, set `simulator.simulation_start_time_step=S`, `simulator.simulation_end_time_step=S+1344` and `simulator.episode_time_steps=1345` (including the terminal observation). Use `job.profile=evaluate`, `training.episodes=0`, `checkpointing.resume_training=true` and `checkpointing.checkpoint_local_path` pointing to the weights file. Keep the scenario seed, inputs, settlement and action audit matched across candidates. Fixed policies use their original static inventory. Padded MAPPO and MAPPO-Lagrangian use the 24-site validation community. The six recipes require checkpoints trained with their current observation and update schemas.
 
 Run the selector separately for each algorithm and training seed. With the evaluation jobs for one seed under `runs/mappo-seed22/`, use

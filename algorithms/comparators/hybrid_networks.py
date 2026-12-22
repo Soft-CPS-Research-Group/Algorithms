@@ -155,7 +155,9 @@ def mixed_distribution(logits, params, mask, bounds, deterministic, given=None):
 class OnPolicyNetwork(nn.Module):
     """Independent local heads, or MAT's causal action decoder over sites."""
 
-    def __init__(self, family, inputs, slots, site_count, settings, *, layout=None):
+    def __init__(
+        self, family, inputs, slots, site_count, settings, *, layout=None, actors_only=False
+    ):
         super().__init__()
         self.family = family
         self.slots = slots
@@ -190,7 +192,8 @@ class OnPolicyNetwork(nn.Module):
             self.value = nn.Linear(width, 1)
         else:
             self.heads = nn.ModuleList(mlp(inputs, width, slots * 9) for _ in range(site_count))
-            self.value = mlp(inputs * site_count, width, site_count)
+            if not actors_only:
+                self.value = mlp(inputs * site_count, width, site_count)
 
     def values(self, rows):
         if self.family == "PaddedMAPPO":
