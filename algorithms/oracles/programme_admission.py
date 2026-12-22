@@ -14,7 +14,7 @@ def _net_energy_bounds(service, start, dt):
     if service.total_import_kw is not None:
         upper_kw = service.total_import_kw + tolerance_kw
     if service.available_grid_power_kw:
-        # The start preview checks the current service rating for its full profile.
+        # Admission uses the rating at the start, including for legacy previews.
         # Operating constraints separately use the rating in force at each delivery.
         upper_kw = min(upper_kw, service.available_grid_power_kw[start] + tolerance_kw)
     for phase, fraction in service.fractions(None).items():
@@ -29,13 +29,14 @@ def _net_energy_bounds(service, start, dt):
 
 
 def add_programme_admission_rows(problem, layout, upper_bounds, add_row, *, soften_reserve=False):
-    """A selected start must pass every preview interval without flexible EV/BESS power.
+    """Check admission without flexible EV/BESS power over the requested preview.
 
     Previously accepted profiles have already been written into the simulator's load
     history. For simultaneous starts SoftCPS visits appliances in active-action order.
     Bounds on earlier optional loads only activate when the candidate itself starts.
     """
     dt = problem.timestep_hours
+    current_only = problem.metadata.get("programme_start_check") == "current_step"
     carried = set(problem.metadata.get("carried_running_programmes", ()))
     services = {service.building_id: service for service in problem.electrical_services}
     inventory = problem.metadata.get("action_inventory", ())
@@ -71,6 +72,13 @@ def add_programme_admission_rows(problem, layout, upper_bounds, add_row, *, soft
         maximum = {}
         for start, rank, var, energy in sorted(options):
             if upper_bounds[var] == 0:
+                continue
+            if current_only and start != t:
+                # SoftCPS 3.2 checks admission at the start. Later loads still
+                # constrain the operating envelope and concurrent new starts.
+                if energy:
+                    prior[rank].append((var, energy))
+                    maximum[rank] = max(maximum.get(rank, 0.0), energy)
                 continue
             lo, hi = bounds[site, start]
             error = problem.future_passive_error_kw if t else 0.0

@@ -47,6 +47,11 @@ pipeline:
   count: 1
   hyperparameters:
     forecast: annual_site_service
+    # The legacy combined_shortfall run covers the restricted sites only.
+    # For Stage 4, set annual_objective to ev_deficit and supply both BAU fields.
+    # annual_objective: ev_deficit
+    # bau_handover_path: ./datasets/annual-origin/bau-handover.json
+    # bau_handover_sha256: <SHA-256 of the mounted handover>
     restricted_sites_file: events/restricted_limits.csv
     time_limit_seconds: 3600
     mip_relative_gap: 0.0

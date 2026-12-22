@@ -191,7 +191,47 @@ def canonical_profile_inputs(manifest, schema_path):
     return schema, sha_by_input
 
 
-def compare_annual_oracle(bau_results, oracle_results, schema_path):
+def annual_bounds(records, expected_sites):
+    """Keep mathematical bounds distinct from complete, measured replay evidence."""
+    if not expected_sites or {r["site"] for r in records} != expected_sites or len(records) != len(expected_sites):
+        raise ValueError("Missing or repeated annual site result")
+    objectives = {r.get("annual_objective", "combined_shortfall") for r in records}
+    if len(objectives) != 1 or not objectives <= {"combined_shortfall", "ev_deficit"}:
+        raise ValueError("Mixed or unknown annual objectives")
+
+    def complete_sum(key):
+        values = [r.get(key) for r in records]
+        if any(v is None for v in values):
+            return None
+        if not all(math.isfinite(v) and v >= -1e-6 for v in values):
+            raise ValueError(f"Invalid annual bound: {key}")
+        return math.fsum(max(0.0, v) for v in values)
+
+    infeasible = [r["site"] for r in records if r.get("service_phase_status") == "infeasible"]
+    for row in records:
+        lb, ub = row.get("service_lower_bound_kwh"), row.get("service_shortfall_incumbent_kwh")
+        if lb is not None and ub is not None and lb > ub + 1e-6:
+            raise ValueError(f"Inconsistent annual bounds for {row['site']}")
+        if row.get("model_minimum_certified") is True:
+            minimum = row.get("minimum_service_shortfall_kwh")
+            if minimum is None or any(v is None or not math.isclose(v, minimum, abs_tol=1e-6)
+                                      for v in (lb, ub)):
+                raise ValueError(f"Inconsistent annual minimum for {row['site']}")
+    certified = not infeasible and all(r.get("model_minimum_certified") is True for r in records)
+    minimum = complete_sum("minimum_service_shortfall_kwh") if certified else None
+    verified = [r for r in records if r["replay_status"] == "verified"]
+    return {
+        "annual_objective": objectives.pop(),
+        "infeasible_sites": sorted(infeasible),
+        "model_lower_bound_kwh": complete_sum("service_lower_bound_kwh") if not infeasible else None,
+        "model_feasible_deficit_kwh": complete_sum("service_shortfall_incumbent_kwh") if not infeasible else None,
+        "certified_model_minimum_kwh": minimum,
+        "verified_sites": len(verified),
+        "verified_minimum_sum_kwh": minimum if len(verified) == len(records) else None,
+    }
+
+
+def compare_annual_oracle(bau_results, oracle_results, schema_path, *, replay_handover=None):
     bau_manifest = native_manifest(bau_results)
     oracle_manifest = native_manifest(oracle_results)
     if canonical_profile_inputs(bau_manifest, schema_path) != canonical_profile_inputs(oracle_manifest, schema_path):
@@ -206,21 +246,30 @@ def compare_annual_oracle(bau_results, oracle_results, schema_path):
         restricted_sites = {row["site_id"] for row in csv.DictReader(stream)}
     records = read_json(oracle_results / "annual-site-service.json")
     registry_hash = file_hash(registry)
-    if {r["site"] for r in records} != restricted_sites or len(records) != len(restricted_sites) or any(
-        not r.get("bau_origin_verified") or r["bau_handover_sha256"] != initial[0]
+    all_sites = {site for site, b in schema["buildings"].items() if b.get("include", True)}
+    full = any(r.get("annual_objective") == "ev_deficit" for r in records)
+    if full and (len(all_sites) != 30 or len(restricted_sites) != 18):
+        raise ValueError("Unexpected Stage 4 site inventory")
+    bounds = annual_bounds(records, all_sites if full else restricted_sites)
+    replay_hash = initial[0]
+    if replay_handover is not None:
+        replay_hash = file_hash(replay_handover)
+        link = read_json(replay_handover.with_name("bau-replay-handover-provenance.json"))
+        if (link["original_preparation_handover_sha256"] != initial[0]
+                or link["replay_handover_sha256"] != replay_hash):
+            raise ValueError("Unverified link between preparation and BAU replay")
+    if any(
+        not r.get("bau_origin_verified") or r["bau_handover_sha256"] != replay_hash
         or r["restricted_sites_sha256"] != registry_hash
         or r["configured_replay_intervals"] != oracle["intervals"]
         for r in records
     ):
         raise ValueError("The annual service certificates do not match the paired restricted profile")
     matched = matched_deficits(bau_requests, oracle_requests)
-    verified = [r for r in records if r["replay_status"] == "verified"]
     return {
         "handover_sha256": initial[0], "seed": initial[1], "bau": bau, "oracle": oracle,
         "matched": matched, "restricted_sites": len(restricted_sites),
-        "verified_sites": len(verified),
-        "verified_minimum_sum_kwh": math.fsum(r["minimum_service_shortfall_kwh"] for r in verified)
-        if verified else None,
+        "replay_handover_sha256": replay_hash, "modelled_sites": len(records), **bounds,
         "site_certificates": [{key: r[key] for key in (
             "site", "replay_policy", "replay_status", "minimum_service_shortfall_kwh", "replay_evidence",
         )} for r in sorted(records, key=lambda row: row["site"])],
@@ -234,7 +283,9 @@ if __name__ == "__main__":
     comparison = parser.add_mutually_exclusive_group(required=True)
     comparison.add_argument("--profile", type=Path, nargs=2, action="append", metavar=("RESULTS", "SCHEMA"))
     comparison.add_argument("--annual-oracle", type=Path, metavar="RESULTS")
+    parser.add_argument("--replay-handover", type=Path, help="BAU replay file with adjacent provenance")
     args = parser.parse_args()
-    report = (compare_annual_oracle(args.reference_results, args.annual_oracle, args.reference_schema)
+    report = (compare_annual_oracle(args.reference_results, args.annual_oracle, args.reference_schema,
+                                    replay_handover=args.replay_handover)
               if args.annual_oracle else compare_profiles(args.reference_results, args.reference_schema, args.profile))
     print(json.dumps(report, indent=2, allow_nan=False))

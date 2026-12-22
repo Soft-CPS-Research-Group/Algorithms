@@ -32,6 +32,7 @@ class WeeklyOracleHyperparameters(MILPHyperparameters):
 
 class AnnualServiceHyperparameters(MILPHyperparameters):
     forecast: Literal["annual_site_service"]
+    annual_objective: Literal["combined_shortfall", "ev_deficit"] = "combined_shortfall"
     horizon_hours: Literal[8760] = 8760
     terminal_storage_soc: Literal[0.0] = 0.0
     physics: Literal["simulator_linear"] = "simulator_linear"
@@ -46,6 +47,8 @@ class AnnualServiceHyperparameters(MILPHyperparameters):
     def check_origin_evidence(self):
         if bool(self.bau_handover_path) != bool(self.bau_handover_sha256):
             raise ValueError("Provide both the measured BAU handover and its SHA-256")
+        if self.annual_objective == "ev_deficit" and not self.bau_handover_path:
+            raise ValueError("Annual EV deficit requires the measured BAU handover")
         return self
 
 

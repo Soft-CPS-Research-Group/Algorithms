@@ -35,6 +35,9 @@ class AnnualServiceReplay:
             for c in problem.deferrable_cycles
             if c.must_run
         }
+        self.durations = {
+            c.cycle_id: len(c.load_profile_kwh) for c in problem.deferrable_cycles if c.must_run
+        }
         self.known_cycles = {c.cycle_id for c in problem.deferrable_cycles} | resolved
         self.running = running
         self.planned_starts = None
@@ -171,8 +174,8 @@ class AnnualServiceReplay:
             else None,
         }
 
-    def programme_shortfall(self, site, ledger):
-        measured, unexpected = {}, 0
+    def programme_shortfall(self, site, ledger, *, check_deadlines=False):
+        measured, unexpected, missed, late = {}, 0, 0, 0
         # A missed window alone does not establish that the solver requested a start.
         unstarted = {"planned": 0, "omitted": 0, "unknown": 0}
         examples = []
@@ -207,7 +210,20 @@ class AnnualServiceReplay:
                 or row.get("last_executed_time_step") != self.horizon - 1
             ):
                 continue
+            if check_deadlines and row["state"] == "completed":
+                start = row.get("start_time_step")
+                window = (
+                    row.get("earliest_start_time_step"),
+                    row.get("latest_start_time_step"),
+                    row.get("deadline_time_step"),
+                )
+                if not all(finite(t) for t in (start, *window)):
+                    continue
+                first, last, deadline = window
+                end = (0 if key in self.running else start) + self.durations[key] - 1
+                late += int(not first <= start <= last or end > deadline)
             measured[key] = unserved
+            missed += int(row["state"] == "missed")
             if (
                 key not in self.running
                 and row["state"] == "missed"
@@ -246,6 +262,8 @@ class AnnualServiceReplay:
             "programme_ledger_balanced": balanced,
             "expected_mandatory_programmes": len(self.programmes),
             "measured_mandatory_programmes": len(measured),
+            "missed_mandatory_programmes": missed if complete else None,
+            "programme_window_violations": late if check_deadlines and complete else None,
             "unexpected_programmes": unexpected,
             "programme_deficit_kwh": math.fsum(measured.values()) if complete else None,
             "unstarted_programmes_by_plan": unstarted if complete else None,
@@ -254,6 +272,7 @@ class AnnualServiceReplay:
 
     def finish(self, record, building, env, ledger):
         coverage = self.contiguous and self.intervals == env.time_step == self.horizon
+        strict = record.get("annual_objective") == "ev_deficit"
         evidence = {
             "physical_intervals": self.intervals,
             "complete_calendar": coverage,
@@ -261,7 +280,7 @@ class AnnualServiceReplay:
             "limit_violation_intervals": self.violated,
             "energy_tolerance_kwh": ENERGY_TOLERANCE_KWH,
             **self.ev_shortfall(building, env._kpi_service, env.time_step),
-            **self.programme_shortfall(building.name, ledger),
+            **self.programme_shortfall(building.name, ledger, check_deadlines=strict),
         }
         missing, different = [], []
         if record.get("bau_origin_verified") is not True:
@@ -271,7 +290,35 @@ class AnnualServiceReplay:
         for component in ("ev_deficit_kwh", "programme_deficit_kwh"):
             if evidence[component] is None:
                 missing.append(component)
-        total = None if missing else evidence["ev_deficit_kwh"] + evidence["programme_deficit_kwh"]
+        if strict:
+            # Programme service and terminal stock are hard constraints. Neither
+            # may be exchanged for a reduction in the measured departure deficit.
+            if evidence["programme_window_violations"]:
+                different.append("programme_window")
+            if evidence["missed_mandatory_programmes"] or (
+                finite(evidence["programme_deficit_kwh"])
+                and evidence["programme_deficit_kwh"] > ENERGY_TOLERANCE_KWH
+            ):
+                different.append("mandatory_programmes")
+            initial = record.get("observed_storage_kwh")
+            device = getattr(building, "electrical_storage", None)
+            present = device is not None and device.capacity > 0
+            if initial is None or len(initial) != int(present):
+                missing.append("stationary_inventory")
+            elif present:
+                before, after = next(iter(initial.values())), device.energy_init
+                if not finite(before) or not finite(after):
+                    missing.append("terminal_storage")
+                else:
+                    evidence["terminal_storage_kwh"] = float(after)
+                    evidence["storage_change_kwh"] = float(after - before)
+                    if after + ENERGY_TOLERANCE_KWH < before:
+                        different.append("terminal_storage")
+            total = None if missing else evidence["ev_deficit_kwh"]
+        else:
+            total = (
+                None if missing else evidence["ev_deficit_kwh"] + evidence["programme_deficit_kwh"]
+            )
         evidence["service_shortfall_kwh"] = total
         incumbent = record.get("service_shortfall_incumbent_kwh")
         evidence["difference_from_incumbent_kwh"] = (

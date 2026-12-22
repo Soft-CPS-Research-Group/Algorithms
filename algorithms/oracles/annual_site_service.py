@@ -1,4 +1,4 @@
-"""A minimum-service calculation over the full year for each restricted Stage 4 site."""
+"""Annual Stage 4 site schedules with separate combined and EV-only objectives."""
 
 from __future__ import annotations
 
@@ -57,10 +57,19 @@ def _annual_inputs(policy):
         raise ValueError(
             "The restricted-site registry disagrees with the Stage 4 community manifest"
         )
+    objective = policy.settings.annual_objective
+    if objective == "ev_deficit":
+        if len(policy._owners) != 30 or len(sites) != 18:
+            raise ValueError("Stage 4 requires 30 sites including the 18 restricted sites")
+        if not policy.annual_origin.get("bau_origin_verified"):
+            raise ValueError("Annual EV deficit requires a verified BAU reset")
+        # The registry describes changes to ratings, not the population to score.
+        sites = list(policy._owners)
     return (
         root,
         sites,
         {
+            "annual_objective": objective,
             "dataset": manifest["name"],
             "schema_sha256": forecast.schema_sha256,
             "restricted_sites_sha256": file_hash(registry),
@@ -68,6 +77,34 @@ def _annual_inputs(policy):
             "configured_replay_intervals": policy.end - policy.start,
             **policy.annual_origin,
         },
+    )
+
+
+def _annual_conditions(problem, objective):
+    """Apply the terminal condition after substituting measured boundary energies."""
+    if objective == "ev_deficit":
+        return replace(
+            problem,
+            deferrable_cycles=tuple(
+                replace(c, allow_service_shortfall=False) for c in problem.deferrable_cycles
+            ),
+            stationary_storage=tuple(
+                replace(asset, final_energy_min_kwh=asset.initial_energy_kwh)
+                for asset in problem.stationary_storage
+            ),
+            metadata={
+                **problem.metadata,
+                "annual_objective": objective,
+                "stationary_model": "final energy at least the measured initial energy per battery",
+                "programme_start_check": "current_step",
+            },
+        )
+    return replace(
+        problem,
+        stationary_storage=tuple(
+            replace(asset, final_energy_min_kwh=0.0) if asset.reserve_is_discharge_only else asset
+            for asset in problem.stationary_storage
+        ),
     )
 
 
@@ -130,15 +167,7 @@ def _site_problem(policy, observations, root, site, record):
         terminal_storage_soc=0.0,
         numerical_margin=False,
     )
-    # The annual service-only protocol has no artificial end-of-year stock target.
-    # A discharge-only physical reserve still binds each battery withdrawal.
-    problem = replace(
-        problem,
-        stationary_storage=tuple(
-            replace(asset, final_energy_min_kwh=0.0) if asset.reserve_is_discharge_only else asset
-            for asset in problem.stationary_storage
-        ),
-    )
+    problem = _annual_conditions(problem, policy.settings.annual_objective)
     policy.annual_replay[site] = AnnualServiceReplay(
         problem,
         set(built.diagnostics.right_truncated_ev_session_ids),
