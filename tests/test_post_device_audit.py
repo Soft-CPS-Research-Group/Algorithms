@@ -174,3 +174,49 @@ def test_native_allocation_before_site_projection_in_both_directions(direction):
     adjusted, _ = ops._apply_electrical_service_constraints({"EV": direction}, None, None, None)
     assert adjusted["EV"] == pytest.approx(direction / 7.0)
     assert audit._verified_post_device_kwh(site, 8, preview) == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("kind", ["ev_session", "stationary_storage"])
+@pytest.mark.parametrize("fraction", [0.61, -0.61])
+def test_preview_matches_decoded_entity_command_without_changing_intent(kind, fraction):
+    from citylearn.internal.building_ops import BuildingOpsService
+    from citylearn.internal.entity_interface import CityLearnEntityInterfaceService
+
+    ev = kind == "ev_session"
+    limit = {"import_kw": 2.0, "export_kw": 2.0}
+    limits = {"total": limit, "per_phase": {}}
+    site = NS(
+        name="S",
+        time_step=4,
+        seconds_per_time_step=900,
+        power_outage=False,
+        deferrable_appliances=[],
+        electrical_storage=NS(nominal_power=7.0),
+        electrical_storage_phase_connection="L1",
+        _electrical_service_limits=limits,
+        _charger_lookup={"EV": NS(max_charging_power=7.0, max_discharging_power=7.0)},
+        _charger_phase_map={"EV": "L1"},
+        _record_charging_constraint_state=lambda **kw: None,
+    )
+    ops = site._ops_service = BuildingOpsService(site)
+    ops._estimate_non_controllable_base_power = lambda *a: (0.0, {"L1": 0.0})
+    groups = [NS(group_id="g", group_type=kind, adapter_target_entity_id="S/EV", enabled=True)]
+    slot = "electric_vehicle_storage_EV" if ev else "electrical_storage"
+    commands = {slot: fraction}
+    _, devices = audit._requested_controls(site, groups, commands, 0.25)
+    raw = audit._post_device_request(site, devices, commands, limits, 900)
+    preview = audit._entity_post_device_request(site, groups, devices, commands, limits, 900)
+    assert not hasattr(site, "_electrical_service_allocation")
+    assert commands == {slot: fraction}
+    assert devices[slot]["intent_kw"] == devices[slot]["electrical_request_kw"] == fraction * 7
+
+    table = CityLearnEntityInterfaceService._to_2d_array([[fraction]], rows=1, cols=1)
+    decoded = float(table[0, 0])
+    ops._apply_electrical_service_constraints(
+        {"EV": decoded} if ev else None, None if ev else decoded, None, None
+    )
+    assert audit._verified_post_device_kwh(site, 4, raw) is None
+    expected = (abs(decoded) * 7 - 2) / 4
+    assert audit._verified_post_device_kwh(site, 4, preview) == pytest.approx(expected, abs=1e-12)
+    site._electrical_service_allocation = (4, expected * 4 + 1e-7)
+    assert audit._verified_post_device_kwh(site, 4, preview) is None

@@ -206,6 +206,24 @@ def _requested_measurement(building, devices, limits, seconds):
     return _electrical_measurement(total, phases, limits, seconds)
 
 
+def _entity_post_device_request(building, groups, devices, actions, limits, seconds):
+    """Preview the values that the entity table decoder passes to the equipment."""
+    from citylearn.internal.entity_interface import CityLearnEntityInterfaceService
+
+    # SoftCPS 3.2.0 converts every table element to float32 before dispatch.
+    # Keep the original request for the intent and correction records. Rebuild
+    # only the preview if decoding changed a command, before applying device caps.
+    if any(v not in (-1.0, 0.0, 1.0) for v in actions.values()):
+        table = CityLearnEntityInterfaceService._to_2d_array(
+            [list(actions.values())], rows=1, cols=len(actions)
+        )
+        decoded = dict(zip(actions, map(float, table[0]), strict=True))
+        if decoded != actions:
+            actions = decoded
+            _, devices = _requested_controls(building, groups, actions, seconds / 3600)
+    return _post_device_request(building, devices, actions, limits, seconds)
+
+
 def _post_device_request(building, devices, actions, limits, seconds):
     """Preview the allocator input without advancing appliance schedules or battery state."""
     from citylearn.internal.electrical_limits import electrical_service_violation_kw
@@ -621,6 +639,7 @@ class RequestedActionAudit:
             self.live[site] = capture_applied_meter(building)
             _, _, limits, _ = self.live[site]
             checked = self._site(site, building, actions, limits)
+            groups = self.view.snapshot.groups_for(site)
             if self.post_device:
                 _record_import_limit(
                     self.import_limits[period],
@@ -631,8 +650,8 @@ class RequestedActionAudit:
                 )
             if self.post_device and "devices" in checked:
                 try:
-                    checked["post_device_request"] = _post_device_request(
-                        building, checked["devices"], actions, limits, self.seconds
+                    checked["post_device_request"] = _entity_post_device_request(
+                        building, groups, checked["devices"], actions, limits, self.seconds
                     )
                 except ReservationUnavailable as exc:
                     checked["post_device_reason"] = str(exc)
@@ -652,7 +671,6 @@ class RequestedActionAudit:
                 else dict(zip(names, map(float, original_row), strict=True))
             )
             before_clip = dict(zip(names, map(float, preclip_row), strict=True))
-            groups = self.view.snapshot.groups_for(site)
             changed = (
                 None
                 if proposed is None
