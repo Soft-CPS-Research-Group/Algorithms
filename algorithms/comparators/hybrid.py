@@ -263,11 +263,13 @@ class HybridComparator(ComparatorInterface):
             modes = frac = torch.empty((0, self.layout.action_slots))
             samples = {"value": torch.empty(0)}
 
-        proposals = bundles_for(sites, slots, modes, frac)
+        proposals = bundles_for(sites, slots, modes, frac, groups=self.snapshot.action_groups)
         proposals = tuple(b for b in proposals if b.agent_id in self.snapshot.agent_ids)
         covered = {d.group_id for b in proposals for d in b.decisions}
         uncovered = tuple(
-            g.group_id for g in self.snapshot.action_groups if g.group_id not in covered
+            g.group_id
+            for g in self.snapshot.action_groups
+            if not g.retired_pending_service and g.group_id not in covered
         )
         fallback_actions = {}
         exogenous = {}

@@ -116,6 +116,11 @@ class Slot:
     kind: str
 
 
+def physical_groups(snapshot, site):
+    """A retained service obligation does not add a port to the actor's inventory."""
+    return (g for g in snapshot.groups_for(site) if not g.retired_pending_service)
+
+
 class InventoryLayout:
     """Assign fixed sites and fixed equipment slots before the first policy decision."""
 
@@ -124,7 +129,7 @@ class InventoryLayout:
         self.slots = {
             site: tuple(
                 Slot(g.group_id, g.group_type)
-                for g in sorted(snapshot.groups_for(site), key=lambda group: group.group_id)
+                for g in sorted(physical_groups(snapshot, site), key=lambda group: group.group_id)
             )
             for site in self.sites
         }
@@ -184,7 +189,7 @@ class InventoryLayout:
     def surviving_slots(self, snapshot):
         # Absent equipment keeps its trained position but has only an idle action.
         current = {
-            site: {g.group_id: g.group_type for g in snapshot.groups_for(site)}
+            site: {g.group_id: g.group_type for g in physical_groups(snapshot, site)}
             for site in self.sites
         }
         return {
@@ -197,7 +202,7 @@ class InventoryLayout:
 
     def active_slots(self, snapshot):
         current = {
-            site: {group.group_id for group in snapshot.groups_for(site)}
+            site: {group.group_id for group in physical_groups(snapshot, site)}
             for site in snapshot.agent_ids
         }
         if set(current) != set(self.sites) or any(
@@ -214,7 +219,7 @@ class InventoryLayout:
             for j, key in enumerate(self.features[site]):
                 start = READING_WIDTH * j
                 result[i, start : start + READING_WIDTH] = values.get(key, EMPTY_READING)
-            groups = {g.group_id: g for g in snapshot.groups_for(site)}
+            groups = {g.group_id: g for g in physical_groups(snapshot, site)}
             section = topology_width(self.action_slots, self.group_limits)
             start = self.input_size - OUTLOOK_WIDTH - section - self.action_slots * GROUP_WIDTH
             for slot in self.slots[site]:
@@ -280,7 +285,15 @@ def inventory_masks(domains, sites, slots, width):
     return modes, bounds
 
 
-def bundles_for(sites, slots, modes, fractions):
+def bundles_for(sites, slots, modes, fractions, *, groups=()):
+    # Reconciliation and the service ledger require one decision per group.
+    # Pending obligations only allow IDLE and the codec emits no command for them.
+    pending = {}
+    for group in groups:
+        if group.retired_pending_service:
+            pending.setdefault(group.owner_agent_id, []).append(
+                ActionDecision(group.group_id, "IDLE", 0.0, 0)
+            )
     return tuple(
         LocalActionBundle(
             site,
@@ -290,7 +303,8 @@ def bundles_for(sites, slots, modes, fractions):
                 )
                 for slot, mode, fraction in zip(slots[site], modes[i], fractions[i])
                 if slot is not None
-            ),
+            )
+            + tuple(pending.get(site, ())),
         )
         for i, site in enumerate(sites)
     )
@@ -390,7 +404,7 @@ class PaddedInventory:
         for site in declared_sites:
             panels = pv_by_site.get(site, set())
             groups = {kind: {} for kind in self.counts}
-            for group in snapshot.groups_for(site):
+            for group in physical_groups(snapshot, site):
                 groups[group.group_type][group.group_id] = group
             if len(panels) > 1 or any(
                 len(groups[kind]) > count for kind, count in self.counts.items()

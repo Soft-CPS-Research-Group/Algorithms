@@ -1,6 +1,6 @@
 """Frozen inventory comparison with synthetic observations and no simulator jobs."""
 
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -9,6 +9,7 @@ import torch
 import yaml
 
 from algorithms.comparators.hybrid import HybridComparator
+from algorithms.comparators.hybrid_layout import InventoryLayout
 from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.configuration.project import validate_config
 from algorithms.export.entity_policy import export_weights, restore_weights
@@ -56,6 +57,79 @@ def fixed_snapshot(interfaces, *sites):
     compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900.0)
     raw = compiler.compile(entity_payload(sites))
     return OperatingSnapshot(**{f.name: getattr(raw, f.name) for f in fields(raw)})
+
+
+@pytest.mark.parametrize("recipe", ["mappo", "maddpg", "matd3", "padded-mappo"])
+def test_reused_charger_keeps_pending_service_out_of_policy_slots(tmp_path, recipe):
+    config, interfaces = fixed_config(tmp_path, recipe)
+    model = build_execution_unit(validate_config(config).to_dict())
+    site = "Building_1"
+    initial = fixed_snapshot(interfaces, site, "Building_2")
+    port = next(g for g in initial.groups_for(site) if g.group_type == "ev_session")
+    model.snapshot = initial
+    model._initialise()
+    model.forecasts = NS(step_seconds=900)
+    expected = model._decision_inputs(initial)
+
+    # A new vehicle arrives before the previous driver's reported deadline.
+    def visit(step, vehicle):
+        connector = NS(
+            active=True,
+            entity_type="charger",
+            entity_id=port.adapter_target_entity_id,
+            connected_ev_id=vehicle,
+            connected_ev_session_id=vehicle + "-visit",
+        )
+        frame = NS(
+            timestamp_seconds=step * 900, entities=(connector,), active_agent_ids=initial.agent_ids
+        )
+        measured = {
+            (site, port.module_id): {
+                "connected_state": 1,
+                "connected_ev_soc": 0.4,
+                "connected_ev_required_soc_departure": 0.8,
+                "connected_ev_battery_capacity_kwh": 40,
+                "hours_until_departure": 1,
+            }
+        }
+        return model.compiler._keep_pending_chargers(frame, initial.action_groups, measured)
+
+    visit(254, "old")
+    snapshot = replace(initial, time_step=256, action_groups=visit(256, "new"))
+    (pending,) = (g for g in snapshot.action_groups if g.retired_pending_service)
+    assert pending.pending_service_kwh == pytest.approx(16)
+    actual = model._decision_inputs(snapshot)
+    assert InventoryLayout(snapshot).signature == InventoryLayout(initial).signature
+    assert actual[:3] == expected[:3]
+    for before, after in zip(expected[3], actual[3], strict=True):
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
+
+    # Reconciliation must still see the debt, with no executable command for it.
+    model.snapshot = snapshot
+    names = [
+        [
+            model.codec._flat_action_name(g.group_type, g.adapter_target_entity_id or g.module_id)
+            for g in initial.groups_for(s)
+        ]
+        for s in initial.agent_ids
+    ]
+    model.codec.attach(
+        building_names=initial.agent_ids,
+        action_names=names,
+        action_space=[NS(low=[-1.0] * len(row), high=[1.0] * len(row)) for row in names],
+    )
+    model.reconcile_site = lambda bundle: bundle
+    rows = model.predict([], deterministic=True)
+    assert not model.frame["uncovered"]
+    assert [len(row) for row in rows] == [len(row) for row in names]
+    bundle = next(b for b in model.frame["bundles"] if b.agent_id == site)
+    decisions = {d.group_id: d for d in bundle.decisions}
+    assert decisions.keys() == {g.group_id for g in snapshot.groups_for(site)}
+    assert (decisions[pending.group_id].mode, decisions[pending.group_id].fraction) == ("IDLE", 0)
+    assert port.group_id in decisions
+    missing = replace(snapshot, action_groups=tuple(g for g in snapshot.action_groups if g != port))
+    with pytest.raises(ValueError, match="trained inventory"):
+        InventoryLayout(initial).active_slots(missing)
 
 
 @pytest.mark.parametrize("recipe", ["mappo", "maddpg", "matd3"])
