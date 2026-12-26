@@ -170,6 +170,7 @@ class ComparisonWeek:
             programme_key(r) for r in records if r["state"] in {"completed", "missed", "cancelled"}
         }
         initial = stationary_energy(env)
+        self.initial_by_site = initial
         self.initial = math.fsum(initial.values())
         self.boundary = handover_state(env, records, history)
         if self.reference is not None:
@@ -203,13 +204,30 @@ class ComparisonWeek:
                 raise ValueError(f"Missing or unordered weekly settlement at step {step}")
             self.costs.append(cost)
         if step + 1 == self.start + WEEK:
-            self.final = math.fsum(stationary_energy(env).values())
+            self.final_by_site = stationary_energy(env)
+            self.final = math.fsum(self.final_by_site.values())
             records = env.get_deferrable_service_audit()["records"]
             self.cohort = {
                 programme_key(r) for r in records if r["included"]
             } - self.previous_resolved
             self.week_service = self.programme_service(records)
             self.week_ev_service = self.evs.summary()
+            # Preserve the measured handover for a separate feasibility check.
+            # A controller's chosen next-day actions can leave a feasible request unmet.
+            for building in env.buildings:
+                for charger in getattr(building, "electric_vehicle_chargers", ()):
+                    row = self.evs.open.get((building.name, charger.charger_id))
+                    if row is None:
+                        continue
+                    ev = charger.connected_electric_vehicle
+                    energy = getattr(getattr(ev, "battery", None), "energy_init", None)
+                    if (
+                        ev is not None
+                        and row["vehicle"] == ev.name
+                        and energy is not None
+                        and math.isfinite(energy)
+                    ):
+                        row["week_end_kwh"] = float(energy)
         self.next_step += 1
 
     def programme_service(self, records, cohort=None):
@@ -269,6 +287,12 @@ class ComparisonWeek:
             self.evs.sessions,
             reference["ev_sessions"] if reference is not None else self.evs.sessions,
         )
+        after = stationary_energy(env)
+        if (
+            self.initial_by_site.keys() != self.final_by_site.keys()
+            or after.keys() != self.initial_by_site.keys()
+        ):
+            raise ValueError("Stationary batteries changed during a static comparison week")
         adjustment = -self.price * (self.final - self.initial)
         deficit_cost = ev_service["deficit_cost_eur"] if not ev_service["pending_count"] else None
         net = env.net_electricity_consumption
@@ -309,6 +333,33 @@ class ComparisonWeek:
             "initial_stationary_kwh": self.initial,
             "final_stationary_kwh": self.final,
             "adjusted_eur": billed + adjustment,
+            "stationary_kwh_by_site": {
+                site: {
+                    "initial": initial,
+                    "week_end": self.final_by_site[site],
+                    "after_continuation": after[site],
+                    "restoration_deficit": max(0.0, initial - after[site]),
+                }
+                for site, initial in self.initial_by_site.items()
+            },
+            "programme_requests": [
+                {
+                    name: r.get(name)
+                    for name in (
+                        "member_id",
+                        "appliance_id",
+                        "cycle_id",
+                        "deadline_time_step",
+                        "start_time_step",
+                        "state",
+                        "requested_energy_kwh",
+                        "final_unserved_energy_kwh",
+                        "outstanding_energy_kwh",
+                    )
+                }
+                for r in records
+                if programme_key(r) in self.cohort
+            ],
             "programme_service_at_week_end": self.week_service,
             "same_programmes_after_continuation": self.programme_service(records),
             "programmes_due_in_scored_week": self.programme_service(records, due)
@@ -318,7 +369,8 @@ class ComparisonWeek:
         hp = controller.config["pipeline"][0].get("hyperparameters", {})
         if hp.get("forecast") == "perfect_week":
             result["oracle_scope"] = {
-                "objective": "minimum_service_shortfall_then_settlement_cost",
+                "objective": "minimum_weekly_deadline_deficit_then_adjusted_weekly_cost",
+                "continuation": "outstanding_requests_and_per_battery_restoration",
                 "optimised_intervals": WEEK + STEPS_PER_DAY,
                 "billed_intervals": WEEK,
                 "weekly_adjusted_bill_lower_bound_certified": False,

@@ -866,9 +866,25 @@ def _solve(
     service_by_building = {service.building_id: service for service in problem.electrical_services}
 
     objective = np.zeros(layout.size, dtype=np.float64)
+    billed_steps = horizon
+    reference = problem.metadata.get("weekly_reference_eur_per_kwh")
+    if reference is not None:
+        billed_steps = problem.metadata.get("scored_week_steps")
+        if type(billed_steps) is not int or not 0 < billed_steps < horizon:
+            raise ValueError("An adjusted week requires a scored window and a continuation")
+        reference = _finite("weekly_reference_eur_per_kwh", reference)
+        if reference <= 0.0:
+            raise ValueError("The training reference tariff must be positive")
+        # Keep the fixed initial inventory in the objective too, so both the
+        # primal and dual include the constant used by the comparison report.
+        # SoftCPS records energy_init after advancing to the next interval.
+        # soc[t>0] is the post-action value before that standby loss.
+        for asset, variables in zip(problem.stationary_storage, layout.storage):
+            objective[variables.soc[0]] = reference
+            objective[variables.soc[billed_steps]] = -reference * (1.0 - asset.loss_coefficient)
     for row in layout.grid:
-        objective[row] = problem.price_eur_per_kwh
-    if not relaxed and options.throughput_tiebreaker_eur_per_kwh > 0.0:
+        objective[row[:billed_steps]] = problem.price_eur_per_kwh[:billed_steps]
+    if reference is None and not relaxed and options.throughput_tiebreaker_eur_per_kwh > 0.0:
         tie = float(options.throughput_tiebreaker_eur_per_kwh)
         for variables in layout.storage:
             objective[variables.charge] = tie
@@ -964,9 +980,15 @@ def _solve(
             lower_bounds[variables.soc] = asset.minimum_energy_kwh
         lower_bounds[variables.soc[0]] = asset.initial_energy_kwh
         upper_bounds[variables.soc[0]] = asset.initial_energy_kwh
-        lower_bounds[variables.soc[-1]] = max(
-            lower_bounds[variables.soc[-1]], asset.final_energy_min_kwh
-        )
+        if reference is not None:
+            add_row(
+                [(variables.soc[-1], 1.0 - asset.loss_coefficient)],
+                asset.final_energy_min_kwh, np.inf,
+            )
+        else:
+            lower_bounds[variables.soc[-1]] = max(
+                lower_bounds[variables.soc[-1]], asset.final_energy_min_kwh
+            )
         upper_bounds[variables.direction] = 1.0
         if not relaxed:
             integrality[variables.direction] = 1
@@ -1645,7 +1667,12 @@ def _solve(
 
     settled = building_net if problem.settlement == "individual" else building_net.sum(axis=0, keepdims=True)
     grid = np.maximum(0.0, settled)
-    official_cost = float(np.sum(grid * problem.price_eur_per_kwh[None, :]))
+    official_cost = float(np.sum(grid[:, :billed_steps] * problem.price_eur_per_kwh[:billed_steps]))
+    if reference is not None:
+        official_cost += reference * math.fsum(
+            solution[v.soc[0]] - (1.0 - a.loss_coefficient) * solution[v.soc[billed_steps]]
+            for a, v in zip(problem.stationary_storage, layout.storage)
+        )
 
     if relaxed:
         return TotalEnergyResult(

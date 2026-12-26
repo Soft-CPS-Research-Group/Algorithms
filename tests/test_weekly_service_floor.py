@@ -63,3 +63,81 @@ def test_weekly_community_import_limit_excludes_service_follow_up():
 
     assert solved.solver.has_solution
     assert solved.grid_import_kwh[0] == pytest.approx([0.5, 2.0])
+
+
+@pytest.mark.parametrize(
+    "initial, demand, tariff, expected_grid, expected_cost",
+    [
+        (1.0, 1.0, 0.5, (0.0, 1.0), 0.1),
+        (0.0, 0.0, 0.04, (1.0, 0.0), -0.06),
+    ],
+)
+def test_weekly_cost_values_boundary_inventory_and_excludes_continuation(
+    initial, demand, tariff, expected_grid, expected_cost,
+):
+    problem = TotalEnergyProblem(
+        problem_id="paired-week",
+        timestep_hours=1.0,
+        building_ids=("A",),
+        price_eur_per_kwh=np.array([tariff, 5.0]),
+        base_net_load_kwh=np.array([[demand, 0.0]]),
+        settlement="community",
+        stationary_storage=(StorageAsset("A", "battery", 1.0, initial, initial, 1.0, 1.0),),
+        metadata={"scored_week_steps": 1, "weekly_reference_eur_per_kwh": 0.1},
+    )
+    solved = solve_weekly_total_energy_schedule(
+        problem, SolveOptions(threads=1, throughput_tiebreaker_eur_per_kwh=0)
+    )
+
+    assert solved.solver.optimal
+    assert solved.grid_import_kwh[0] == pytest.approx(expected_grid)
+    assert solved.cost_eur == pytest.approx(expected_cost)
+    assert solved.solver.solver_objective_eur == pytest.approx(expected_cost)
+    assert solved.solver.dual_bound_eur == pytest.approx(expected_cost)
+
+
+def test_follow_up_must_cover_outstanding_demand_and_cannot_use_new_arrivals():
+    from algorithms.oracles.rolling_energy import _paired_week_requests
+
+    problem = TotalEnergyProblem(
+        problem_id="continuation",
+        timestep_hours=1.0,
+        building_ids=("A",),
+        price_eur_per_kwh=np.ones(2),
+        base_net_load_kwh=np.zeros((1, 2)),
+        settlement="community",
+        ev_sessions=(
+            EVSession("open", "A", "plug", 0, 1, 3.0, 0.0, 2.5, 0.0, 1.0, 0.0,
+                      allow_departure_shortfall=True),
+            EVSession("new", "A", "other", 1, 1, 3.0, 3.0, 0.0, 0.0, 1.0, 3.0),
+        ),
+        deferrable_cycles=(
+            DeferrableCycle("late", "A", "washer", 1, 1, (1.0,)),
+        ),
+    )
+    scoped = _paired_week_requests(problem, 1, {"late": 1})
+    assert not scoped.deferrable_cycles
+    assert [s.session_id for s in scoped.ev_sessions] == ["open"]
+    solved = solve_weekly_total_energy_schedule(scoped, SolveOptions(threads=1))
+    assert not solved.solver.has_solution
+    assert solved.solver.status == "infeasible"
+
+
+def test_paired_week_uses_stored_energy_after_standby_at_both_handover_steps():
+    problem = TotalEnergyProblem(
+        problem_id="standby",
+        timestep_hours=1.0,
+        building_ids=("A",),
+        price_eur_per_kwh=np.array([0.5, 5.0]),
+        base_net_load_kwh=np.zeros((1, 2)),
+        settlement="community",
+        stationary_storage=(
+            StorageAsset("A", "battery", 1.0, 0.81, 0.81, 0.09, 0.09, loss_coefficient=0.1),
+        ),
+        metadata={"scored_week_steps": 1, "weekly_reference_eur_per_kwh": 0.1},
+    )
+    solved = solve_weekly_total_energy_schedule(problem, SolveOptions(threads=1))
+    # Each step must leave 0.9 kWh before standby to hand over 0.81 kWh.
+    assert solved.grid_import_kwh[0] == pytest.approx((0.09, 0.09))
+    assert solved.cost_eur == pytest.approx(0.045)
+    assert solved.solver.dual_bound_eur == pytest.approx(0.045)

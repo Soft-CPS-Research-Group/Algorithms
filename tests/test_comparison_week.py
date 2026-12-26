@@ -235,6 +235,10 @@ def test_week_boundaries_bill_stock_and_same_service_cohort(tmp_path, monkeypatc
     assert result["billed_eur"] == 336
     assert result["scored_import_peak_kw"] == 8.0
     assert result["adjusted_eur"] == pytest.approx(336.4)
+    assert result["stationary_kwh_by_site"]["A"] == {
+        "initial": 12, "week_end": 10, "after_continuation": 19, "restoration_deficit": 0,
+    }
+    assert [r["cycle_id"] for r in result["programme_requests"]] == ["first"]
     assert result["programme_service_at_week_end"]["pending"] == 1
     assert result["same_programmes_after_continuation"]["completed"] == 1
     result["boundary_sha256"] = "different"

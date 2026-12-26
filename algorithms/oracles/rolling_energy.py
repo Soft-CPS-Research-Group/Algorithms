@@ -22,6 +22,39 @@ from algorithms.oracles.citylearn_total_energy import (
 from algorithms.oracles.total_energy_milp import DeferrableCycle, TotalEnergyProblem
 
 
+def _paired_week_requests(problem: TotalEnergyProblem, scored: int, deadlines: Mapping[str, int]):
+    """Score only deadlines in the week. The next day must honour its open requests."""
+    if not 0 < scored < problem.horizon:
+        raise ValueError("A paired week needs a scored interval and a continuation")
+    cycles = []
+    for cycle in problem.deferrable_cycles:
+        if cycle.earliest_start_time_step >= scored:
+            continue
+        if cycle.cycle_id not in deadlines:
+            raise ValueError(f"Missing programme deadline for {cycle.cycle_id}")
+        deadline = deadlines[cycle.cycle_id]
+        latest = min(cycle.latest_start_time_step, deadline - len(cycle.load_profile_kwh) + 1)
+        if latest < cycle.earliest_start_time_step:
+            raise ValueError(f"No executable start by the deadline for {cycle.cycle_id}")
+        cycles.append(replace(
+            cycle, latest_start_time_step=latest,
+            allow_service_shortfall=cycle.must_run and deadline < scored,
+        ))
+    return replace(
+        problem,
+        ev_sessions=tuple(
+            replace(s, allow_departure_shortfall=s.allow_departure_shortfall and s.end_time_step < scored)
+            for s in problem.ev_sessions if s.start_time_step < scored
+        ),
+        deferrable_cycles=tuple(cycles),
+        metadata={
+            **problem.metadata,
+            "scored_week_steps": scored,
+            "programme_deadlines": {c.cycle_id: deadlines[c.cycle_id] for c in cycles},
+        },
+    )
+
+
 class BoundedDatasetForecast:
     """Perfect foresight restricted at the data boundary, not after optimization."""
 
@@ -57,7 +90,8 @@ class BoundedDatasetForecast:
                 self._kinds[str(appliance["flexibility_schedule_file"])] = "requests"
 
     def problem(
-        self, start: int, end: int, *, episode_end: int | None = None
+        self, start: int, end: int, *, episode_end: int | None = None,
+        scored_week_steps: int | None = None,
     ) -> TotalEnergyProblem:
         limit = (168 + self.continuation_hours) if self.weekly else 24
         if start < 0 or end <= start or (end - start) * self.timestep_hours > limit + 1e-9:
@@ -145,7 +179,7 @@ class BoundedDatasetForecast:
                     ),
                 )
             )
-        return replace(
+        problem = replace(
             problem,
             problem_id=f"milp-{'weekly' if self.weekly else 'mpc'}::{start}_{end}",
             ev_sessions=tuple(sessions),
@@ -161,6 +195,19 @@ class BoundedDatasetForecast:
                 "global_optimum_claim": False,
             },
         )
+        if scored_week_steps is None:
+            return problem
+        if not self.weekly or not self.continuation_hours or not at_episode_end:
+            raise ValueError("Expected a complete paired week with continuation")
+        deadlines = {}
+        for bid in problem.building_ids:
+            devices = self.schema["buildings"][bid].get("deferrable_appliances") or {}
+            for aid, appliance in devices.items():
+                frame = visible[str(appliance["flexibility_schedule_file"])]
+                # read_window shifts start windows only. Deadlines are still absolute.
+                for row in frame.itertuples(index=False):
+                    deadlines[f"{bid}::{aid}::{row.cycle_id}"] = int(row.deadline_time_step) - start
+        return _paired_week_requests(problem, scored_week_steps, deadlines)
 
 
 def update_measured_problem(

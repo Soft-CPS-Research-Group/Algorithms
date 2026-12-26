@@ -70,6 +70,10 @@ class MILPPolicy(BaseAgent):
         self.continuation_steps = int(round(self.continuation_hours / self.forecast.timestep_hours))
         week = (config.get("evaluation") or {}).get("comparison_week") or {}
         self.weekly_comparison = self.weekly and bool(week)
+        if self.weekly_comparison:
+            from algorithms.runtime.comparison_week import training_tariff
+
+            self.weekly_reference_eur_per_kwh = training_tariff(week["training_tariffs_path"])
         if self.weekly and self.settings.community_import_limit_kw is not None and (
             not self.weekly_comparison or not self.continuation_steps
         ):
@@ -145,6 +149,8 @@ class MILPPolicy(BaseAgent):
         ])
 
     def _build_problem(self, now, end, observations):
+        if self.weekly_comparison:
+            return self.forecast.problem(now, end, episode_end=self.end, scored_week_steps=self.horizon_steps)
         return self.forecast.problem(now, end, episode_end=self.end if self.weekly else None)
 
     def _decision_end(self, now):
@@ -349,7 +355,8 @@ class MILPPolicy(BaseAgent):
         now = self.start + self._step
         end = self._decision_end(now)
         problem = self._build_problem(now, end, observations)
-        service_first = self.weekly or self.allow_programme_shortfall
+        # Paired weeks already distinguish scored deadlines from hard commitments.
+        service_first = (self.weekly or self.allow_programme_shortfall) and not self.weekly_comparison
         if self._resolved_at_boundary or service_first:
             problem = replace(
                 problem,
@@ -371,12 +378,18 @@ class MILPPolicy(BaseAgent):
         )
         if self.continuation_steps:
             week_metadata = {**problem.metadata, "scored_week_steps": self.horizon_steps}
+            if self.weekly_comparison:
+                week_metadata["weekly_reference_eur_per_kwh"] = self.weekly_reference_eur_per_kwh
             if self.settings.community_import_limit_kw is not None:
                 week_metadata["community_import_limit_kw"] = self.settings.community_import_limit_kw
             problem = replace(
                 problem,
                 stationary_storage=tuple(
                     replace(
+                        asset,
+                        initial_energy_kwh=self._boundary_storage[asset.building_id],
+                        final_energy_min_kwh=self._boundary_storage[asset.building_id],
+                    ) if self.weekly_comparison else replace(
                         asset,
                         final_energy_min_kwh=max(
                             asset.minimum_energy_kwh,
@@ -437,6 +450,9 @@ class MILPPolicy(BaseAgent):
             grid = np.asarray(result.grid_import_kwh)[:, :self.horizon_steps]
             row["model_cost_scored_week_eur"] = float(np.sum(grid * prices))
             row["continuation_steps"] = self.continuation_steps
+            if self.weekly_comparison:
+                row["model_adjusted_week_eur"] = result.cost_eur
+                row["weekly_reference_eur_per_kwh"] = self.weekly_reference_eur_per_kwh
             if self.settings.community_import_limit_kw is not None:
                 row["community_import_limit_kw"] = self.settings.community_import_limit_kw
         running_keys = {

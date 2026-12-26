@@ -290,3 +290,53 @@ def test_open_week_keeps_a_full_appliance_commitment_and_charges_only_executed_s
     assert solve_total_energy_schedule(following).building_net_load_kwh[0] == pytest.approx(
         (0, 2, 0, 0)
     )
+
+
+def test_paired_week_uses_declared_deadlines_not_latest_start_or_episode_end():
+    forecast = BoundedDatasetForecast(SCHEMA, ["Building_1"], weekly=True, continuation_hours=24)
+    # First programme starts by relative step 5 but is due at 8. The connected
+    # vehicle departs at 41. Only departures and deadlines in [0, scored) count.
+    early = forecast.problem(10, 106, episode_end=106, scored_week_steps=8)
+    later = forecast.problem(10, 106, episode_end=106, scored_week_steps=42)
+    assert early.deferrable_cycles[0].latest_start_time_step == 5
+    assert not early.deferrable_cycles[0].allow_service_shortfall
+    assert later.deferrable_cycles[0].allow_service_shortfall
+    assert not early.ev_sessions[0].allow_departure_shortfall
+    assert later.ev_sessions[0].allow_departure_shortfall
+    assert early.ev_sessions[0].required_final_energy_kwh == later.ev_sessions[0].required_final_energy_kwh
+
+
+def test_paired_policy_plans_from_bau_inventory_with_the_reporting_tariff(monkeypatch):
+    from algorithms.agents import milp_policy
+    from algorithms.runtime import comparison_week
+
+    monkeypatch.setattr(comparison_week, "training_tariff", lambda path: {"training": 0.125}[path])
+    policy = milp_policy.MILPPolicy({
+        "algorithm": {"hyperparameters": {"forecast": "perfect_week", "continuation_hours": 24}},
+        "simulator": {
+            "dataset_path": str(SCHEMA), "building_ids": ["Building_1"],
+            "simulation_start_time_step": 0, "simulation_end_time_step": 864,
+        },
+        "evaluation": {"comparison_week": {"start_time_step": 96, "training_tariffs_path": "training"}},
+    })
+    policy._attachment = {}
+    policy.set_episode_context(episode_step=96)
+    policy.accept_bau_boundary({"home": 4.0}, [], {})
+    source = replace(problem(), ev_sessions=(), deferrable_cycles=())
+    monkeypatch.setattr(policy.forecast, "problem", lambda start, end, **kwargs: source)
+    monkeypatch.setattr(policy, "_measured", lambda *_: ({("home", "electrical_storage"): (4, 10)}, {}))
+
+    class Prepared(Exception):
+        pass
+
+    def capture(prepared, options):
+        assert prepared.metadata["scored_week_steps"] == 672
+        assert prepared.metadata["weekly_reference_eur_per_kwh"] == 0.125
+        assert prepared.stationary_storage[0].initial_energy_kwh == 4.0
+        assert prepared.stationary_storage[0].final_energy_min_kwh == 4.0
+        assert options.throughput_tiebreaker_eur_per_kwh == 0
+        raise Prepared
+
+    monkeypatch.setattr(milp_policy, "solve_weekly_total_energy_schedule", capture)
+    with pytest.raises(Prepared):
+        policy.predict([])
