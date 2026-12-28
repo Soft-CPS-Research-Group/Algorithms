@@ -477,6 +477,28 @@ def _action_change(building, groups, first, second, hours):
     )
 
 
+def _decision_timing(durations_ns, intervals):
+    import numpy as np
+
+    if not durations_ns or len(durations_ns) != intervals or min(durations_ns) < 0:
+        raise ValueError("Expected one nonnegative decision duration per audited interval")
+    deadline_ns = 10_000_000_000
+    late = sum(duration > deadline_ns for duration in durations_ns)
+    median, p95, p99 = np.percentile(durations_ns, [50, 95, 99], method="linear")
+    return {
+        "boundary": "predict_entry_to_environment_commands_ready",
+        "clock": "perf_counter_ns",
+        "decisions": intervals,
+        "deadline_seconds": 10,
+        "late_decisions": late,
+        "on_time_fraction": (intervals - late) / intervals,
+        "median_ms": float(median) / 1e6,
+        "p95_ms": float(p95) / 1e6,
+        "p99_ms": float(p99) / 1e6,
+        "max_ms": max(durations_ns) / 1e6,
+    }
+
+
 class RequestedActionAudit:
     def __init__(self, controller, view, episode, deterministic, *, folder=None):
         self.view = view
@@ -506,6 +528,12 @@ class RequestedActionAudit:
         self.folder.mkdir(parents=True, exist_ok=True)
         self.path = self.folder / f"{stream}-{episode}.jsonl"
         self.import_limits = defaultdict(dict)
+        self.decision_ns = (
+            defaultdict(list)
+            if deterministic
+            and controller.config.get("tracking", {}).get("action_audit_decision_timing", False)
+            else None
+        )
         self.command_rows = (
             defaultdict(dict)
             if deterministic
@@ -858,6 +886,10 @@ class RequestedActionAudit:
                 }
                 result["post_device_pre_site_excess_kwh"] = (
                     None if counts["unknown_post_device"] else counts["observed_post_device_kwh"]
+                )
+            if self.decision_ns is not None:
+                result["decision_timing"] = _decision_timing(
+                    self.decision_ns[period], counts["intervals"]
                 )
             if self.command_rows is not None:
                 rows = self.command_rows[period]

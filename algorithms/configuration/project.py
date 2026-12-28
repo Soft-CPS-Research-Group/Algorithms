@@ -241,6 +241,8 @@ class ProjectConfig(BaseModel):
             )
         if self.tracking.action_audit_post_device and self.tracking.action_audit is None:
             raise ValueError("tracking.action_audit_post_device requires tracking.action_audit")
+        if self.tracking.action_audit_decision_timing and self.tracking.action_audit is None:
+            raise ValueError("tracking.action_audit_decision_timing requires tracking.action_audit")
         if self.tracking.action_audit is not None and (
             self.simulator.interface != "entity"
             or self.simulator.central_agent

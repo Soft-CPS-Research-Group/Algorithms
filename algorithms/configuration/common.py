@@ -113,6 +113,7 @@ class TrackingConfig(BaseModel):
     action_audit: Optional[ActionAuditConfig] = None
     action_audit_first_commands: bool = False
     action_audit_post_device: bool = False
+    action_audit_decision_timing: bool = False
     action_audit_step_export: Literal["full", "corrections", "summary"] = "full"
     offline_transitions: Optional[OfflineTransitionsConfig] = None
     metrics_enabled: bool = True

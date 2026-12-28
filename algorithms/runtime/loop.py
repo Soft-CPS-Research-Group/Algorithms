@@ -234,6 +234,7 @@ def run_episodes(
             if audit_view is not None
             else None
         )
+        decision_times = audit.decision_ns if audit is not None else None
         score = None
         if (
             episode_deterministic
@@ -320,6 +321,7 @@ def run_episodes(
                 global_step_total=global_step_total,
             )
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
+            decision_start_ns = time.perf_counter_ns() if decision_times is not None else 0
             actions = self.predict(
                 observations,
                 deterministic=episode_deterministic,
@@ -363,6 +365,9 @@ def run_episodes(
 
             # Apply actions to CityLearn environment
             env_actions = self._to_env_actions(actions)
+            decision_ns = (
+                time.perf_counter_ns() - decision_start_ns if decision_times is not None else 0
+            )
             if should_profile_step:
                 runtime_profile_metrics["Runtime/action_prepare_seconds"] = (
                     time.perf_counter() - phase_start_time
@@ -391,6 +396,8 @@ def run_episodes(
                     period = (
                         "scored_week" if time_step < comparison.start + WEEK else "service_followup"
                     )
+                if decision_times is not None:
+                    decision_times[period].append(decision_ns)
                 audit_record = audit.before(self, actions, time_step, period=period)
                 contract_issues = {
                     site: row["contract_rating_issue"]

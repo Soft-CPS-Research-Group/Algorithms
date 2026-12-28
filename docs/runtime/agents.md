@@ -72,7 +72,17 @@ their research CLIs. Frozen/evaluation jobs must not request offline optimizatio
 ## Compact comparator measurements
 
 With `tracking.action_audit` configured, use `tracking.action_audit_step_export: summary` for
-a single summary per episode. Both options below default to false.
+a single summary per episode. The options below default to false.
+
+- `tracking.action_audit_decision_timing` times each evaluation decision from delivery
+  of observations to `predict` until the community's commands are ready for the
+  environment. The elapsed time includes observation encoding, prediction, intervening
+  runtime work and preparation of the commands. It excludes the independent action
+  audit and simulator step. Each period's `decision_timing` summary records the count,
+  fraction on time, number strictly over 10 seconds, median, 95th and 99th percentiles
+  (linear interpolation) and maximum. The timer uses nanoseconds before conversion to
+  milliseconds. It does not sample steps or write a trace. Check command coverage and
+  service separately, and compare measurements on the same hardware.
 
 - `tracking.action_audit_post_device` records `post_device_pre_site_excess_kwh` after
   equipment feasibility limits and before site and phase allocation. It checks the raw
