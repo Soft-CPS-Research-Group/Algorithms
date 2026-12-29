@@ -375,6 +375,40 @@ def _action_change(building, groups, first, second, hours):
     )
 
 
+def _decision_timing(durations_ns, intervals):
+    import numpy as np
+
+    if not durations_ns or len(durations_ns) != intervals or min(durations_ns) < 0:
+        raise ValueError("Expected one nonnegative decision duration per audited interval")
+    deadline_ns = 10_000_000_000
+    late = sum(duration > deadline_ns for duration in durations_ns)
+    median, p95, p99 = np.percentile(durations_ns, [50, 95, 99], method="linear")
+    return {
+        "boundary": "predict_entry_to_environment_commands_ready",
+        "clock": "perf_counter_ns",
+        "decisions": intervals,
+        "deadline_seconds": 10,
+        "late_decisions": late,
+        "on_time_fraction": (intervals - late) / intervals,
+        "median_ms": float(median) / 1e6,
+        "p95_ms": float(p95) / 1e6,
+        "p99_ms": float(p99) / 1e6,
+        "max_ms": max(durations_ns) / 1e6,
+    }
+
+
+def _process_peak_rss_bytes():
+    """Peak resident memory of the evaluation process through audit finalization."""
+    import sys
+
+    if sys.platform != "linux":
+        return None
+    import resource
+
+    peak_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak_kib * 1024 if peak_kib > 0 else None
+
+
 class RequestedActionAudit:
     def __init__(self, controller, view, episode, deterministic, *, folder=None):
         self.view = view
@@ -403,6 +437,12 @@ class RequestedActionAudit:
         )
         self.folder.mkdir(parents=True, exist_ok=True)
         self.path = self.folder / f"{stream}-{episode}.jsonl"
+        self.decision_ns = (
+            defaultdict(list)
+            if deterministic
+            and controller.config.get("tracking", {}).get("action_audit_decision_timing", False)
+            else None
+        )
         self.step_export = controller.config.get("tracking", {}).get(
             "action_audit_step_export", "full"
         )
@@ -691,12 +731,16 @@ class RequestedActionAudit:
                     observed = counts[f"observed_{kind}_{unit}"]
                     result["observed_" + key] = observed
                     result[key] = None if counts["unknown_" + kind] else observed
+            if self.decision_ns is not None:
+                result["decision_timing"] = _decision_timing(
+                    self.decision_ns[period], counts["intervals"]
+                )
             periods[period] = result
-        atomic_json(
-            self.path.with_suffix(".summary.json"),
-            {
-                "tolerance_kw": TOLERANCE_KW,
-                "requested_power_basis": "controller_intent_before_equipment_limits",
-                "periods": periods,
-            },
-        )
+        summary = {
+            "tolerance_kw": TOLERANCE_KW,
+            "requested_power_basis": "controller_intent_before_equipment_limits",
+            "periods": periods,
+        }
+        if self.decision_ns is not None:
+            summary["process_peak_rss_bytes"] = _process_peak_rss_bytes()
+        atomic_json(self.path.with_suffix(".summary.json"), summary)
