@@ -6,7 +6,10 @@ import json
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
+import yaml
+
 from algorithms.configuration.assets import configuration_asset
+from algorithms.configuration.forecasts import simulator_forecasts
 from algorithms.export.bundle import build_identity
 from algorithms.runtime.atomic import file_hash
 from algorithms.runtime.inputs import dataset_digest
@@ -27,18 +30,44 @@ def read_sources(path):
     return payload
 
 
-def operating_assets_digest(inputs):
+def operating_assets_digest(inputs, *, config=None, report_path=None):
+    """Bind the first stage's interfaces and its actual forecast source."""
+    required = {"typed_interfaces_dir", "simulator_bindings_path"}
+    assets = required | {"issued_forecasts_path", "native_forecast_calibration_path"}
     policy_assets = sorted(
         (ref, item["sha256"])
         for item in inputs["files"]
         for ref in item["references"]
-        if ref.startswith("pipeline[0].")
-        and ref.rsplit(".", 1)[-1]
-        in {"issued_forecasts_path", "typed_interfaces_dir", "simulator_bindings_path"}
+        if ref.startswith("pipeline[0].") and ref.rsplit(".", 1)[-1] in assets
     )
-    required = {"issued_forecasts_path", "typed_interfaces_dir", "simulator_bindings_path"}
-    if {ref.rsplit(".", 1)[-1] for ref, _ in policy_assets} != required:
-        raise ValueError("Missing hashes for Stage 1 operating forecasts, interfaces or bindings")
+    present = {ref.rsplit(".", 1)[-1] for ref, _ in policy_assets}
+    if not required <= present:
+        raise ValueError("Missing hashes for Stage 1 interfaces or bindings")
+    if "issued_forecasts_path" not in present:
+        # Native series come from the already hashed simulator dataset. The
+        # subscription is in the resolved job configuration, not inputs.json.
+        if config is None and report_path is not None:
+            path = report_path.with_name("config.resolved.yaml")
+            if not path.is_file():
+                raise ValueError("Native forecasts require config.resolved.yaml beside inputs.json")
+            config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if (
+            not config
+            or not inputs.get("identity_sha256")
+            or (config.get("runtime", {}).get("input_identity") != inputs["identity_sha256"])
+        ):
+            raise ValueError("Native forecast configuration does not match the input report")
+        stage = config["pipeline"][0]
+        hp = stage["hyperparameters"]
+        if hp.get("issued_forecasts_path") or (
+            bool(hp.get("native_forecast_calibration_path"))
+            != ("native_forecast_calibration_path" in present)
+        ):
+            raise ValueError("Missing or inconsistent Stage 1 forecast assets")
+        request = simulator_forecasts([stage], config["simulator"]["interface"])
+        if not request or request["method"] != "daily_persistence":
+            raise ValueError("Stage 1 preparation requires causal forecast observations")
+        policy_assets.append(("pipeline[0].forecast_observations", request))
     return hashlib.sha256(json.dumps(policy_assets, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -68,7 +97,7 @@ def collect_source(config, manifest, *, teacher):
     ):
         raise ValueError("Simulator calendar start differs from the approved preparation dataset")
     source = {
-        "operating_inputs_sha256": operating_assets_digest(inputs),
+        "operating_inputs_sha256": operating_assets_digest(inputs, config=config),
         "build": build_identity(),
         "dataset_sha256": digest,
         "calendar_origin": manifest["datasets"][digest]["calendar_origin"],
@@ -189,7 +218,7 @@ def build_source_manifest(stage1_path, schemas, reduced_sites, operating_reports
         source = dataset_digest(report)
         if source not in payload["datasets"]:
             raise ValueError(f"{report_path}: operating inputs belong to an unregistered dataset")
-        assets = operating_assets_digest(report)
+        assets = operating_assets_digest(report, report_path=report_path)
         if payload["datasets"][source].setdefault("operating_inputs_sha256", assets) != assets:
             raise ValueError(f"{report_path}: conflicting operating inputs for one dataset")
     return payload
@@ -211,7 +240,7 @@ if __name__ == "__main__":
         type=Path,
         action="append",
         default=[],
-        help="Approved inputs.json with the operating bindings and forecasts for one registered release (repeatable)",
+        help="Approved inputs.json for one release (repeatable). Keep config.resolved.yaml beside it for native forecasts.",
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
