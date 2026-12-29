@@ -28,6 +28,72 @@ def test_requested_power_precedes_charger_minimum():
     assert measured["exceedance_kwh"] == pytest.approx(0.125)
 
 
+@pytest.mark.parametrize(
+    "published,physical,phase,settled,expected_request,expected_applied",
+    [
+        (None, 6, 8, 0.125, 0.25, 0.125),
+        (None, 6, 8, None, 0.25, None),
+        (None, None, 8, 0.125, None, None),
+        (None, 6, 5, 0.125, None, None),
+        (3, 6, 8, 0.125, None, None),
+        (6, 6, 8, 0.125, 0.25, 0.125),
+    ],
+)
+def test_audit_separates_unpublished_import_from_physical_measurements(
+    tmp_path, monkeypatch, published, physical, phase, settled, expected_request, expected_applied
+):
+    from algorithms.runtime import action_audit
+
+    declaration = {"grid_import": {"max": published}, "phase_import": {"max": {"L1": 8}}}
+    limits = {"total": {"import_kw": physical}, "per_phase": {"L1": {"import_kw": phase}}}
+    site = NS(name="site", power_outage=False, _charger_lookup={})
+    view = NS(
+        on_episode_start=lambda **kw: None,
+        set_entity_observation_context=lambda **kw: None,
+        codec=NS(building_names=["site"], action_names=[[]]),
+        snapshot=NS(electrical_declarations={"site": declaration}, groups_for=lambda name: ()),
+    )
+    controller = NS(
+        config={
+            "runtime": {"job_dir": str(tmp_path)},
+            "pipeline": [{"algorithm": "ThesisLocalRBC"}],
+            "tracking": {"action_audit_step_export": "summary"},
+        },
+        env=NS(seconds_per_time_step=900, buildings=[site]),
+        _entity_topology_version=0,
+        _entity_current_payload={},
+        _entity_current_info={},
+        _attach_model_environment_metadata=lambda **kw: None,
+        _timed_entity_info=lambda x: x,
+        model=NS(),
+        _last_proposed_actions=[[]],
+    )
+    audit = action_audit.RequestedActionAudit(controller, view, 0, True)
+    monkeypatch.setattr(action_audit, "capture_applied_meter", lambda b: (b, 0, limits, ("L1",)))
+    monkeypatch.setattr(
+        action_audit, "read_applied_meter", lambda *args: {"exceedance_kwh": settled}
+    )
+    monkeypatch.setattr(
+        audit,
+        "_site",
+        lambda *args: {
+            "continuation": "admissible",
+            "requested_exceedance_kwh": 0.25,
+        },
+    )
+    record = audit.before(controller, [[]], 0)
+    audit.after(record, {})
+    audit.finish()
+    summary = json.loads(audit.path.with_suffix(".summary.json").read_text())["periods"]["episode"]
+    assert summary["requested_exceedance_kwh"] == expected_request
+    assert summary["applied_exceedance_kwh"] == expected_applied
+    assert summary["counts"].get("unpublished_import_limit", 0) == int(published is None)
+    if published is None:
+        assert summary["counts"]["unknown"] == 1
+        assert declaration["grid_import"]["max"] is None
+    assert not audit.path.exists()
+
+
 def test_compact_action_exports_preserve_counts_and_recovery_evidence(tmp_path, monkeypatch):
     from algorithms.runtime import action_audit
     from scripts.score_chapter7_disturbance_service import correction_trace

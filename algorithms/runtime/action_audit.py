@@ -530,6 +530,17 @@ class RequestedActionAudit:
             declaration = (getattr(self.view.snapshot, "electrical_declarations", None) or {}).get(
                 site, {}
             )
+            # A fault can hide a variable import limit from the policy while
+            # both meters still use the physical limit captured before dispatch.
+            # Preserve the uncertainty about continuation, and check the rest
+            # of the published contract without modifying the policy snapshot.
+            grid_import = declaration.get("grid_import")
+            if grid_import is not None and grid_import.get("max") is None:
+                checked["unpublished_import_limit"] = True
+                checked["continuation"] = "unknown"
+                physical = _finite((limits.get("total") or {}).get("import_kw"))
+                if physical is not None and physical >= 0:
+                    declaration = {k: v for k, v in declaration.items() if k != "grid_import"}
             rating_issue = _contract_issue(declaration, limits)
             if rating_issue:
                 checked["contract_rating_issue"] = rating_issue
@@ -627,6 +638,8 @@ class RequestedActionAudit:
                 if "correction" in device:
                     counts["device_" + device["correction"]] += 1
             counts[check["continuation"]] += 1
+            if check.get("unpublished_import_limit"):
+                counts["unpublished_import_limit"] += 1
             if check.get("checked_continuation"):
                 counts["checked_" + check["checked_continuation"]] += 1
             for limitation in check.get("scope_limits", ()):
