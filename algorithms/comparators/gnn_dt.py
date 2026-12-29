@@ -14,7 +14,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from algorithms.agents.baseline_policies import NormalTargetPolicy, RBCSmartLocalPolicy
+from algorithms.agents.baseline_policies import NormalTargetPolicy
 from algorithms.agents.milp_policy import MILPPolicy
 from algorithms.comparators.archive_source import (
     check_source,
@@ -35,7 +35,7 @@ from algorithms.comparators.interface import (
     preparation_artifact,
 )
 from algorithms.comparators.reduced_views import site_fields
-from algorithms.comparators.rule_inputs import ChargerRule, RuleInputs
+from algorithms.comparators.rule_inputs import ChargerRule, RuleInputs, make_thesis_rule
 from algorithms.configuration.comparators import GNNDTSettings
 from algorithms.offline_rl.checkpoint_utils import atomic_save
 from algorithms.ti_marl.learning.operating_reward import operating_reward
@@ -339,15 +339,7 @@ class GNNDT(ComparatorInterface):
                     }
                 )
             elif self.source == "local_rbc":
-                self.teacher = RBCSmartLocalPolicy(
-                    {
-                        **config,
-                        "algorithm": {
-                            "name": "RBCSmartLocalPolicy",
-                            "hyperparameters": settings.local_rule.model_dump(exclude_none=True),
-                        },
-                    }
-                )
+                self.teacher = make_thesis_rule(config, settings.local_rule)
             elif self.source == "ideal_optimisation" and settings.teacher_solver:
                 self.teacher = MILPPolicy(
                     {
@@ -709,6 +701,10 @@ class GNNDT(ComparatorInterface):
                 context["config"], self.source_manifest, teacher=self.source
             )
             if self.source == "local_rbc":
+                self.provenance["teacher_dispatch"] = {
+                    "protect_running_programmes": self.teacher.protect_running_programmes,
+                    "prioritise_service_deadlines": self.teacher.prioritise_service_deadlines,
+                }
                 self.provenance["teacher_parameters"] = self.settings.local_rule.model_dump(
                     mode="json", exclude_none=True
                 )

@@ -147,6 +147,23 @@ class RuleInputs:
         )
 
 
+def make_thesis_rule(config, local_rule, *, shared=False):
+    """Use the same dispatch priorities in evaluation and teacher trajectories."""
+    policy = RBCCommunityPolicy if shared else RBCSmartLocalPolicy
+    rule = policy(
+        {
+            **config,
+            "algorithm": {
+                "name": policy.__name__,
+                "hyperparameters": local_rule.model_dump(exclude_none=True),
+            },
+        }
+    )
+    rule.protect_running_programmes = True
+    rule.prioritise_service_deadlines = True
+    return rule
+
+
 class ThesisRBC(ComparatorInterface):
     supports_dynamic_topology = True
 
@@ -155,18 +172,7 @@ class ThesisRBC(ComparatorInterface):
         settings = ConstructorPriceSettings.model_validate(stage["hyperparameters"])
         super().__init__(config, settings)
         shared = stage["name"] == "ThesisCommunityRBC"
-        policy = RBCCommunityPolicy if shared else RBCSmartLocalPolicy
-        self.rule = policy(
-            {
-                **config,
-                "algorithm": {
-                    "name": policy.__name__,
-                    "hyperparameters": settings.local_rule.model_dump(exclude_none=True),
-                },
-            }
-        )
-        self.rule.protect_running_programmes = True
-        self.rule.prioritise_service_deadlines = True
+        self.rule = make_thesis_rule(config, settings.local_rule, shared=shared)
         self.rule_inputs = RuleInputs(self.rule)
 
     def attach_environment(self, **kwargs):

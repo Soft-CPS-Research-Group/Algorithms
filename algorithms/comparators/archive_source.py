@@ -133,6 +133,11 @@ def check_source(source, manifest, *, teacher, site=None):
     settings = source["teacher_parameters"]
     if teacher == "bau" and settings != {"storage_min_soc": 0.1, "storage_max_soc": 1.0}:
         raise ValueError("BAU preparation requires the standard user-target rule")
+    if teacher == "local_rbc" and source.get("teacher_dispatch") != {
+        "protect_running_programmes": True,
+        "prioritise_service_deadlines": True,
+    }:
+        raise ValueError("Smart RBC trajectories must use the reference dispatch priorities")
     if teacher == "ideal_optimisation" and (
         settings.get("forecast") != "perfect_week" or settings.get("continuation_hours") != 24
     ):

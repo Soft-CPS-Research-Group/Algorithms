@@ -118,3 +118,54 @@ def test_existing_issued_archive_digest_is_preserved(tmp_path):
     assets = sorted((i["references"][0], i["sha256"]) for i in inputs["files"][1:])
     expected = hashlib.sha256(json.dumps(assets, separators=(",", ":")).encode()).hexdigest()
     assert operating_assets_digest(inputs, report_path=tmp_path / "inputs.json") == expected
+
+
+def test_smart_teacher_uses_the_same_dispatch_as_the_standalone_rule(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from algorithms.comparators.archive_source import check_source
+    from algorithms.comparators.gnn_dt import GNNDT
+    from algorithms.comparators.interface import ComparatorView
+    from algorithms.comparators.rule_inputs import ThesisRBC
+
+    def init_view(self, settings):
+        self.settings = settings
+        self.compiler = SimpleNamespace(interface_registry=SimpleNamespace(interfaces={}))
+
+    monkeypatch.setattr(ComparatorView, "__init__", init_view)
+    config, _, manifest = native_job(tmp_path)
+    config["simulator"]["building_ids"] = ["site"]
+    manifest["stage1_sites"] = ["site"]
+    for entry in manifest["datasets"].values():
+        entry["members"] = ["site"]
+    hp = config["pipeline"][0]["hyperparameters"]
+    hp["archive_teacher"] = "local_rbc"
+    hp["local_rule"]["thesis_thresholds"]["local_import"] = 0.6
+    config["algorithm"] = {"name": "GNNDTCollect", "hyperparameters": hp}
+    collector = GNNDT(config)
+    collector.source_manifest = manifest
+    reference = ThesisRBC(
+        {
+            **config,
+            "algorithm": {
+                "name": "ThesisLocalRBC",
+                "hyperparameters": {
+                    k: hp[k]
+                    for k in ("typed_interfaces_dir", "simulator_bindings_path", "local_rule")
+                },
+            },
+        }
+    ).rule
+    assert type(collector.teacher) is type(reference)
+    assert collector.teacher.thesis_thresholds == reference.thesis_thresholds
+    assert collector.teacher.protect_running_programmes == reference.protect_running_programmes
+    assert collector.teacher.prioritise_service_deadlines == reference.prioritise_service_deadlines
+    assert collector.rb.defer_ev_on_reduction is False
+
+    collector.prepare_training(tmp_path, context={"config": config})
+    recorded = collector.provenance
+    assert recorded["teacher_parameters"]["thesis_thresholds"]["local_import"] == 0.6
+    check_source(recorded, manifest, teacher="local_rbc")
+    for dispatch in (None, {**recorded["teacher_dispatch"], "prioritise_service_deadlines": False}):
+        with pytest.raises(ValueError, match="dispatch priorities"):
+            check_source({**recorded, "teacher_dispatch": dispatch}, manifest, teacher="local_rbc")
