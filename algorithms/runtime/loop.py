@@ -96,7 +96,7 @@ def run_episodes(
         if audit_settings and (audit_view is None or getattr(self, "community_episode", None)):
             # A calendar can replace every site. Its first attachment selects the
             # episode's forecast archive and commissioned service contracts.
-            audit_view = ComparatorView(audit_config)
+            audit_view = ComparatorView.for_audit(audit_config, self.model)
         phase_name = "evaluation" if episode_deterministic else "training"
         logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
         next_log_at = 0.0
@@ -322,6 +322,8 @@ def run_episodes(
             )
             phase_start_time = time.perf_counter() if should_profile_step else 0.0
             decision_start_ns = time.perf_counter_ns() if decision_times is not None else 0
+            if audit is not None and audit.shared_observation:
+                audit.prepare_decision(self)
             actions = self.predict(
                 observations,
                 deterministic=episode_deterministic,

@@ -413,6 +413,8 @@ class RequestedActionAudit:
     def __init__(self, controller, view, episode, deterministic, *, folder=None):
         self.view = view
         self.view.on_episode_start(episode=episode, training=not deterministic)
+        can_share = getattr(view, "can_share", None)
+        self.shared_observation = deterministic and can_share is not None and can_share(controller)
         self.episode = episode
         self.layout = None
         self.periods = defaultdict(Counter)
@@ -518,8 +520,7 @@ class RequestedActionAudit:
             result["reason"] = str(exc)
         return result
 
-    def before(self, controller, requested, step, *, period="episode"):
-        started = perf_counter()
+    def _observe(self, controller):
         if self.layout is None or self.layout != controller._entity_topology_version:
             controller._attach_model_environment_metadata(model=self.view)
             self.layout = controller._entity_topology_version
@@ -534,6 +535,23 @@ class RequestedActionAudit:
             observation_payload=payload,
             info=controller._timed_entity_info(controller._entity_current_info),
         )
+
+    def prepare_decision(self, controller):
+        # The independent observation producer runs inside the decision timer.
+        # Only the released snapshot is reused. No checks rely on policy output
+        # for the device state, electrical ratings or applied measurements.
+        self._observe(controller)
+        controller.model.next_snapshot = self.view.snapshot
+
+    def before(self, controller, requested, step, *, period="episode"):
+        started = perf_counter()
+        if self.shared_observation:
+            if controller.model.snapshot is not self.view.snapshot:
+                raise RuntimeError("Decision and audit used different operating observations")
+            controller.model.next_snapshot = None
+        else:
+            self._observe(controller)
+        payload = controller._entity_current_payload
         raw = controller._last_proposed_actions
         original = getattr(controller.model, "audit_action_proposal", None)
         proposal = original() if callable(original) else raw

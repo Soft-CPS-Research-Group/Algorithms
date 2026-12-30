@@ -85,10 +85,18 @@ class ComparatorView:
 
     requires_public_service_contracts = True
 
+    compiler_type = ComparatorCompiler
+
+    @classmethod
+    def for_audit(cls, settings, model):
+        from algorithms.comparators.rule_inputs import RuleAuditView, ThesisRBC
+
+        return RuleAuditView(settings) if type(model) is ThesisRBC else cls(settings)
+
     def __init__(self, settings):
         self.settings = settings
         self._attachment = None
-        self.compiler = ComparatorCompiler(
+        self.compiler = self.compiler_type(
             contract_version="ti_marl_v1",
             typed_interfaces_dir=settings.typed_interfaces_dir,
             simulator_bindings_path=settings.simulator_bindings_path,

@@ -6,6 +6,7 @@ import csv
 import json
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -1232,15 +1233,22 @@ class RulePolicyBase(BaseAgent):
 
     @staticmethod
     def _deferrable_observation_prefixes(obs_map: Dict[str, int]) -> List[str]:
+        # A layout may change in place after attachment. Cache the ordered names,
+        # never readings, indices, or the identity of a mutable observation map.
+        return list(RulePolicyBase._deferrable_prefixes(tuple(obs_map)))
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _deferrable_prefixes(names: Tuple[str, ...]) -> Tuple[str, ...]:
         prefixes: List[str] = []
         seen: set[str] = set()
-        for name in obs_map:
+        for name in names:
             prefix = RulePolicyBase._parse_deferrable_observation_prefix(name)
             if prefix is None or prefix in seen:
                 continue
             seen.add(prefix)
             prefixes.append(prefix)
-        return prefixes
+        return tuple(prefixes)
 
     @staticmethod
     def _parse_deferrable_observation_prefix(name: str) -> Optional[str]:
