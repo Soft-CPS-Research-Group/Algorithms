@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import time
 from collections import Counter
 from copy import deepcopy
@@ -49,6 +50,25 @@ from algorithms.ti_marl.runtime.traces import BufferedTraceWriter
 
 if TYPE_CHECKING:
     from algorithms.comparators.rule_inputs import RuleInputs
+
+
+def _boundary_bootstrap_trial(config, hyper):
+    """Only the isolated V5 development arm changes training-time critic calls."""
+    name = (config.get("metadata") or {}).get("run_name") or ""
+    trial = re.fullmatch(r"tm312-lab-gpu-boundary-(7220[34])(-e[345])?", name)
+    if not trial or trial[2]:
+        return False
+    hierarchy = hyper.get("hierarchy") or {}
+    if (
+        hyper.get("method_variant") != "V5-Choice-Critic"
+        or hierarchy.get("training_phase") != "local"
+        or hierarchy.get("signal") != "learned_per_site"
+        or (config.get("training") or {}).get("steps_between_training_updates", 1) != 1
+        or training_job_seed(config) != int(trial[1])
+        or (config.get("job") or {}).get("profile") != "train"
+    ):
+        raise ValueError("Unexpected configuration for the V5 boundary bootstrap experiment")
+    return True
 
 
 class TypedController(BaseAgent):
@@ -241,6 +261,19 @@ class TypedController(BaseAgent):
         if actor_cfg.get("stationary_outlook", "complete") != "complete":
             self.actor_constructor["stationary_outlook"] = actor_cfg["stationary_outlook"]
         self.actor = actor_class(self.compiler.type_registry, **self.actor_constructor).to(self.device)
+        neural_trial = re.fullmatch(
+            r"tm312-lab-gpu-neural-(7220[34])",
+            (config.get("metadata") or {}).get("run_name") or "",
+        )
+        if neural_trial:
+            if (
+                self.method_variant != "V5-Choice-Critic"
+                or self.actor_readout != "standard"
+                or training_job_seed(config) != int(neural_trial[1])
+                or (config.get("job") or {}).get("profile") != "train"
+            ):
+                raise ValueError("Unexpected configuration for the V5 neural replay experiment")
+            self.actor.skip_unused_replay_prefixes = True
         rolling = hyper.get("rolling_service_reserve")
         if rolling is None:
             rolling = self.actor_readout == "household_start"
@@ -633,6 +666,7 @@ class TypedController(BaseAgent):
         self._episode_ev_control: Counter[str] = Counter()
         self._current_episode = 0
         self._current_episode_is_training = False
+        self._boundary_bootstrap = _boundary_bootstrap_trial(config, hyper)
 
     def _require_declared_electrical_service(self) -> None:
         """Fail before training when controllable members lack grid contracts.
@@ -1402,13 +1436,17 @@ class TypedController(BaseAgent):
 
             community, adjustments = self._thesis_rewards(current, rewards)
             community_value = None
-            with torch.no_grad():
-                if adjustments:
-                    values, value = self.critic.prefix_values(following, include_community=True)
-                    community_value = float(value)
-                    next_values = {key: float(prefix[0]) for key, prefix in values.items()}
-                else:
-                    next_values = {key: float(value) for key, value in self.critic(following).items()}
+            next_values = None
+            if not self._boundary_bootstrap or self.learner.needs_bootstrap(
+                terminated=terminated, truncated=truncated, update_step=update_step
+            ):
+                with torch.no_grad():
+                    if adjustments:
+                        values, value = self.critic.prefix_values(following, include_community=True)
+                        community_value = float(value)
+                        next_values = {key: float(prefix[0]) for key, prefix in values.items()}
+                    else:
+                        next_values = {key: float(value) for key, value in self.critic(following).items()}
             step = PrefixStep(
                 current, self._pending["prefix_traces"], community, adjustments,
                 next_values, bool(terminated), bool(truncated),
@@ -1699,6 +1737,26 @@ class TypedController(BaseAgent):
                 else self.behavior_cloning.state_dict()
             ),
         }
+        name = (self.config.get("metadata") or {}).get("run_name") or ""
+        timed = re.fullmatch(r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural)-(7220[34])", name)
+        if timed:
+            arm, seed = timed[1], training_job_seed(self.config)
+            if int(timed[2]) != seed or (
+                self._boundary_bootstrap != (arm == "boundary")
+                or getattr(self, "_reuse_signal_snapshot", False) != (arm == "reuse")
+                or getattr(self.actor, "skip_unused_replay_prefixes", False) != (arm == "neural")
+            ):
+                raise ValueError("Unexpected timing campaign identity")
+            payload["lab"] = dict(arm=arm, seed=seed, run_name=name, version=1)
+            payload["lab_runtime"] = {
+                "device": self.device.type,
+                "gpu": torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else None,
+                "torch_threads": torch.get_num_threads(),
+                "torch_version": str(torch.__version__),
+            }
+            streams = getattr(self, "random_streams", None)
+            if streams is not None:
+                payload["lab_streams"] = streams.states
         # Replace the latest checkpoint atomically.  Apart from protecting a
         # previously valid checkpoint from interrupted writes, this lets the
         # checkpoint manager preserve episode boundaries with hard links:
@@ -1718,6 +1776,14 @@ class TypedController(BaseAgent):
         payload = torch.load(path, map_location=self.device, weights_only=False)
         if payload.get("format") != "ti_marl_checkpoint_v1":
             raise ValueError("Unsupported TIMARL checkpoint format")
+        name = (self.config.get("metadata") or {}).get("run_name") or ""
+        timed = re.fullmatch(r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural)-(7220[34])(-e[345])?", name)
+        if "lab" in payload or timed:
+            if not timed or not timed[3] or payload.get("step") != 1631:
+                raise ValueError("Timing checkpoints are for matched evaluation only")
+            expected = dict(arm=timed[1], seed=int(timed[2]), run_name=name[:-3], version=1)
+            if payload.get("lab") != expected or training_job_seed(self.config) != expected["seed"]:
+                raise ValueError("Mismatched timing checkpoint")
         self.checkpoint_training_seed = training_job_seed(payload.get("configuration", {}))
         self.checkpoint_training_step = payload["step"]
         self.ev_initialisation_sha256 = payload.get("ev_initialisation_sha256")

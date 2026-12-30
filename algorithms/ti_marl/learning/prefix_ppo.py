@@ -33,11 +33,19 @@ class PrefixStep:
     traces: Mapping
     community_reward: float
     local_adjustments: Mapping[str, float]
-    next_values: Mapping[str, float]
+    next_values: Mapping[str, float] | None
     terminated: bool
     truncated: bool
     seconds: float
     next_community_value: float | None = None
+
+    @property
+    def fits_community(self):
+        # A skipped next-state forward (None) does not remove this step's
+        # community objective. Keep the original marker for existing rollouts.
+        if self.next_values is None:
+            return bool(self.local_adjustments)
+        return self.next_community_value is not None
 
 
 def return_targets(steps, gamma_per_hour, timebase_seconds, *, include_community=False):
@@ -50,6 +58,8 @@ def return_targets(steps, gamma_per_hour, timebase_seconds, *, include_community
         step = steps[index]
         if index == len(steps) - 1 or step.terminated or step.truncated:
             bootstrap = {} if step.terminated else step.next_values
+            if bootstrap is None:
+                raise RuntimeError("Missing bootstrap at a nonterminal rollout boundary")
             if not step.terminated and step.next_community_value is not None:
                 community_tail = step.next_community_value
             else:
@@ -98,6 +108,12 @@ class PrefixPPO:
     def ready(self):
         return len(self.rollout) >= self.rollout_steps
 
+    def needs_bootstrap(self, *, terminated, truncated, update_step):
+        """Called before appending. A truncation bootstraps even on a partial rollout."""
+        if not update_step:
+            raise ValueError("Boundary bootstrap requires updates scheduled every step")
+        return not terminated and (truncated or len(self.rollout) + 1 >= self.rollout_steps)
+
     def _minibatches(self, size):
         return torch.randperm(size).split(self.minibatch_steps)
 
@@ -116,7 +132,7 @@ class PrefixPPO:
             else self.scale_floor
         )
         if not any(
-            step.next_community_value is not None
+            step.fits_community
             or any(trace.has_policy_decision for trace in step.traces.values())
             for step in steps
         ):
@@ -135,7 +151,7 @@ class PrefixPPO:
                     has_loss = False
                     for index in batch.tolist():
                         step, target = steps[index], targets[index]
-                        if step.next_community_value is None:
+                        if not step.fits_community:
                             values = self.critic.prefix_values(step.snapshot, step.traces)
                             base_loss = None
                         else:

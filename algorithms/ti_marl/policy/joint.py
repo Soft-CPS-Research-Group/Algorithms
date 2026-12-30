@@ -236,6 +236,7 @@ class JointActor(TypedActor):
     def __init__(self, *args, variant: str, operating_bounds=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.variant = canonical_timarl_variant(variant)
+        self.skip_unused_replay_prefixes = False
         if operating_bounds is None:  # Older actor bundles only encoded the bounds for V1.
             operating_bounds = self.variant == "V1-Independent"
         self.forecasts = ForecastEncoder(self.d_model, operating_bounds=operating_bounds)
@@ -580,7 +581,16 @@ class JointActor(TypedActor):
         result = {}
         for site, (latent, contexts) in self._contexts(snapshot).items():
             trace = traces[site]
-            state = self.memory.start([contexts[g] for g in trace.order], latent)
+            # Only a sampled choice reads the actor's prefix. Forced choices
+            # before that read still contribute to its context and gradients.
+            # Keep the full order in the GRU and leave the critic untouched.
+            last_read = len(trace.choices)
+            if self.skip_unused_replay_prefixes:
+                last_read -= 1
+                while last_read >= 0 and not trace.choices[last_read].sampled:
+                    last_read -= 1
+            ordered = [contexts[g] for g in trace.order]
+            state = self.memory.start(ordered, latent) if last_read >= 0 else ()
             scores = []
             for k, choice in enumerate(trace.choices):
                 group = contexts[choice.group_id]
@@ -603,7 +613,7 @@ class JointActor(TypedActor):
                             divergence = log_ratio.expm1() - log_ratio
                         recorded_score = (*recorded_score, divergence)
                     scores.append(recorded_score)
-                if not self.independent:
+                if not self.independent and k < last_read:
                     state = self.memory.extend(state, group, choice)
             result[site] = scores
         return result
