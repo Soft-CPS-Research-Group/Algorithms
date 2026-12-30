@@ -633,6 +633,11 @@ class TypedController(BaseAgent):
         self._episode_ev_control: Counter[str] = Counter()
         self._current_episode = 0
         self._current_episode_is_training = False
+        run_name = str((self.config.get("metadata") or {}).get("run_name", ""))
+        if run_name.startswith("tm312-lab-"):
+            from algorithms.ti_marl.experiments.choice_lab import install_lab
+
+            install_lab(self, run_name)
 
     def _require_declared_electrical_service(self) -> None:
         """Fail before training when controllable members lack grid contracts.
@@ -1699,6 +1704,8 @@ class TypedController(BaseAgent):
                 else self.behavior_cloning.state_dict()
             ),
         }
+        if hasattr(self, "lab"):
+            payload["lab"] = dict(self.lab)
         # Replace the latest checkpoint atomically.  Apart from protecting a
         # previously valid checkpoint from interrupted writes, this lets the
         # checkpoint manager preserve episode boundaries with hard links:
@@ -1718,6 +1725,10 @@ class TypedController(BaseAgent):
         payload = torch.load(path, map_location=self.device, weights_only=False)
         if payload.get("format") != "ti_marl_checkpoint_v1":
             raise ValueError("Unsupported TIMARL checkpoint format")
+        if "lab" in payload or hasattr(self, "lab"):
+            from algorithms.ti_marl.experiments.choice_lab import check_parent
+
+            check_parent(self, payload)
         self.checkpoint_training_seed = training_job_seed(payload.get("configuration", {}))
         self.checkpoint_training_step = payload["step"]
         self.ev_initialisation_sha256 = payload.get("ev_initialisation_sha256")
