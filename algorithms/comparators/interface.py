@@ -6,6 +6,7 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 from algorithms.agents.base_agent import BaseAgent
+from algorithms.comparators.forecast_inputs import ComparatorForecastInputs
 from algorithms.comparators.nominal_forecasts import build_nominal_forecast_archive
 from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.comparators.rule_compiler import DirectComparatorCompiler
@@ -123,6 +124,19 @@ class ComparatorView:
         self.reservation_error = settings.reservation_error_kw
         self.metered_export_reserve = settings.metered_export_reserve
 
+    def _new_forecast_inputs(self, seconds):
+        inputs = (
+            ComparatorForecastInputs
+            if isinstance(self.compiler, DirectComparatorCompiler)
+            else ForecastInputs
+        )
+        return inputs(
+            seconds,
+            metered_export_reserve=self.metered_export_reserve,
+            frozen_calibration=True,
+            initial_demand_kw=getattr(self, "startup_demand", None),
+        )
+
     _prepare_outlook = OperatingControl._prepare_outlook
 
     def _compile_outlook(self, payload, info):
@@ -182,12 +196,7 @@ class ComparatorView:
             action_space=action_space,
         )
         if calibration_changed or self.forecasts is None or self.forecasts.step_seconds != seconds:
-            self.forecasts = ForecastInputs(
-                seconds,
-                metered_export_reserve=self.metered_export_reserve,
-                frozen_calibration=True,
-                initial_demand_kw=getattr(self, "startup_demand", None),
-            )
+            self.forecasts = self._new_forecast_inputs(seconds)
 
     def snapshot_topology_state(self):
         return self._attachment, self.compiler.snapshot_state()
@@ -204,12 +213,7 @@ class ComparatorView:
         self.initial_population = None
         self.next_snapshot = self.following = None
         if self.forecasts is not None:
-            self.forecasts = ForecastInputs(
-                self.forecasts.step_seconds,
-                metered_export_reserve=self.metered_export_reserve,
-                frozen_calibration=True,
-                initial_demand_kw=getattr(self, "startup_demand", None),
-            )
+            self.forecasts = self._new_forecast_inputs(self.forecasts.step_seconds)
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
         self.compiler.episode_start_time_step = (info or {}).get("episode_start_time_step", 0)
