@@ -12,6 +12,7 @@ from algorithms.comparators.rule_inputs import ThesisRBC
 from algorithms.configuration.common import ActionAuditConfig
 from algorithms.configuration.forecasts import ForecastRequest
 from algorithms.runtime.action_audit import RequestedActionAudit
+from algorithms.ti_marl.runtime.adapters import SimulatorAdapter
 from tests.ti_marl_fixtures import (
     SIGNALS,
     entity_payload,
@@ -38,6 +39,64 @@ def test_local_checks_preserve_complete_frame_and_site_order(tmp_path):
         reference, local = (compiler.compile(payload) for compiler in compilers)
         assert local == reference
         assert local.action_groups and local.constraints
+
+
+def test_direct_tables_follow_live_readings_and_fall_back_on_changes(tmp_path, monkeypatch):
+    sites = ("Building_1", "Building_2")
+    directory = write_typed_interfaces(tmp_path / "interfaces", sites)
+    reference, rules = [
+        cls(contract_version="ti_marl_v1", typed_interfaces_dir=directory)
+        for cls in (ComparatorCompiler, RuleCompiler)
+    ]
+    for compiler in (reference, rules):
+        compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+    reads = []
+    sample = SimulatorAdapter._samples
+
+    def count(adapter, payload, *args):
+        if adapter is rules.adapter:
+            reads.append(payload["meta"]["time_step"])
+        return sample(adapter, payload, *args)
+
+    monkeypatch.setattr(SimulatorAdapter, "_samples", count)
+    for step in range(10):
+        payload = entity_payload(sites, time_step=step, topology_version=int(step >= 6))
+        payload["tables"]["building"][0, 0] += step
+        payload["tables"]["storage"][1, 0] = step / 10
+        if step == 2:
+            payload["tables"]["building"][0, 0] = float("nan")
+        if step == 4:
+            status = stuck_sensor_status(duration=1, age=0)
+            status["active_events"][0]["fault_mode"] = "missing"
+            status["sensor_channels"][0].update(fault_mode="missing", availability="UNAVAILABLE")
+            payload["meta"]["runtime_status"] = status
+        if step >= 8:
+            payload["edges"]["charger_to_ev_connected_mask"][:] = 0
+            payload["meta"]["runtime_status"]["asset_connections"][0]["connection"] = "DISCONNECTED"
+        assert rules.compile(payload) == reference.compile(payload)
+        assert rules.adapter.tables is None and rules.adapter.full_samples is None
+    assert reads == [0, 2, 3, 4, 5, 6, 8]
+    # External consumers of the adapter still get a self-contained frame.
+    assert rules.adapter.to_frame(payload).samples == reference.adapter.to_frame(payload).samples
+
+
+def test_reattachment_rebinds_columns_without_changing_site_indices(tmp_path):
+    sites = ("Building_1", "Building_2")
+    compiler = RuleCompiler(
+        contract_version="ti_marl_v1",
+        typed_interfaces_dir=write_typed_interfaces(tmp_path / "interfaces", sites),
+    )
+    specs = entity_specs(sites)
+    compiler.attach_entity_specs(specs, seconds_per_time_step=900)
+    first = compiler.compile(entity_payload(sites))
+    payload = entity_payload(sites)
+    fields = specs["tables"]["building"]["features"]
+    fields[0], fields[1] = fields[1], fields[0]
+    table = payload["tables"]["building"]
+    table[:, [0, 1]] = table[:, [1, 0]]
+    compiler.attach_entity_specs(specs, seconds_per_time_step=900)
+    assert compiler.compile(payload) == first
+    assert compiler.compile(payload) == first
 
 
 def test_deferrable_names_follow_mutated_layout_and_do_not_leak_changes():

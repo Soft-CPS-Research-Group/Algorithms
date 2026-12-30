@@ -50,7 +50,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             self._operating_declarations[site] = declaration
             self._rating_sources[site] = sources
 
-    def _observation_parts(self, frame, samples, *args):
+    def _operating_inputs(self, frame, samples, *args):
         parts, paths = super()._observation_parts(frame, samples, *args)
         active_actuators = {(site, act.actuator_id) for site, act, _ in self._action_plan}
         active_sensors = set(active_actuators)
@@ -118,6 +118,12 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             ):
                 continue
             allowed.append(part)
+        return allowed, paths, received_notices, active_actuators, active_sensors
+
+    def _observation_parts(self, frame, samples, *args):
+        allowed, paths, received_notices, active_actuators, active_sensors = self._operating_inputs(
+            frame, samples, *args
+        )
         self._resolve_grid_contracts(frame.active_agent_ids, allowed)
         released = release_parts(
             allowed,
