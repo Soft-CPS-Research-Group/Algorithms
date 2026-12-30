@@ -152,6 +152,15 @@ class RuleAuditView(ComparatorView):
     """Prepare a single causal observation for the audit and a matching standalone RBC."""
 
     compiler_type = RuleCompiler
+    electrical_only = False
+
+    def set_audit_scope(self, scope):
+        self.electrical_only = scope == "electrical"
+
+    def _compile_outlook(self, payload, info):
+        # A new community can replace the compiler on attachment.
+        self.compiler.reservation_constraints = not self.electrical_only
+        return super()._compile_outlook(payload, info)
 
     def can_share(self, controller):
         model = controller.model

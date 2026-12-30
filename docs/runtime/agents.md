@@ -84,6 +84,14 @@ Python process from startup through the end of the audit. It includes the simula
 and any earlier episodes in that process. The value is null when unavailable.
 Compare single-episode jobs on the same hardware.
 
+The `ThesisLocalRBC` and `ThesisCommunityRBC` templates set
+`tracking.action_audit_scope: electrical`. Both measure requested and applied
+excess, corrections, disturbances and clipping at every interval. The summary
+counts each skipped future service feasibility check under `not_checked`.
+Use `full` to include the reservation check. Existing recipes that omit this
+setting retain the full audit. The independent `action_audit_step_export`
+setting controls which per-step records are written to disk.
+
 ## Training with several simulators
 
 Use `training.simulators: N` with the fixed-layout `MADDPG` stage. The default

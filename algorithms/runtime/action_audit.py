@@ -448,12 +448,21 @@ class RequestedActionAudit:
         self.step_export = controller.config.get("tracking", {}).get(
             "action_audit_step_export", "full"
         )
+        self.scope = controller.config.get("tracking", {}).get("action_audit_scope", "full")
+        configure = getattr(self.view, "set_audit_scope", None)
+        if configure is not None:
+            configure(self.scope)
+        elif self.scope != "full":
+            raise ValueError("This audit view requires full continuation checks")
         if self.step_export == "summary":
             self.path.unlink(missing_ok=True)
         self.first = True
 
     def _site(self, site, building, actions, limits):
-        result = {"continuation": "unknown", "requested_exceedance_kwh": None}
+        result = {
+            "continuation": "not_checked" if self.scope == "electrical" else "unknown",
+            "requested_exceedance_kwh": None,
+        }
         try:
             commands, devices = _requested_controls(
                 building, self.view.snapshot.groups_for(site), actions, self.seconds / 3600
@@ -472,6 +481,8 @@ class RequestedActionAudit:
                 )
         except ReservationUnavailable as exc:
             result["electrical_reason"] = str(exc)
+        if self.scope == "electrical":
+            return result
         try:
             domain = self.view.reservation(site, allow_partial_forecast_horizon=False)
             result["checked_horizon_seconds"] = domain.edges[-1]
@@ -593,7 +604,8 @@ class RequestedActionAudit:
                 checked["contract_rating_issue"] = rating_issue
                 checked["requested_exceedance_kwh"] = None
                 checked["electrical_reason"] = rating_issue
-                checked["continuation"] = "unknown"
+                if self.scope == "full":
+                    checked["continuation"] = "unknown"
 
             proposed = (
                 None
@@ -729,7 +741,9 @@ class RequestedActionAudit:
             rec_count = counts["reconciliation_changed"]
             rec_pairs = rec_count + counts["reconciliation_unchanged"]
             result = {
-                "site_decisions": sum(counts[s] for s in ("admissible", "inadmissible", "unknown")),
+                "site_decisions": sum(
+                    counts[s] for s in ("admissible", "inadmissible", "unknown", "not_checked")
+                ),
                 "counts": dict(counts),
                 "correction_numerator": corrected,
                 "correction_denominator": measured,
@@ -759,6 +773,8 @@ class RequestedActionAudit:
             "requested_power_basis": "controller_intent_before_equipment_limits",
             "periods": periods,
         }
+        if self.scope == "electrical":
+            summary["action_audit_scope"] = self.scope
         if self.decision_ns is not None:
             summary["process_peak_rss_bytes"] = _process_peak_rss_bytes()
         atomic_json(self.path.with_suffix(".summary.json"), summary)

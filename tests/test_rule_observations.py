@@ -1,5 +1,7 @@
 """Equivalence and isolation of the Chapter 7 rule observation path."""
 
+import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +10,7 @@ from algorithms.agents.rbc_agent import RulePolicyBase
 from algorithms.comparators.interface import ComparatorView
 from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.comparators.rule_compiler import RuleCompiler
-from algorithms.comparators.rule_inputs import ThesisRBC
+from algorithms.comparators.rule_inputs import RuleAuditView, ThesisRBC
 from algorithms.configuration.common import ActionAuditConfig
 from algorithms.configuration.forecasts import ForecastRequest
 from algorithms.runtime.action_audit import RequestedActionAudit
@@ -39,6 +41,92 @@ def test_local_checks_preserve_complete_frame_and_site_order(tmp_path):
         reference, local = (compiler.compile(payload) for compiler in compilers)
         assert local == reference
         assert local.action_groups and local.constraints
+
+
+def test_electrical_mode_preserves_readings_and_safety_during_faults(tmp_path):
+    sites = ["Building_1", "Building_2"]
+    directory = write_typed_interfaces(tmp_path / "interfaces", sites)
+    full, electrical = [
+        cls(contract_version="ti_marl_v1", typed_interfaces_dir=directory)
+        for cls in (ComparatorCompiler, RuleCompiler)
+    ]
+    electrical.reservation_constraints = False
+    for compiler in full, electrical:
+        compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+    for step in range(6):
+        status = stuck_sensor_status(duration=2, age=step - 2) if 2 <= step < 4 else None
+        payload = entity_payload(sites, time_step=step, runtime_status=status)
+        payload["tables"]["storage"][0, 0] = step / 10
+        expected = full.compile(payload)
+        assert expected.constraints
+        assert electrical.compile(payload) == replace(expected, constraints=())
+
+
+def test_full_checks_can_resume_on_the_same_rule_view(tmp_path, monkeypatch):
+    sites = ["Building_1", "Building_2"]
+    binding = tmp_path / "bindings.json"
+    binding.write_text("{}")
+    view = RuleAuditView(
+        ActionAuditConfig(
+            typed_interfaces_dir=str(write_typed_interfaces(tmp_path / "interfaces", sites)),
+            simulator_bindings_path=str(binding),
+        )
+    )
+    view.compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+    monkeypatch.setattr(view, "_prepare_outlook", lambda snapshot, *_: snapshot)
+    controller = SimpleNamespace(
+        config={"pipeline": [{"algorithm": "ThesisLocalRBC"}], "tracking": {}},
+        model=object(),
+        _entity_current_payload={},
+        env=SimpleNamespace(seconds_per_time_step=900),
+    )
+    for episode, scope in enumerate(("full", "electrical", "full")):
+        controller.config["tracking"]["action_audit_scope"] = scope
+        RequestedActionAudit(controller, view, episode, True, folder=tmp_path)
+        snapshot = view._compile_outlook(entity_payload(sites), {})
+        assert bool(snapshot.constraints) == (scope == "full")
+
+
+def test_electrical_audit_skips_solver_but_counts_requested_and_applied(tmp_path, monkeypatch):
+    from algorithms.runtime import action_audit
+
+    controller = SimpleNamespace(
+        config={
+            "pipeline": [{"algorithm": "ThesisCommunityRBC"}],
+            "tracking": {"action_audit_scope": "electrical", "action_audit_step_export": "summary"},
+        },
+        env=SimpleNamespace(seconds_per_time_step=900),
+    )
+    view = SimpleNamespace(
+        on_episode_start=lambda **kwargs: None,
+        set_audit_scope=lambda scope: None,
+        snapshot=SimpleNamespace(groups_for=lambda site: ()),
+        reservation=lambda *a, **k: pytest.fail("unexpected continuation check"),
+    )
+    audit = RequestedActionAudit(controller, view, 0, True, folder=tmp_path)
+    monkeypatch.setattr(action_audit, "_requested_controls", lambda *a: ({}, {}))
+    monkeypatch.setattr(action_audit, "_requested_measurement", lambda *a: {"exceedance_kwh": 0.5})
+    monkeypatch.setattr(action_audit, "read_applied_meter", lambda *a: {"exceedance_kwh": 0.1})
+    monkeypatch.setattr(action_audit, "_corrections", lambda *a: "corrected")
+    check = audit._site("site", None, {}, {})
+    check.update(
+        changed_by_controller=False, reconciliation="not_applicable", clipped_by_wrapper=False
+    )
+    audit.live["site"] = (None, 0, {}, ())
+    audit.after(
+        {"step": 0, "period": "episode", "sites": {"site": check}},
+        {"entity_action_execution": {"time_step": 0, "entries": []}},
+    )
+    audit.finish()
+    assert not audit.path.exists()
+    summary = json.loads(audit.path.with_suffix(".summary.json").read_text())
+    assert summary["action_audit_scope"] == "electrical"
+    period = summary["periods"]["episode"]
+    assert period["site_decisions"] == period["counts"]["not_checked"] == 1
+    assert "unknown" not in period["counts"]
+    assert period["correction_numerator"] == period["correction_denominator"] == 1
+    assert period["requested_exceedance_kwh"] == 0.5
+    assert period["applied_exceedance_kwh"] == 0.1
 
 
 def test_direct_tables_follow_live_readings_and_fall_back_on_changes(tmp_path, monkeypatch):

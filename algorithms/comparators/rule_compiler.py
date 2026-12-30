@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import groupby
-from math import copysign
+from math import copysign, isfinite
 from operator import attrgetter
 
 import numpy as np
@@ -62,6 +62,27 @@ class _RuleAdapter(SimulatorAdapter):
     direct = False
     tables = None
     full_samples = None
+    _owner_registry = None
+
+    @staticmethod
+    def _finite(value):
+        # SimulatorAdapter converts each table cell to a Python float first.
+        number = float(value)
+        return number if isfinite(number) else 0.0
+
+    def _owner_for_target(self, target_type, target_id):
+        # A connection event can be repeated every interval. Its target is
+        # resolved by the commissioned bindings, independently of live edges.
+        if self._owner_registry != self.registry.registry_hash:
+            self._owner_registry = self.registry.registry_hash
+            self._owners_by_target = {}
+        key = target_type, target_id
+        if key not in self._owners_by_target:
+            owner = super()._owner_for_target(target_type, target_id)
+            if owner is not None:
+                self._owners_by_target[key] = owner
+            return owner
+        return self._owners_by_target[key]
 
     def _samples(self, payload, rows, owners, agents, now, evidence, links, withheld):
         if self.direct:
@@ -113,6 +134,7 @@ class _RuleAdapter(SimulatorAdapter):
 
     def attach_entity_specs(self, *args, **kwargs):
         self.plan = None
+        self._owner_registry = None
         super().attach_entity_specs(*args, **kwargs)
 
 
@@ -126,9 +148,12 @@ def _by_owner(items):
 class RuleCompiler(ComparatorCompiler):
     """Keep global evidence and the service ledger, index local readings once per pass."""
 
+    reservation_constraints = True
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.adapter = _RuleAdapter(self.interface_registry, bindings=self.simulator_bindings)
+        self._safety_inputs = {}
 
     def compile(self, payload):
         self.adapter.direct = True
@@ -139,6 +164,20 @@ class RuleCompiler(ComparatorCompiler):
             self.adapter.full_samples = None
             self.adapter.direct = False
             self.adapter.layout = None
+
+    def _sample_validation(self, definition, sample):
+        # A vehicle connection can invalidate the layout. Validate scalar
+        # telemetry without a NumPy reduction for every field on that step.
+        if (
+            sample is not None
+            and sample.shape == (1,)
+            and len(sample.value) == 1
+            and not definition.dimensions
+            and sample.unit == definition.unit
+            and isfinite(float(sample.value[0]))
+        ):
+            return ()
+        return super()._sample_validation(definition, sample)
 
     def _operating_inputs(self, frame, samples, targets, links, assessments):
         layout = self.adapter.layout
@@ -178,6 +217,32 @@ class RuleCompiler(ComparatorCompiler):
         )
         return inputs
 
+    def _default_fail_safe(self, group, actuator, interface, parts, health):
+        # The default closure reads grid paths, connection and service fields.
+        # Storage and community checks use the complete parts mapping. All
+        # explicit actuator dependencies have already run on the full schema.
+        original, reduced = self._safety_inputs.get(interface.agent_id, (None, None))
+        if original is not interface:
+            sensors = tuple(
+                sensor
+                if sensor.sensor_type == "building_meter"
+                else replace(
+                    sensor,
+                    observations=tuple(
+                        obs
+                        for obs in sensor.observations
+                        if obs.observation_id == "connected_state"
+                        or any(
+                            word in obs.observation_id for word in ("soc", "departure", "schedule")
+                        )
+                    ),
+                )
+                for sensor in interface.sensors
+            )
+            reduced = replace(interface, sensors=sensors)
+            self._safety_inputs[interface.agent_id] = interface, reduced
+        return super()._default_fail_safe(group, actuator, reduced, parts, health)
+
     def _apply_safety(self, frame, groups, parts, path_health, evidence, assessments):
         readings = _by_owner(parts)
         checked, log = [], []
@@ -191,6 +256,10 @@ class RuleCompiler(ComparatorCompiler):
         return tuple(checked), tuple(log)
 
     def _constraints(self, frame, samples, groups, parts):
+        # The electrical audit reads site and phase ratings directly from the
+        # current contract and simulator. Only reservations need solver rows.
+        if not self.reservation_constraints:
+            return ()
         readings = _by_owner(parts)
         actuators = _by_owner(groups)
         limits = []
