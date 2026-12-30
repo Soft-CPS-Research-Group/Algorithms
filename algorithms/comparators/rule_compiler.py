@@ -254,7 +254,7 @@ class DirectComparatorCompiler(ComparatorCompiler):
 
     def _default_fail_safe(self, group, actuator, interface, parts, health):
         # The default closure reads grid paths, connection and service fields.
-        # Storage and community checks use the complete parts mapping. All
+        # Storage and community checks retain their sensor readings. All
         # explicit actuator dependencies have already run on the full schema.
         original, reduced = self._safety_inputs.get(interface.agent_id, (None, None))
         if original is not interface:
@@ -279,12 +279,50 @@ class DirectComparatorCompiler(ComparatorCompiler):
         return super()._default_fail_safe(group, actuator, reduced, parts, health)
 
     def _apply_safety(self, frame, groups, parts, path_health, evidence, assessments):
-        readings = _by_owner(parts)
+        # The comparator's grid closure uses the directional paths in path_health.
+        # Keep the actual readings used by the remaining defaults and by recovery
+        # of an unconfirmed output. Explicit dependencies still see every path.
+        readings = defaultdict(list)
+        for part in parts:
+            field = part.observation_id
+            if (
+                part.scope == "community"
+                or field
+                in {
+                    "connected_state",
+                    "applied_power_kw",
+                    "last_applied_power_kw",
+                    "current_step_power_kw",
+                }
+                or "soc" in field
+                or "departure" in field
+                or "schedule" in field
+            ):
+                readings[part.owner_agent_id].append(part)
+
+        # The outage rule is global, even for an item with an owner. Only
+        # partition ordinary owner-specific connection reports. Otherwise
+        # let the reference checks inspect the complete sequence in order.
+        local_evidence = defaultdict(list)
+        for item in evidence:
+            if (
+                item.agent_id is None
+                or item.fault_mode
+                or item.event_domain != EventDomain.ASSET_CONNECTION
+            ):
+                local_evidence = None
+                break
+            local_evidence[item.agent_id].append(item)
+
         checked, log = [], []
-        # Preserve the incoming order, including for non-contiguous owners.
         for site, batch in groupby(groups, attrgetter("owner_agent_id")):
             local, events = super()._apply_safety(
-                frame, tuple(batch), readings[site], path_health, evidence, assessments
+                frame,
+                tuple(batch),
+                readings[site],
+                path_health,
+                evidence if local_evidence is None else local_evidence[site],
+                assessments,
             )
             checked.extend(local)
             log.extend(events)

@@ -327,3 +327,68 @@ def test_only_matching_causal_observations_are_shared(tmp_path, algorithm, monke
         "algorithms.runtime.evaluation.model_modules", lambda *_: pytest.fail("module scan")
     )
     assert model.decide([], deterministic=True) == [[0], [1]]
+
+
+def test_rule_ev_context_is_only_reused_for_an_unchanged_input(monkeypatch):
+    from algorithms.agents.baseline_policies import RBCSmartLocalPolicy
+
+    rule = RBCSmartLocalPolicy.__new__(RBCSmartLocalPolicy)
+    rule._decision_ev_readings = {}
+    calls = []
+
+    def read(*args):
+        calls.append(args)
+        return {"soc": len(calls)}
+
+    monkeypatch.setattr(rule, "_read_ev_context", read)
+    row, cols, binding = object(), {}, object()
+    read_context = rule._connected_ev_context
+    read_context(0, row, cols, binding, "ev")["soc"] = 999
+    assert read_context(0, row, cols, binding, "ev") == {"soc": 1}
+    assert read_context(0, row, cols, object(), "ev") == {"soc": 2}
+    assert read_context(0, object(), cols, binding, "ev") == {"soc": 3}
+    rule._decision_ev_readings = None
+    assert read_context(0, row, cols, binding, "ev") == {"soc": 4}
+
+
+def test_local_safety_matches_reference_during_outage_and_actuator_recovery(tmp_path):
+    sites = ["Building_1", "Building_2"]
+    directory = write_typed_interfaces(tmp_path / "interfaces", sites)
+    original, direct = [
+        cls(contract_version="ti_marl_v1", typed_interfaces_dir=directory)
+        for cls in (ComparatorCompiler, DirectComparatorCompiler)
+    ]
+    for compiler in (original, direct):
+        compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+    for step in range(6):
+        frame = entity_payload(sites, time_step=step)
+        state = frame["meta"]["runtime_status"]
+        if step == 1:
+            state["actuator_channels"] = [
+                dict(
+                    event_id="storage-dropout",
+                    target_type="storage",
+                    target_id="Building_1/electrical_storage",
+                    target_feature="electrical_storage",
+                    availability="UNAVAILABLE",
+                    quality="INVALID",
+                    fault_mode="dropout",
+                )
+            ]
+        if step == 3:
+            state["asset_availability"] = [
+                dict(
+                    event_id="outage",
+                    target_type="district",
+                    target_id="*",
+                    target_feature="both",
+                    availability="UNAVAILABLE",
+                    quality="INVALID",
+                    fault_mode="grid_outage",
+                )
+            ]
+        expected = original.compile(frame)
+        assert direct.compile(frame) == expected
+        assert direct.checkpoint_state() == original.checkpoint_state()
+        if step in {1, 3}:
+            assert expected.closure_log

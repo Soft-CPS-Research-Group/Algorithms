@@ -68,7 +68,7 @@ class RuleInputs:
         array = np.asarray(series)[:, 1:96]
         quality = np.asarray(quality)[:, 1:96]
         values[:, : array.shape[1]] = np.where(
-            np.isin(quality, (ESTIMATED, PUBLISHED)), array, np.nan
+            (quality == ESTIMATED) | (quality == PUBLISHED), array, np.nan
         )
         return values
 

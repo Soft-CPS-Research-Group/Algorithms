@@ -202,18 +202,33 @@ _known_field = lru_cache(maxsize=1024)(released_field)
 
 
 def _derived(template, sources, function, *, update=replace):
-    if any(
-        p is None or not p.valid or len(p.values) != 1 or not math.isfinite(p.values[0])
-        for p in sources
-    ):
-        return update(
-            template,
-            values=(0.0,),
-            valid=False,
-            health=HealthState.MISSING,
-            validity_reasons=("observed_dependency_unavailable",),
-        )
-    value = function(*(p.values[0] for p in sources))
+    # Propagate validity, the worst health and oldest reading in a single
+    # pass. Derived fields often depend on the very same scalar meters.
+    args = []
+    health = HealthState.HEALTHY
+    age = None
+    estimated = False
+    for part in sources:
+        if (
+            part is None
+            or not part.valid
+            or len(part.values) != 1
+            or not math.isfinite(part.values[0])
+        ):
+            return update(
+                template,
+                values=(0.0,),
+                valid=False,
+                health=HealthState.MISSING,
+                validity_reasons=("observed_dependency_unavailable",),
+            )
+        args.append(part.values[0])
+        if part.health is not health and HEALTH_SEVERITY[part.health] > HEALTH_SEVERITY[health]:
+            health = part.health
+        if age is None or part.age_seconds > age:
+            age = part.age_seconds
+        estimated = estimated or part.estimated
+    value = function(*args)
     if value is None or not math.isfinite(value):
         return update(
             template,
@@ -227,11 +242,9 @@ def _derived(template, sources, function, *, update=replace):
         values=(float(value),),
         valid=True,
         validity_reasons=(),
-        health=max(
-            (p.health for p in sources), key=HEALTH_SEVERITY.get, default=HealthState.HEALTHY
-        ),
-        age_seconds=max((p.age_seconds for p in sources), default=0.0),
-        estimated=any(p.estimated for p in sources),
+        health=health,
+        age_seconds=0.0 if age is None else age,
+        estimated=bool(estimated),
     )
 
 
@@ -359,7 +372,7 @@ def _policy_reading(part, update):
     # Invalid channels keep their health and age, never the hidden value.
     if not part.valid:
         part = update(part, values=(0.0,) * len(part.values))
-    if (
+    if part.normalisation != "identity" and (
         part.unit in {"boolean", "fraction"}
         or part.observation_id.endswith(("_sin", "_cos"))
         or part.observation_id
@@ -464,6 +477,32 @@ def release_parts(
     return tuple(result)
 
 
+@lru_cache(maxsize=256)
+def _meter_routing(field):
+    """Only field names are static. Read the actual phase and rating each time."""
+    alias = {
+        "building_import_headroom_kw": "charging_building_headroom_kw",
+        "building_export_headroom_kw": "charging_building_export_headroom_kw",
+    }
+    match = _GRID_HEADROOM.fullmatch(alias.get(field, field))
+    phase_meter = re.fullmatch(r"charging_phase_(L[123])_power_kw", field)
+    if (
+        not match
+        and not phase_meter
+        and field
+        not in {
+            "net_power_kw",
+            "charging_total_service_power_kw",
+            "import_power_kw",
+            "export_power_kw",
+        }
+    ):
+        return None
+    phase = match[1] if match else phase_meter[1] if phase_meter else None
+    export = bool(match and match[2])
+    return bool(match), phase, export
+
+
 def _site_meter(
     part,
     fields,
@@ -499,26 +538,10 @@ def _site_meter(
             (pv, demand),
             lambda p, d: max(abs(p) - d, 0) / (hours if field.endswith("power_kw") else 1),
         )
-    alias = {
-        "building_import_headroom_kw": "charging_building_headroom_kw",
-        "building_export_headroom_kw": "charging_building_export_headroom_kw",
-    }
-    match = _GRID_HEADROOM.fullmatch(alias.get(field, field))
-    phase_meter = re.fullmatch(r"charging_phase_(L[123])_power_kw", field)
-    if (
-        not match
-        and not phase_meter
-        and field
-        not in {
-            "net_power_kw",
-            "charging_total_service_power_kw",
-            "import_power_kw",
-            "export_power_kw",
-        }
-    ):
+    routing = _meter_routing(field)
+    if routing is None:
         return part
-    phase = match[1] if match else phase_meter[1] if phase_meter else None
-    export = bool(match and match[2])
+    match, phase, export = routing
     rating = None
     if match:
         side = "export" if export else "import"
