@@ -1,0 +1,22 @@
+"""Isolate the c69c2e6 table reader on V5, keeping the original safety path."""
+
+from algorithms.comparators.operating_compiler import ComparatorCompiler
+from algorithms.comparators.rule_compiler import RuleCompiler
+
+
+class DirectObservations(RuleCompiler):
+    # This trial deliberately excludes the separate 47f17f2 indexing change.
+    _apply_safety = ComparatorCompiler._apply_safety
+    _constraints = ComparatorCompiler._constraints
+
+    def reset_runtime_state(self, *, new_environment=False):
+        self.adapter.plan = None
+        super().reset_runtime_state(new_environment=new_environment)
+
+    def restore_state(self, payload):
+        self.adapter.plan = None
+        super().restore_state(payload)
+
+    def load_checkpoint_state(self, payload):
+        self.adapter.plan = None
+        super().load_checkpoint_state(payload)

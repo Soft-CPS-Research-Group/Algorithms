@@ -10,6 +10,13 @@ import numpy as np
 
 def audit_view_for(config, view, settings):
     name = (config.get("metadata") or {}).get("run_name") or ""
+    if re.fullmatch(r"tm312-lab-gpu-tableaudit-7220[34]", name):
+        from algorithms.ti_marl.experiments.direct_observations import DirectObservations
+
+        class DirectAuditView(view):
+            compiler_type = DirectObservations
+
+        return DirectAuditView(settings)
     if not re.fullmatch(r"tm312-lab-gpu-audit-7220[34]", name):
         return view(settings)
     from algorithms.comparators.rule_compiler import RuleCompiler

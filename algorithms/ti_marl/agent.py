@@ -152,6 +152,21 @@ class TypedController(BaseAgent):
             from algorithms.comparators.operating_compiler import ComparatorCompiler
 
             compiler_class = ComparatorCompiler
+        table_trial = re.fullmatch(
+            r"tm312-lab-gpu-(tablesref|tables|tableaudit)-(7220[34])",
+            (config.get("metadata") or {}).get("run_name") or "",
+        )
+        if table_trial:
+            if (
+                self.method_variant != "V5-Choice-Critic"
+                or training_job_seed(config) != int(table_trial[2])
+                or (config.get("job") or {}).get("profile") != "train"
+            ):
+                raise ValueError("Unexpected configuration for the direct observation experiment")
+            if table_trial[1] == "tables":
+                from algorithms.ti_marl.experiments.direct_observations import DirectObservations
+
+                compiler_class = DirectObservations
         self.compiler = compiler_class(
             contract_version=str(hyper.get("contract_version", "ti_marl_v1")),
             typed_interfaces_dir=str(hyper.get("typed_interfaces_dir", "")),
@@ -1738,7 +1753,7 @@ class TypedController(BaseAgent):
             ),
         }
         name = (self.config.get("metadata") or {}).get("run_name") or ""
-        timed = re.fullmatch(r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural)-(7220[34])", name)
+        timed = re.fullmatch(r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit)-(7220[34])", name)
         if timed:
             arm, seed = timed[1], training_job_seed(self.config)
             if int(timed[2]) != seed or (
@@ -1777,7 +1792,7 @@ class TypedController(BaseAgent):
         if payload.get("format") != "ti_marl_checkpoint_v1":
             raise ValueError("Unsupported TIMARL checkpoint format")
         name = (self.config.get("metadata") or {}).get("run_name") or ""
-        timed = re.fullmatch(r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural)-(7220[34])(-e[345])?", name)
+        timed = re.fullmatch(r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit)-(7220[34])(-e[345])?", name)
         if "lab" in payload or timed:
             if not timed or not timed[3] or payload.get("step") != 1631:
                 raise ValueError("Timing checkpoints are for matched evaluation only")
