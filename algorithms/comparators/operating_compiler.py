@@ -23,6 +23,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
     observed_view = "chapter7_v5"
     native_policy_price_only = False
     episode_start_time_step = 0
+    update_reading = staticmethod(replace)
 
     def _constraint_declaration(self, agent_id):
         return self._operating_declarations[agent_id]
@@ -133,6 +134,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             declarations=self._operating_declarations,
             received_notices=received_notices,
             native_policy_price_only=self.native_policy_price_only,
+            update=self.update_reading,
             active_actuators=active_actuators,
             active_sensors=active_sensors,
         )

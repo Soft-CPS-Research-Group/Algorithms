@@ -1,6 +1,7 @@
 """Fixed inventory rows, their mixed action masks and the shared reconciliation."""
 
 from dataclasses import dataclass
+from itertools import chain
 
 import numpy as np
 
@@ -211,9 +212,13 @@ class InventoryLayout:
         result = np.zeros((len(self.sites), self.input_size), dtype=np.float32)
         for i, site in enumerate(self.sites):
             values = readings(snapshot, site)
-            for j, key in enumerate(self.features[site]):
-                start = READING_WIDTH * j
-                result[i, start : start + READING_WIDTH] = values.get(key, EMPTY_READING)
+            # Keep trained column order and the explicit missing-slot encoding.
+            # Fill the section in one write instead of slicing per scalar.
+            ordered = [values.get(key, EMPTY_READING) for key in self.features[site]]
+            size = READING_WIDTH * len(ordered)
+            result[i, :size] = np.fromiter(
+                chain.from_iterable(ordered), dtype=np.float32, count=size
+            )
             groups = {g.group_id: g for g in snapshot.groups_for(site)}
             section = topology_width(self.action_slots, self.group_limits)
             start = self.input_size - OUTLOOK_WIDTH - section - self.action_slots * GROUP_WIDTH

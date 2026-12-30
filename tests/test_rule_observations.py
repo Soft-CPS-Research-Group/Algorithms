@@ -1,15 +1,17 @@
 """Equivalence and isolation of the Chapter 7 rule observation path."""
 
 import json
+import math
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from algorithms.agents.rbc_agent import RulePolicyBase
+from algorithms.comparators.hybrid import HybridComparator
 from algorithms.comparators.interface import ComparatorView
 from algorithms.comparators.operating_compiler import ComparatorCompiler
-from algorithms.comparators.rule_compiler import RuleCompiler
+from algorithms.comparators.rule_compiler import DirectComparatorCompiler, RuleCompiler
 from algorithms.comparators.rule_inputs import RuleAuditView, ThesisRBC
 from algorithms.configuration.common import ActionAuditConfig
 from algorithms.configuration.forecasts import ForecastRequest
@@ -41,6 +43,69 @@ def test_local_checks_preserve_complete_frame_and_site_order(tmp_path):
         reference, local = (compiler.compile(payload) for compiler in compilers)
         assert local == reference
         assert local.action_groups and local.constraints
+
+
+def test_direct_readings_keep_signed_zero_and_do_not_mutate_previous_frames(tmp_path):
+    sites = ["Building_1", "Building_2"]
+    directory = write_typed_interfaces(tmp_path / "interfaces", sites)
+    compiler = DirectComparatorCompiler(
+        contract_version="ti_marl_v1", typed_interfaces_dir=directory
+    )
+    compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+    frames = []
+    for step, value in enumerate((0.0, -0.0, 0.75)):
+        payload = entity_payload(sites, time_step=step)
+        payload["tables"]["building"][0, 0] = value
+        frames.append(compiler.compile(payload))
+    readings = [
+        next(p for p in frame.parts_for(sites[0]) if p.observation_id == "non_shiftable_load")
+        for frame in frames
+    ]
+    assert [p.values[0] for p in readings] == [0, 0, 0.75]
+    assert [math.copysign(1, p.values[0]) for p in readings] == [1, -1, 1]
+    assert readings[1] == replace(readings[0], values=(-0.0,))
+    assert readings[1] is not readings[0]
+
+
+def test_direct_compiler_revalidates_inputs_after_restore_and_reset(tmp_path):
+    sites = ["Building_1", "Building_2"]
+    compiler = DirectComparatorCompiler(
+        contract_version="ti_marl_v1",
+        typed_interfaces_dir=write_typed_interfaces(tmp_path / "interfaces", sites),
+    )
+    compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+    for step in range(3):
+        compiler.compile(entity_payload(sites, time_step=step))
+        assert compiler.adapter.plan is not None
+        if step == 0:
+            compiler.restore_state(compiler.snapshot_state())
+        elif step == 1:
+            compiler.load_checkpoint_state(compiler.checkpoint_state())
+        else:
+            compiler.reset_runtime_state()
+        assert compiler.adapter.plan is None
+
+
+def test_direct_comparator_audit_is_independent_and_keeps_reservations(tmp_path):
+    binding = tmp_path / "bindings.json"
+    binding.write_text("{}")
+    settings = ActionAuditConfig(
+        typed_interfaces_dir=str(write_typed_interfaces(tmp_path / "interfaces")),
+        simulator_bindings_path=str(binding),
+    )
+    actor = HybridComparator.__new__(HybridComparator)
+    ComparatorView.__init__(actor, settings)
+    audit = ComparatorView.for_audit(settings, actor)
+    assert type(actor.compiler) is type(audit.compiler) is DirectComparatorCompiler
+    assert actor.compiler is not audit.compiler
+    assert actor.compiler.health_deriver is not audit.compiler.health_deriver
+    assert actor.compiler.adapter is not audit.compiler.adapter
+    assert not hasattr(audit, "can_share") and not hasattr(audit, "set_audit_scope")
+    for name in ("NormalTargetPolicy", "LocalMPC", "MILP", "TIMARL"):
+        view = ComparatorView.for_audit(settings, SimpleNamespace(agent_name=name))
+        assert type(view.compiler) is (
+            ComparatorCompiler if name == "TIMARL" else DirectComparatorCompiler
+        )
 
 
 def test_electrical_mode_preserves_readings_and_safety_during_faults(tmp_path):

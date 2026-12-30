@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from algorithms.agents.base_agent import BaseAgent
 from algorithms.comparators.nominal_forecasts import build_nominal_forecast_archive
 from algorithms.comparators.operating_compiler import ComparatorCompiler
+from algorithms.comparators.rule_compiler import DirectComparatorCompiler
 from algorithms.runtime.randomness import training_job_seed
 from algorithms.ti_marl.operational import OperatingControl
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
@@ -91,7 +92,15 @@ class ComparatorView:
     def for_audit(cls, settings, model):
         from algorithms.comparators.rule_inputs import RuleAuditView, ThesisRBC
 
-        return RuleAuditView(settings) if type(model) is ThesisRBC else cls(settings)
+        if type(model) is ThesisRBC:
+            return RuleAuditView(settings)
+        if isinstance(model, ComparatorInterface) or getattr(model, "agent_name", None) in {
+            "NormalTargetPolicy",
+            "LocalMPC",
+            "MILP",
+        }:
+            return _IndependentComparatorAudit(settings)
+        return cls(settings)
 
     def __init__(self, settings):
         self.settings = settings
@@ -296,7 +305,14 @@ class ComparatorView:
         )
 
 
+class _IndependentComparatorAudit(ComparatorView):
+    """Use a separate compiler, service ledger and forecast history for the audit."""
+
+    compiler_type = DirectComparatorCompiler
+
+
 class ComparatorInterface(ComparatorView, BaseAgent):
+    compiler_type = DirectComparatorCompiler
     requires_entity_observation_context = True
     requires_final_pipeline_stage = True
     _use_raw_observations = True

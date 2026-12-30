@@ -1,4 +1,4 @@
-"""Site-local compilation of the reference rules' operating limits."""
+"""Direct observation and site-local limits for Chapter 7 comparators."""
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -12,7 +12,30 @@ import numpy as np
 from algorithms.comparators.observed_view import released_field
 from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.ti_marl.contracts.enums import EventDomain
+from algorithms.ti_marl.contracts.models import ObservationPart
 from algorithms.ti_marl.runtime.adapters import SimulatorAdapter
+
+_PLAIN_READING = "__dict__" in vars(ObservationPart) and not hasattr(
+    ObservationPart, "__post_init__"
+)
+
+
+def _update_reading(part, **changes):
+    """Shallow structural copy of one immutable scalar observation.
+
+    ObservationPart is a plain frozen data record. All fields are constructor
+    fields and its nested values are immutable. Copy the field dictionary in
+    one operation, keeping the previous snapshot and any signed zeros intact.
+    """
+    if (
+        not _PLAIN_READING
+        or type(part) is not ObservationPart
+        or not changes.keys() <= vars(part).keys()
+    ):
+        return replace(part, **changes)
+    result = object.__new__(ObservationPart)
+    object.__setattr__(result, "__dict__", vars(part) | changes)
+    return result
 
 
 @dataclass(frozen=True)
@@ -48,14 +71,14 @@ class _TablePlan:
                 if value != original or (
                     value == 0 and copysign(1, value) != copysign(1, original)
                 ):
-                    part = replace(part, values=(value,))
+                    part = _update_reading(part, values=(value,))
             readings.append(part)
         # Both release and the service ledger update path health in place.
         return readings, self.paths.copy(), set(), self.actuators, self.sensors
 
 
 class _RuleAdapter(SimulatorAdapter):
-    """Only the in-process RBC compiler may consume a frame backed by entity tables."""
+    """Only the attached compiler may consume a frame backed by entity tables."""
 
     plan = None
     layout = None
@@ -145,15 +168,27 @@ def _by_owner(items):
     return sites
 
 
-class RuleCompiler(ComparatorCompiler):
+class DirectComparatorCompiler(ComparatorCompiler):
     """Keep global evidence and the service ledger, index local readings once per pass."""
 
-    reservation_constraints = True
+    update_reading = staticmethod(_update_reading)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.adapter = _RuleAdapter(self.interface_registry, bindings=self.simulator_bindings)
         self._safety_inputs = {}
+
+    def reset_runtime_state(self, **kwargs):
+        super().reset_runtime_state(**kwargs)
+        self.adapter.plan = None
+
+    def restore_state(self, payload):
+        super().restore_state(payload)
+        self.adapter.plan = None
+
+    def load_checkpoint_state(self, payload):
+        super().load_checkpoint_state(payload)
+        self.adapter.plan = None
 
     def compile(self, payload):
         self.adapter.direct = True
@@ -256,10 +291,6 @@ class RuleCompiler(ComparatorCompiler):
         return tuple(checked), tuple(log)
 
     def _constraints(self, frame, samples, groups, parts):
-        # The electrical audit reads site and phase ratings directly from the
-        # current contract and simulator. Only reservations need solver rows.
-        if not self.reservation_constraints:
-            return ()
         readings = _by_owner(parts)
         actuators = _by_owner(groups)
         limits = []
@@ -275,3 +306,14 @@ class RuleCompiler(ComparatorCompiler):
                 )
             )
         return tuple(limits)
+
+
+class RuleCompiler(DirectComparatorCompiler):
+    """Only the reference RBCs may omit reservation rows for the electrical audit."""
+
+    reservation_constraints = True
+
+    def _constraints(self, frame, samples, groups, parts):
+        if not self.reservation_constraints:
+            return ()
+        return super()._constraints(frame, samples, groups, parts)
