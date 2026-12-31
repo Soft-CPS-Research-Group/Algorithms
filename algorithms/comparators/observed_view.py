@@ -370,8 +370,18 @@ def _policy_reading(part, update):
             validity_reasons=("outside_observed_range",),
         )
     # Invalid channels keep their health and age, never the hidden value.
-    if not part.valid:
+    if not part.valid and not (
+        len(part.values) == 1
+        and type(part.values[0]) is float
+        and part.values[0] == 0.0
+        and math.copysign(1.0, part.values[0]) > 0
+    ):
         part = update(part, values=(0.0,) * len(part.values))
+    return policy_normalisation(part, update)
+
+
+def policy_normalisation(part, update):
+    """Apply the policy's fixed scale independently of measurement validity."""
     if part.normalisation != "identity" and (
         part.unit in {"boolean", "fraction"}
         or part.observation_id.endswith(("_sin", "_cos"))

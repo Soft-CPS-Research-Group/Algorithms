@@ -301,21 +301,20 @@ class ComparatorCompiler(TypedInterfaceCompiler):
         filtered = announced_runtime_status(meta.get("runtime_status") or {})
         return super().compile({**payload, "meta": {**meta, "runtime_status": filtered}})
 
+    def _entities(self, items):
+        # Expose only physical inventory. Removing EV rows before the
+        # per-type numbering cannot change the row of any other type.
+        return tuple(
+            replace(e, feature_names=(), values=())
+            for e in super()._entities(item for item in items if item.entity_type != "ev")
+        )
+
+    def _modules(self, items):
+        return super()._modules(item for item in items if item.entity_type != "ev")
+
     def compile_frame(self, frame):
         snapshot = super().compile_frame(frame)
-        # Preserve the physical equipment inventory. Direct EV rows and the raw
-        # simulator tables must never be available to a central critic.
-        entities = tuple(
-            replace(e, feature_names=(), values=())
-            for e in snapshot.entities
-            if e.entity_type != "ev"
-        )
-        return replace(
-            snapshot,
-            entities=entities,
-            electrical_declarations=self._operating_declarations,
-            modules=tuple(m for m in snapshot.modules if m.module_type != "ev"),
-        )
+        return replace(snapshot, electrical_declarations=self._operating_declarations)
 
 
 class TariffOnlyComparatorCompiler(ComparatorCompiler):

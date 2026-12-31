@@ -9,7 +9,7 @@ from operator import attrgetter
 
 import numpy as np
 
-from algorithms.comparators.observed_view import released_field
+from algorithms.comparators.observed_view import policy_normalisation, released_field
 from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.ti_marl.contracts.enums import EventDomain
 from algorithms.ti_marl.contracts.models import ObservationPart
@@ -187,6 +187,38 @@ class DirectComparatorCompiler(ComparatorCompiler):
         super().__init__(**kwargs)
         self.adapter = _RuleAdapter(self.interface_registry, bindings=self.simulator_bindings)
         self._safety_inputs = {}
+        self._inventory_layout = None
+        self._module_layout = None
+        self._dependency_registry = None
+
+    def _dependencies(self):
+        # Dependency descriptions contain only commissioned interface data.
+        # Their evaluation against live path health still runs on every step.
+        registry = self.interface_registry.registry_hash
+        if self._dependency_registry != registry:
+            self._declared_dependencies = super()._dependencies()
+            self._dependency_registry = registry
+        return self._declared_dependencies
+
+    def _entities(self, items):
+        # Only the adapter's table frames have a validated layout and always
+        # active inventory rows. External frames may change individual flags.
+        layout = self.adapter.layout
+        if layout is None:
+            return super()._entities(items)
+        if self._inventory_layout != layout:
+            self._public_entities = super()._entities(items)
+            self._inventory_layout = layout
+        return self._public_entities
+
+    def _modules(self, items):
+        layout = self.adapter.layout
+        if layout is None:
+            return super()._modules(items)
+        if self._module_layout != layout:
+            self._public_modules = super()._modules(items)
+            self._module_layout = layout
+        return self._public_modules
 
     def reset_runtime_state(self, **kwargs):
         super().reset_runtime_state(**kwargs)
@@ -334,6 +366,11 @@ class DirectComparatorCompiler(ComparatorCompiler):
                 kind = sample.source_entity_type
                 row = layout.rows[kind, sample.source_entity_id]
                 source = kind, row, indices[kind, sample.source_feature]
+            # The scale depends only on the commissioned unit and name.
+            # Keep raw values here. Range checks, masking and derivation
+            # still run at release time, including on an unchanged column.
+            if not self.native_policy_price_only:
+                part = policy_normalisation(part, self.update_reading)
             columns.append((part, source))
         return columns
 

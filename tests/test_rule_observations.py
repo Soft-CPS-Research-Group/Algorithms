@@ -312,6 +312,79 @@ def test_ev_move_refreshes_both_sites_only(tmp_path, monkeypatch):
     assert visits == [sites, sites[:2], sites[:2]]
 
 
+def test_inventory_reuse_does_not_cache_measurements_or_external_flags(tmp_path):
+    sites = ("Building_1", "Building_2")
+    directory = write_typed_interfaces(tmp_path / "interfaces", sites)
+    reference, direct = [
+        cls(contract_version="ti_marl_v1", typed_interfaces_dir=directory)
+        for cls in (ComparatorCompiler, RuleCompiler)
+    ]
+    for compiler in (reference, direct):
+        compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+    first, second = (entity_payload(sites, time_step=step) for step in (0, 1))
+    second["tables"]["building"][0, 0] += 2
+    second["edges"]["charger_to_ev_connected_mask"][:] = 0
+    original = direct.compile(first)
+    assert original == reference.compile(first)
+    current = direct.compile(second)
+    assert current == reference.compile(second)
+    assert current.entities is original.entities
+    assert current.modules is original.modules
+    assert current.dependencies is original.dependencies
+    assert current.observation_parts != original.observation_parts
+    assert all(
+        not e.values and not e.feature_names and e.entity_type != "ev" for e in current.entities
+    )
+    assert all(m.module_type != "ev" for m in current.modules)
+
+    # A caller-supplied frame has no table layout guarantee.
+    frame = direct.adapter.to_frame(entity_payload(sites, time_step=2))
+    frame = replace(
+        frame,
+        entities=tuple(
+            replace(e, active=False) if e.entity_type == "building" else e for e in frame.entities
+        ),
+    )
+    external = direct.compile_frame(frame)
+    assert external == reference.compile_frame(frame)
+    assert external.modules != current.modules
+    changed = entity_payload(sites, time_step=3)
+    changed["tables"]["pv"] = changed["tables"]["building"][:1, :1]
+    specs = entity_specs(sites)
+    specs["tables"]["pv"]["ids"] = ["new_panel"]
+    changed["edges"]["building_to_pv"] = [[1, 0]]
+    for compiler in (reference, direct):
+        compiler.attach_entity_specs(specs, seconds_per_time_step=900)
+    attached = direct.compile(changed)
+    assert attached == reference.compile(changed)
+    assert any(
+        e.entity_id == "new_panel" and e.owner_agent_id == sites[1] for e in attached.entities
+    )
+
+
+def test_cached_scale_keeps_live_range_checks_and_recovery(tmp_path):
+    sites = ("Building_1", "Building_2")
+    directory = write_typed_interfaces(tmp_path / "interfaces", sites)
+    reference, direct = [
+        cls(contract_version="ti_marl_v1", typed_interfaces_dir=directory)
+        for cls in (ComparatorCompiler, RuleCompiler)
+    ]
+    for compiler in (reference, direct):
+        compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+    readings = []
+    for step, value in enumerate((0.5, 0.5, 0.5, 1.25, -0.0, 0.5)):
+        payload = entity_payload(sites, time_step=step)
+        payload["tables"]["storage"][1, 0] = value
+        frame = direct.compile(payload)
+        assert frame == reference.compile(payload)
+        readings.append(next(p for p in frame.parts_for(sites[1]) if p.observation_id == "soc"))
+    assert readings[1] is readings[2]
+    assert all(p.normalisation == "identity" for p in readings)
+    assert not readings[3].valid and readings[3].values == (0.0,)
+    assert readings[4].valid and math.copysign(1, readings[4].values[0]) == -1
+    assert readings[5] == readings[0]
+
+
 def test_reattachment_rebinds_columns_without_changing_site_indices(tmp_path):
     sites = ("Building_1", "Building_2")
     compiler = RuleCompiler(
