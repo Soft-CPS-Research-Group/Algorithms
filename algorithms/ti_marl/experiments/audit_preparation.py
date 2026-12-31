@@ -6,6 +6,7 @@ from time import perf_counter
 from algorithms.comparators.rule_compiler import RuleCompiler
 from algorithms.ti_marl.experiments.direct_observations import DirectObservations
 from algorithms.ti_marl.experiments.forecast_grid import AlignedForecastInputs
+from algorithms.ti_marl.experiments.integrated import PROOF_ARMS
 from algorithms.ti_marl.experiments.observation_fields import _update_reading
 
 
@@ -40,10 +41,14 @@ class AuditTimer:
         } | {f"Runtime/audit_{key}": count for key, count in self.proofs.items()}
 
 
-def profiled_audit(view, settings, *, fast, proof=False):
+class RegistryAuditCompiler(AuditCompiler):
+    reuse_declarations = True
+
+
+def profiled_audit(view, settings, *, fast, proof=False, reuse_declarations=False):
     class ProfiledAudit(view):
         if fast:
-            compiler_type = AuditCompiler
+            compiler_type = RegistryAuditCompiler if reuse_declarations else AuditCompiler
             forecast_type = AlignedForecastInputs
 
         def on_episode_start(self, **kwargs):
@@ -54,7 +59,7 @@ def profiled_audit(view, settings, *, fast, proof=False):
         if proof:
 
             def take_audit_witnesses(self, model):
-                if not self._training or getattr(model, "_integrated_arm", None) not in ("auditproof", "rolloutcuda"):
+                if not self._training or getattr(model, "_integrated_arm", None) not in PROOF_ARMS:
                     return {}
                 return (model._pending or {}).pop("audit_witnesses", {})
 

@@ -44,7 +44,7 @@ def device(request, monkeypatch):
 
 @pytest.mark.parametrize("seed", [72203, 72204])
 def test_actor_inputs_arm_identity(tmp_path, seed):
-    for arm in ("integratedref", "integrated", "actorcuda", "auditproof", "rolloutcuda"):
+    for arm in ("integratedref", "integrated", "actorcuda", "auditproof", "rolloutcuda", "registrycuda"):
         name = f"tm312-lab-gpu-{arm}-{seed}"
         model = _model(tmp_path, name, seed)
         fast = arm != "integratedref"
@@ -52,9 +52,10 @@ def test_actor_inputs_arm_identity(tmp_path, seed):
         assert model._boundary_bootstrap == model._reuse_signal_snapshot == fast
         assert model.actor.skip_unused_replay_prefixes == fast
         assert model.actor.pack_action_draws == model.learner.actor_read_graphs == (
-            arm in ("actorcuda", "auditproof", "rolloutcuda")
+            arm in ("actorcuda", "auditproof", "rolloutcuda", "registrycuda")
         )
-        assert model.learner.rollout_cuda == (arm == "rolloutcuda")
+        assert model.learner.rollout_cuda == (arm in ("rolloutcuda", "registrycuda"))
+        assert getattr(model.compiler, "reuse_declarations", False) == (arm == "registrycuda")
         file = model.save_checkpoint(tmp_path / arm, 1631)
         payload = torch.load(file, map_location="cpu", weights_only=False)
         assert payload["lab"] == dict(arm=arm, seed=seed, run_name=name, version=1)

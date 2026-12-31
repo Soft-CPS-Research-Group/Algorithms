@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
 _TIMING_TRIAL_NAME = (
     r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit|"
-    r"integratedref|integrated|actorcuda|auditproof|rolloutcuda)-(7220[34])"
+    r"integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda)-(7220[34])"
 )
 
 
@@ -1023,7 +1023,7 @@ class TypedController(BaseAgent):
         if self.group_critic is not None:
             self.group_critic.eval()
         actor_options = {}
-        if self._integrated_arm in ("auditproof", "rolloutcuda") and not deterministic:
+        if self._integrated_arm in ("auditproof", "rolloutcuda", "registrycuda") and not deterministic:
             actor_options["audit_witnesses"] = {}
         if self.thesis_method:
             actor_options["decision_deadline"] = self._decision_deadline

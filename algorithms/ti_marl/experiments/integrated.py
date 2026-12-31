@@ -4,8 +4,11 @@ import re
 
 from algorithms.runtime.randomness import training_job_seed
 
-FAST_ARMS = ("integrated", "actorcuda", "auditproof", "rolloutcuda")
-_NAME = re.compile(r"tm312-lab-gpu-(integratedref|integrated|actorcuda|auditproof|rolloutcuda)-(7220[34])")
+ROLLOUT_ARMS = ("rolloutcuda", "registrycuda")
+PROOF_ARMS = ("auditproof", *ROLLOUT_ARMS)
+ACTOR_ARMS = ("actorcuda", *PROOF_ARMS)
+FAST_ARMS = ("integrated", *ACTOR_ARMS)
+_NAME = re.compile(r"tm312-lab-gpu-(integratedref|" + "|".join(FAST_ARMS) + r")-(7220[34])")
 
 
 def training_arm(config, hyper):
@@ -44,8 +47,10 @@ def configure(model):
     ):
         raise ValueError("Unexpected architecture for integrated V5 timing")
     fast = model._integrated_arm in FAST_ARMS
-    actor_cuda = model._integrated_arm in ("actorcuda", "auditproof", "rolloutcuda")
-    model.learner.rollout_cuda = model._integrated_arm == "rolloutcuda"
+    actor_cuda = model._integrated_arm in ACTOR_ARMS
+    model.learner.rollout_cuda = model._integrated_arm in ROLLOUT_ARMS
+    if fast:
+        model.compiler.reuse_declarations = model._integrated_arm == "registrycuda"
     model.actor.pack_action_draws = actor_cuda
     model.learner.actor_read_graphs = actor_cuda
     model.aligned_forecast_grid = fast
@@ -68,10 +73,11 @@ def check_identity(model, arm):
     from algorithms.ti_marl.experiments.observation_fields import DirectFieldCompiler
 
     fast = arm in FAST_ARMS
-    actor_cuda = arm in ("actorcuda", "auditproof", "rolloutcuda")
+    actor_cuda = arm in ACTOR_ARMS
     if (
         arm != model._integrated_arm
-        or model.learner.rollout_cuda != (arm == "rolloutcuda")
+        or model.learner.rollout_cuda != (arm in ROLLOUT_ARMS)
+        or getattr(model.compiler, "reuse_declarations", False) != (arm == "registrycuda")
         or model.actor.pack_action_draws != actor_cuda
         or model.learner.actor_read_graphs != actor_cuda
         or type(model.compiler) is not (DirectFieldCompiler if fast else ComparatorCompiler)

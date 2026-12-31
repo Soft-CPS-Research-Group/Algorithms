@@ -35,15 +35,16 @@ def controller(path, arm, *, evaluate=False):
         "actorcuda",
         "auditproof",
         "rolloutcuda",
+        "registrycuda",
     ),
 )
 def test_timing_checkpoint_identity(tmp_path, arm):
     actor = controller(tmp_path / "source", arm)
     assert actor._boundary_bootstrap == (
-        arm in ("boundary", "integrated", "actorcuda", "auditproof", "rolloutcuda")
+        arm in ("boundary", "integrated", "actorcuda", "auditproof", "rolloutcuda", "registrycuda")
     )
     assert actor._reuse_signal_snapshot == (
-        arm in ("reuse", "integrated", "actorcuda", "auditproof", "rolloutcuda")
+        arm in ("reuse", "integrated", "actorcuda", "auditproof", "rolloutcuda", "registrycuda")
     )
     file = actor.save_checkpoint(tmp_path / "weights", 1631)
     target = controller(tmp_path / "target", arm, evaluate=True)
@@ -59,6 +60,7 @@ def test_timing_checkpoint_identity(tmp_path, arm):
         "actorcuda": "auditproof",
         "auditproof": "actorcuda",
         "rolloutcuda": "auditproof",
+        "registrycuda": "rolloutcuda",
     }.get(arm, "boundary")
     with pytest.raises(ValueError, match="Mismatched timing"):
         controller(tmp_path / "other", other, evaluate=True).load_checkpoint(file)
