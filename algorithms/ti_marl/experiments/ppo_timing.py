@@ -31,6 +31,10 @@ class PhaseTimer:
             {
                 "steps": steps,
                 "graphs": marks.get("graphs", 0),
+                **({"actor_graphs": marks["actor_graphs"]} if "actor_graphs" in marks else {}),
+                **(
+                    {"density_graphs": marks["density_graphs"]} if "density_graphs" in marks else {}
+                ),
                 "seconds": end - start,
                 "returns_seconds": critic - start,
                 "critic_seconds": credit - critic,

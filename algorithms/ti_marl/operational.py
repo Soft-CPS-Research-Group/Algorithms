@@ -37,7 +37,7 @@ class OperatingControl:
         super().__init__(config)
         hyper = config["algorithm"]["hyperparameters"]
         run_name = str((config.get("metadata") or {}).get("run_name", ""))
-        self._reuse_signal_snapshot = self._integrated_arm == "integrated" or bool(
+        self._reuse_signal_snapshot = self._integrated_fast or bool(
             re.fullmatch(r"tm312-lab-gpu-reuse-7220[34](?:-e[345])?", run_name)
         )
         self.manager = None

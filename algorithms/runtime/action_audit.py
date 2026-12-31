@@ -410,7 +410,7 @@ class RequestedActionAudit:
             self.path.unlink(missing_ok=True)
         self.first = True
 
-    def _site(self, site, building, actions, limits):
+    def _site(self, site, building, actions, limits, *, witness=None):
         result = {"continuation": "unknown", "requested_exceedance_kwh": None}
         try:
             commands, devices = _requested_controls(
@@ -431,7 +431,10 @@ class RequestedActionAudit:
         except ReservationUnavailable as exc:
             result["electrical_reason"] = str(exc)
         try:
-            domain = self.view.reservation(site, allow_partial_forecast_horizon=False)
+            if witness is None:
+                domain = self.view.reservation(site, allow_partial_forecast_horizon=False)
+            else:
+                domain = self.view.reservation_for_request(site, commands, witness)
             result["checked_horizon_seconds"] = domain.edges[-1]
             result["service_status"] = domain.service_status
             result["protected_fraction"] = domain.protected
@@ -488,12 +491,15 @@ class RequestedActionAudit:
             controller._attach_model_environment_metadata(model=self.view)
             self.layout = controller._entity_topology_version
         payload = controller._entity_current_payload
+        take = getattr(self.view, "take_audit_witnesses", None)
+        witnesses = take(controller.model) if take is not None else {}
         # The independent reference must never see a perfect controller's future.
         if (
             payload.get("meta", {}).get("forecast_observations", {}).get("method")
             == "actual_future"
         ):
             payload = {key: value for key, value in payload.items() if key != "forecasts"}
+            witnesses = {}
         self.view.set_entity_observation_context(
             observation_payload=payload,
             info=controller._timed_entity_info(controller._entity_current_info),
@@ -530,7 +536,7 @@ class RequestedActionAudit:
             building = buildings[site]
             self.live[site] = capture_applied_meter(building)
             _, _, limits, _ = self.live[site]
-            checked = self._site(site, building, actions, limits)
+            checked = self._site(site, building, actions, limits, witness=witnesses.get(site))
             declaration = (getattr(self.view.snapshot, "electrical_declarations", None) or {}).get(
                 site, {}
             )

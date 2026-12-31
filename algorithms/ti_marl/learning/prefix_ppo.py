@@ -82,6 +82,7 @@ class PrefixPPO:
         self.critic = critic
         self.variant = actor.variant
         self.pack_actor_inputs = False
+        self.actor_read_graphs = False
         self.critic_sequence_graphs = False
         self.pack_critic_inputs = False
         self.reuse_replay_inputs = False
@@ -160,6 +161,7 @@ class PrefixPPO:
             self.actor.encoder.begin_replay_preparation_cache()
             self.critic.encoder.begin_replay_preparation_cache()
         use_graphs = self.critic_sequence_graphs and reference.is_cuda
+        actor_graphs = None
         try:
             if timer is not None:
                 marks["critic"] = timer.now()
@@ -236,6 +238,10 @@ class PrefixPPO:
                 from algorithms.ti_marl.experiments.actor_inputs import ActorInputCache
 
                 self._actor_inputs = ActorInputCache.for_actor(self.actor)
+                if self.actor_read_graphs and reference.is_cuda and self._actor_inputs is not None:
+                    from algorithms.ti_marl.experiments.actor_graph import ActorReadGraphs
+
+                    actor_graphs = self.actor._read_graphs = ActorReadGraphs(self.actor)
             policy_loss, sampled, conditional_kl = 0.0, 0, 0.0
             incentivised_updates = 0
             stopped = False
@@ -276,11 +282,18 @@ class PrefixPPO:
             self.rollout.clear()
             return metrics
         finally:
-            if use_graphs:
-                self._release_critic_graphs()
             self._actor_inputs = None
             self.actor.encoder.end_replay_preparation_cache()
             self.critic.encoder.end_replay_preparation_cache()
+            if actor_graphs is not None:
+                self.actor._read_graphs = None
+                if timer is not None:
+                    marks["actor_graphs"] = len(actor_graphs.plans)
+                    if actor_graphs.density is not None:
+                        marks["density_graphs"] = len(actor_graphs.density.plans)
+                actor_graphs.close()
+            if use_graphs:
+                self._release_critic_graphs()
 
     def _release_critic_graphs(self):
         graphs = self.critic._sequence_graphs

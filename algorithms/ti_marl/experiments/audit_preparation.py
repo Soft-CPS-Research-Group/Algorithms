@@ -22,6 +22,7 @@ class AuditTimer:
     def __init__(self):
         self.elapsed = Counter()
         self.calls = Counter()
+        self.proofs = Counter()
 
     def measure(self, key, function, *args, **kwargs):
         start = perf_counter()
@@ -36,10 +37,10 @@ class AuditTimer:
             f"Runtime/audit_{key}_{unit}": values[key]
             for key in ("observe", "reservation", "check_request")
             for unit, values in (("seconds", self.elapsed), ("calls", self.calls))
-        }
+        } | {f"Runtime/audit_{key}": count for key, count in self.proofs.items()}
 
 
-def profiled_audit(view, settings, *, fast):
+def profiled_audit(view, settings, *, fast, proof=False):
     class ProfiledAudit(view):
         if fast:
             compiler_type = AuditCompiler
@@ -48,6 +49,25 @@ def profiled_audit(view, settings, *, fast):
         def on_episode_start(self, **kwargs):
             super().on_episode_start(**kwargs)
             self.audit_timer = AuditTimer()
+            self._training = kwargs["training"]
+
+        if proof:
+
+            def take_audit_witnesses(self, model):
+                if not self._training or getattr(model, "_integrated_arm", None) != "auditproof":
+                    return {}
+                return (model._pending or {}).pop("audit_witnesses", {})
+
+            def reservation_for_request(self, site, commands, witness):
+                from algorithms.ti_marl.experiments.audit_proof import reservation_for_request
+
+                timer = self.audit_timer
+                timer.proofs["proof_attempts"] += 1
+                domain = timer.measure(
+                    "reservation", reservation_for_request, self, site, commands, witness
+                )
+                timer.proofs["proofs_verified"] += int(domain.certified is not None)
+                return domain
 
         def set_entity_observation_context(self, **kwargs):
             return self.audit_timer.measure(

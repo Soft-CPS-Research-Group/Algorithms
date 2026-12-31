@@ -23,20 +23,40 @@ def controller(path, arm, *, evaluate=False):
 
 
 @pytest.mark.parametrize(
-    "arm", ("timing", "reuse", "boundary", "audit", "neural", "integratedref", "integrated")
+    "arm",
+    (
+        "timing",
+        "reuse",
+        "boundary",
+        "audit",
+        "neural",
+        "integratedref",
+        "integrated",
+        "actorcuda",
+        "auditproof",
+    ),
 )
 def test_timing_checkpoint_identity(tmp_path, arm):
     actor = controller(tmp_path / "source", arm)
-    assert actor._boundary_bootstrap == (arm in ("boundary", "integrated"))
-    assert actor._reuse_signal_snapshot == (arm in ("reuse", "integrated"))
+    assert actor._boundary_bootstrap == (
+        arm in ("boundary", "integrated", "actorcuda", "auditproof")
+    )
+    assert actor._reuse_signal_snapshot == (
+        arm in ("reuse", "integrated", "actorcuda", "auditproof")
+    )
     file = actor.save_checkpoint(tmp_path / "weights", 1631)
     target = controller(tmp_path / "target", arm, evaluate=True)
     target.load_checkpoint(file)
+    assert not target.actor.pack_action_draws and not target.learner.actor_read_graphs
     for k, v in actor.actor.state_dict().items():
         assert torch.equal(target.actor.state_dict()[k], v)
-    other = {"boundary": "reuse", "integratedref": "integrated", "integrated": "integratedref"}.get(
-        arm, "boundary"
-    )
+    other = {
+        "boundary": "reuse",
+        "integratedref": "integrated",
+        "integrated": "integratedref",
+        "actorcuda": "auditproof",
+        "auditproof": "actorcuda",
+    }.get(arm, "boundary")
     with pytest.raises(ValueError, match="Mismatched timing"):
         controller(tmp_path / "other", other, evaluate=True).load_checkpoint(file)
 

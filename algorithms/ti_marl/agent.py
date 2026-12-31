@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
 _TIMING_TRIAL_NAME = (
     r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit|"
-    r"integratedref|integrated)-(7220[34])"
+    r"integratedref|integrated|actorcuda|auditproof)-(7220[34])"
 )
 
 
@@ -173,10 +173,11 @@ class TypedController(BaseAgent):
                 from algorithms.ti_marl.experiments.direct_observations import DirectObservations
 
                 compiler_class = DirectObservations
-        from algorithms.ti_marl.experiments.integrated import training_arm
+        from algorithms.ti_marl.experiments.integrated import FAST_ARMS, training_arm
 
         self._integrated_arm = training_arm(config, hyper)
-        if self._integrated_arm == "integrated":
+        self._integrated_fast = self._integrated_arm in FAST_ARMS
+        if self._integrated_fast:
             from algorithms.ti_marl.experiments.observation_fields import DirectFieldCompiler
 
             compiler_class = DirectFieldCompiler
@@ -699,7 +700,7 @@ class TypedController(BaseAgent):
         self._current_episode = 0
         self._current_episode_is_training = False
         self._boundary_bootstrap = (
-            self._integrated_arm == "integrated" or _boundary_bootstrap_trial(config, hyper)
+            self._integrated_fast or _boundary_bootstrap_trial(config, hyper)
         )
 
     def _require_declared_electrical_service(self) -> None:
@@ -1022,6 +1023,8 @@ class TypedController(BaseAgent):
         if self.group_critic is not None:
             self.group_critic.eval()
         actor_options = {}
+        if self._integrated_arm == "auditproof" and not deterministic:
+            actor_options["audit_witnesses"] = {}
         if self.thesis_method:
             actor_options["decision_deadline"] = self._decision_deadline
         if self._charger_only_rule is not None:
@@ -1144,6 +1147,10 @@ class TypedController(BaseAgent):
             },
         }
         if self.thesis_method:
+            if "audit_witnesses" in actor_options:
+                # Private, single-decision scratch. Never include these arrays
+                # in the trace, a replay buffer, a checkpoint or a policy input.
+                self._pending["audit_witnesses"] = actor_options["audit_witnesses"]
             self._pending["prefix_traces"] = evaluation.traces
             self._pending["reservations"] = evaluation.diagnostics
             self._latest_diagnostics["TI_MARL/supervised_site_decisions"] = sum(
@@ -1785,14 +1792,14 @@ class TypedController(BaseAgent):
             raise ValueError("Missing integrated timing identity")
         if timed:
             arm, seed = timed[1], training_job_seed(self.config)
-            if self._integrated_arm or arm in ("integrated", "integratedref"):
-                from algorithms.ti_marl.experiments.integrated import check_identity
+            from algorithms.ti_marl.experiments.integrated import FAST_ARMS, check_identity
 
+            if self._integrated_arm or arm in (*FAST_ARMS, "integratedref"):
                 check_identity(self, arm)
             if int(timed[2]) != seed or (
-                self._boundary_bootstrap != (arm in ("boundary", "integrated"))
-                or getattr(self, "_reuse_signal_snapshot", False) != (arm in ("reuse", "integrated"))
-                or getattr(self.actor, "skip_unused_replay_prefixes", False) != (arm in ("neural", "integrated"))
+                self._boundary_bootstrap != (arm in ("boundary", *FAST_ARMS))
+                or getattr(self, "_reuse_signal_snapshot", False) != (arm in ("reuse", *FAST_ARMS))
+                or getattr(self.actor, "skip_unused_replay_prefixes", False) != (arm in ("neural", *FAST_ARMS))
             ):
                 raise ValueError("Unexpected timing campaign identity")
             payload["lab"] = dict(arm=arm, seed=seed, run_name=name, version=1)

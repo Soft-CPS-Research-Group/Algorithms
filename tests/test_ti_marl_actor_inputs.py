@@ -44,12 +44,16 @@ def device(request, monkeypatch):
 
 @pytest.mark.parametrize("seed", [72203, 72204])
 def test_actor_inputs_arm_identity(tmp_path, seed):
-    for arm in ("integratedref", "integrated"):
+    for arm in ("integratedref", "integrated", "actorcuda", "auditproof"):
         name = f"tm312-lab-gpu-{arm}-{seed}"
         model = _model(tmp_path, name, seed)
-        assert model.learner.pack_actor_inputs == (arm == "integrated")
-        assert model._boundary_bootstrap == model._reuse_signal_snapshot == (arm == "integrated")
-        assert model.actor.skip_unused_replay_prefixes == (arm == "integrated")
+        fast = arm != "integratedref"
+        assert model.learner.pack_actor_inputs == fast
+        assert model._boundary_bootstrap == model._reuse_signal_snapshot == fast
+        assert model.actor.skip_unused_replay_prefixes == fast
+        assert model.actor.pack_action_draws == model.learner.actor_read_graphs == (
+            arm in ("actorcuda", "auditproof")
+        )
         file = model.save_checkpoint(tmp_path / arm, 1631)
         payload = torch.load(file, map_location="cpu", weights_only=False)
         assert payload["lab"] == dict(arm=arm, seed=seed, run_name=name, version=1)
@@ -134,7 +138,7 @@ def _exercise(path, arm, frame, device, stop):
     times = [phases[f"Runtime/ppo_0_{x}_seconds"] for x in ("returns", "critic", "credit", "actor")]
     assert min(times) > 0 and sum(times) == pytest.approx(phases["Runtime/ppo_0_seconds"])
     assert model.learner._actor_inputs is None
-    if arm == "integrated":
+    if arm != "integratedref":
         assert built.call_count == (3 if stop else 4)
         assert len({id(call.args[1]) for call in built.call_args_list}) == built.call_count
     else:
@@ -183,9 +187,10 @@ def test_actor_inputs_ppo_and_next_sample(tmp_path, device, stop):
         replace(base, observation_parts=base.observation_parts + community), {}, 0
     )
     actions, ref = _exercise(tmp_path / "base", "integratedref", frame, device, stop)
-    actual, trial = _exercise(tmp_path / "trial", "integrated", frame, device, stop)
-    assert actions == actual
-    _assert_same_bits(ref, trial)
+    for arm in ("integrated", "actorcuda"):
+        actual, trial = _exercise(tmp_path / arm, arm, frame, device, stop)
+        assert actions == actual
+        _assert_same_bits(ref, trial)
 
 
 def _assert_same_bits(left, right):

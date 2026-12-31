@@ -246,12 +246,15 @@ class SiteInventory(nn.Linear):
 class JointActor(TypedActor):
     """Sample all modes first, fix a witness, then sample each required power."""
 
+    _read_graphs = None
+
     def __init__(self, *args, variant: str, operating_bounds=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.variant = canonical_timarl_variant(variant)
         self.skip_unused_replay_prefixes = False
         self.reuse_verification_inputs = False
         self.reuse_action_density = False
+        self.pack_action_draws = False
         self.batch_replay_validation = False
         if operating_bounds is None:  # Older actor bundles only encoded the bounds for V1.
             operating_bounds = self.variant == "V1-Independent"
@@ -299,10 +302,14 @@ class JointActor(TypedActor):
         self, group_context: Tensor, state: tuple[Tensor, ...], c: Choice, *,
         domain=None, allowed=None, validate_args=None,
     ):
-        context = group_context if self.independent else self.memory.read(state, group_context)
-        if domain is None:
-            domain = context.new_tensor(c.domain_features(self.memory.mode_count))
-        context = self.condition(context + self.domain_context(domain))
+        context = None
+        if self._read_graphs is not None and domain is not None:
+            context = self._read_graphs.conditioned(state, group_context, domain)
+        if context is None:
+            context = group_context if self.independent else self.memory.read(state, group_context)
+            if domain is None:
+                domain = context.new_tensor(c.domain_features(self.memory.mode_count))
+            context = self.condition(context + self.domain_context(domain))
         if c.stage == "mode":
             logits = self.mode_heads[c.group_type](context)
             index = list(c.allowed) if allowed is None else allowed
@@ -356,11 +363,41 @@ class JointActor(TypedActor):
             return c
         # Experimental readouts can override both the draw and the density.
         fast_density = self.reuse_action_density and type(self) is JointActor
-        dist = self._distribution(group_context, state, c)
+        packed = (
+            fast_density
+            and self.pack_action_draws
+            and group_context.is_cuda
+            and group_context.dtype == torch.float32
+            and not torch.is_autocast_enabled()
+            and not deterministic
+            and rng is not None
+            and self._draw is JointActor._draw
+        )
+        # A scalar CUDA distribution can synchronize once per constraint.
+        # The same values must come to the host for the NumPy draw. Check
+        # them there, before consuming RNG, and delegate all exceptional
+        # values to the original distribution for its exact validation.
+        host_checks = packed and (
+            getattr(self._distribution, "__func__", None) is JointActor._distribution
+        )
+        if host_checks:
+            dist = self._distribution(group_context, state, c, validate_args=False)
+        else:
+            dist = self._distribution(group_context, state, c)
         if c.stage == "mode":
-            idx = self._draw(dist, deterministic, rng)
+            if packed and type(dist) is Categorical and not dist.batch_shape:
+                # The NumPy draw and the PPO trace need the same host transfer.
+                # As in _draw, convert probabilities to double before normalizing.
+                host = torch.stack((dist.probs, dist.logits)).detach().double().cpu().numpy()
+                probabilities, logits = host
+                parameters = tuple(logits.tolist())
+                if host_checks and not all(map(math.isfinite, parameters)):
+                    dist = self._distribution(group_context, state, c)
+                idx = rng.choice(len(probabilities), p=probabilities / probabilities.sum())
+            else:
+                idx = self._draw(dist, deterministic, rng)
+                parameters = tuple(dist.logits.detach().tolist())
             c = replace(c, mode=c.allowed[int(idx)])
-            parameters = tuple(dist.logits.detach().tolist())
             if (
                 fast_density
                 and type(dist) is Categorical
@@ -373,6 +410,29 @@ class JointActor(TypedActor):
                 index = c.allowed.index(c.mode)
                 return replace(c, old_log_prob=parameters[index], behavior_parameters=parameters)
         else:
+            if packed and type(dist) is Beta and not dist.batch_shape:
+                pair = torch.stack((dist.concentration1, dist.concentration0))
+                parameters = tuple(pair.detach().tolist())
+                if host_checks and not all(math.isfinite(v) and v > 0.0 for v in parameters):
+                    dist = self._distribution(group_context, state, c)
+                raw = self._draw(dist, deterministic, rng, beta_parameters=parameters)
+                # Score the clamped GPU draw directly. Neither the fraction nor
+                # the Python scalar is needed until we construct the final choice.
+                score, _ = self._score(dist, c, group_context, sample=raw, with_entropy=False)
+                sample, log_prob = torch.stack((raw, score)).detach().tolist()
+                # The clamped float32 sample and its complement are on the
+                # two-entry simplex. NaN survives clamp, so replay validation
+                # on the very same draw in that case, never drawing twice.
+                if host_checks and not 0.0 <= sample <= 1.0:
+                    strict = self._distribution(group_context, state, c)
+                    self._score(strict, c, group_context, sample=raw, with_entropy=False)
+                return replace(
+                    c,
+                    unit_sample=sample,
+                    fraction=c.lower + (c.upper - c.lower) * sample,
+                    old_log_prob=log_prob,
+                    behavior_parameters=parameters,
+                )
             if fast_density and not deterministic and rng is not None:
                 # The per-site NumPy draw needs the same two host scalars as the trace.
                 parameters = (
@@ -404,6 +464,14 @@ class JointActor(TypedActor):
         policy_order = tuple(key for key in order if key in contexts)
         state = self.memory.start([contexts[key] for key in policy_order], site_latent)
         modes, fractions, log_probs, choices = {}, {}, {}, []
+        skip_tail = (
+            self.pack_action_draws
+            and type(self) is JointActor
+            and type(self.memory) is PrefixMemory
+            and site_latent.is_cuda
+            and not deterministic
+        )
+        last_power = None
         for key in order:
             group = groups[key]
             vocabulary = self.group_modes[group.group_type]
@@ -445,7 +513,12 @@ class JointActor(TypedActor):
                             max(completion, default=0.0) / 86400.0,
                         ),
                     )
-                state = self.memory.extend(state, contexts[key], c)
+                # Keep the witness and every physical selection. Only a later
+                # neural read requires the corresponding prefix token.
+                if skip_tail and has_power(vocabulary[c.mode]):
+                    last_power = key
+                if not skip_tail or key != order[-1] or last_power is not None:
+                    state = self.memory.extend(state, contexts[key], c)
             choices.append(c)
         for key in order:
             group = groups[key]
@@ -484,7 +557,7 @@ class JointActor(TypedActor):
                 value = c.fraction
                 log_probs[key] += c.old_log_prob
                 choices.append(c)
-                if not self.independent:
+                if not self.independent and (not skip_tail or key != last_power):
                     state = self.memory.extend(state, contexts[key], c)
             elif any(has_power(name) for name in vocabulary):
                 choices.append(Choice(key, group.group_type, "inapplicable", idx))
@@ -544,7 +617,7 @@ class JointActor(TypedActor):
 
     def forward(
         self, snapshot: InterfaceSnapshot, *, deterministic: bool = False,
-        decision_deadline=None, rule_decisions=None,
+        decision_deadline=None, rule_decisions=None, audit_witnesses=None,
     ):
         if self.charger_only and rule_decisions is None:
             raise RuntimeError("The charger-only policy requires Local RBC dispatch")
@@ -563,9 +636,14 @@ class JointActor(TypedActor):
                 snapshot, site, latent, groups, deterministic, decision_deadline, supervised,
                 None if rule_decisions is None else rule_decisions[site],
                 np.random.default_rng(seeds[site]) if site in seeds else None,
+                collect_witness=audit_witnesses is not None,
             )
 
         results = dispatch_sites(contexts, decide)
+        if audit_witnesses is not None:
+            for site, row in zip(contexts, results, strict=True):
+                if row[4] is not None:
+                    audit_witnesses[site] = row[4]
         return JointEvaluation(
             tuple(row[0] for row in results), tuple(row[1] for row in results),
             {site: row[2] for site, row in zip(contexts, results)},
@@ -575,7 +653,7 @@ class JointActor(TypedActor):
     @torch.no_grad()
     def _construct_site(
         self, snapshot, site, latent, contexts, deterministic, decision_deadline, supervised,
-        rule_decisions, rng,
+        rule_decisions, rng, *, collect_witness=False,
     ):
         site_rule = rule_decisions or {}
         site_started = monotonic()
@@ -635,7 +713,13 @@ class JointActor(TypedActor):
                 diagnostics = {"supervised": True, "verified": True, "reason": reason}
         elapsed = monotonic() - site_started
         diagnostics.update(construction_seconds=elapsed, site_budget_reached=elapsed >= 5.0)
-        return proposal, verified, trace, diagnostics
+        result = proposal, verified, trace, diagnostics
+        if collect_witness:
+            candidate = None
+            if trace.has_policy_decision and diagnostics.get("verified"):
+                candidate = domain.witness.copy()
+            return (*result, candidate)
+        return result
 
     def replay(
         self, snapshot: InterfaceSnapshot, traces: Mapping[str, SiteTrace], *, include_kl=False,
@@ -678,6 +762,7 @@ class JointActor(TypedActor):
                 if prepared is not None and choice.stage != "inapplicable":
                     token, domain, previous_params, unit, indices = next(prepared)
                 if choice.sampled:
+                    packed_scores = None
                     if prepared is None and checks is None:
                         dist = self._distribution(group, state, choice)
                         score, entropy = self._score(dist, choice, group)
@@ -691,9 +776,19 @@ class JointActor(TypedActor):
                             group, state, choice, domain=domain, allowed=allowed,
                             validate_args=validate_args,
                         )
-                        score, entropy = self._score(dist, choice, group, sample=sample, checks=checks)
+                        if include_kl and self._read_graphs is not None and self._read_graphs.density is not None:
+                            packed_scores = self._read_graphs.density.score(
+                                dist, sample, previous_params[: len(choice.behavior_parameters)],
+                                choice, checks,
+                            )
+                        if packed_scores is None:
+                            score, entropy = self._score(dist, choice, group, sample=sample, checks=checks)
+                        else:
+                            score, entropy, divergence = packed_scores
                     recorded_score = (k, score, entropy)
-                    if include_kl:
+                    if packed_scores is not None:
+                        recorded_score = (*recorded_score, divergence)
+                    elif include_kl:
                         if choice.behavior_parameters:
                             if prepared is not None and previous_params.dtype == score.dtype:
                                 parameters = previous_params[: len(choice.behavior_parameters)]

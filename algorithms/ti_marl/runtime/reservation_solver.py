@@ -27,10 +27,10 @@ class VerificationProblem:
     row_bounds: np.ndarray
     integer_columns: tuple[int, ...]
 
-    def verify(self, x):
+    def verify(self, x, *, strict=False):
         if len(x) != len(self.bounds) or not np.isfinite(x).all():
             return False
-        tol = 1e-6
+        tol = 1e-10 if strict else 1e-6
         if self.bounds.size:
             lower, upper = self.bounds.T
             if np.any(x < lower - tol) or np.any(x > upper + tol):
@@ -38,26 +38,27 @@ class VerificationProblem:
         if self.row_bounds.size:
             lower, upper = self.row_bounds.T
             activity = self.rows @ x
+            if strict and not np.isfinite(activity).all():
+                return False
             if np.any(activity < lower - tol) or np.any(activity > upper + tol):
                 return False
         binary = x[list(self.integer_columns)]
+        if strict:
+            return np.array_equal(binary, np.rint(binary))
         return bool(np.all(np.abs(binary - np.rint(binary)) <= tol))
 
 
 class LinearModel:
-    def __init__(self, budget_seconds):
-        import highspy
+    def __init__(self, budget_seconds, *, defer_solver=False):
+        if not defer_solver:
+            import highspy
 
         if not math.isfinite(budget_seconds) or budget_seconds <= 0:
             raise ValueError("Reservation time budget must be finite and positive")
         self.finish = monotonic() + budget_seconds
-        self.solver = highspy.Highs()
-        _, self.lp_primal_tolerance = self.solver.getOptionValue("primal_feasibility_tolerance")
-        self.solver.setOptionValue("output_flag", False)
-        self.solver.setOptionValue("threads", 1)
-        self.solver.setOptionValue("mip_rel_gap", 0.0)
-        self.solver.setOptionValue("mip_abs_gap", 0.0)
-        self.solver.setOptionValue("mip_feasibility_tolerance", 1e-8)
+        self.solver = None
+        if not defer_solver:
+            self._create_solver(highspy)
         self.bounds = []
         self.integer = []
         self.rows = []
@@ -69,6 +70,15 @@ class LinearModel:
         self.relaxation = None
         self.mode_powers = {}
         self.try_relaxation = False
+
+    def _create_solver(self, highspy):
+        self.solver = highspy.Highs()
+        _, self.lp_primal_tolerance = self.solver.getOptionValue("primal_feasibility_tolerance")
+        self.solver.setOptionValue("output_flag", False)
+        self.solver.setOptionValue("threads", 1)
+        self.solver.setOptionValue("mip_rel_gap", 0.0)
+        self.solver.setOptionValue("mip_abs_gap", 0.0)
+        self.solver.setOptionValue("mip_feasibility_tolerance", 1e-8)
 
     def remaining_seconds(self):
         remaining = self.finish - monotonic()
@@ -195,6 +205,8 @@ class LinearModel:
                 return x
             raise ReservationInfeasible("Unavoidable load exceeds the bound")
         if not self.loaded:
+            if self.solver is None:
+                self._create_solver(highspy)
             if self.try_relaxation:
                 # The same long mixed EV/storage model changes bounds many
                 # times. Repeated MIP presolve dominates these prefix proofs.

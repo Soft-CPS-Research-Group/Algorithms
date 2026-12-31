@@ -132,7 +132,7 @@ def _run(path, arm, names, device, width, layers, terminate):
     ctrl, audit = _observer(path / arm / "audit", arm, names, interfaces)
     model = ctrl.model = _model(path / arm, interfaces, ctrl, width, layers)
     assert model.device.type == device
-    assert model._boundary_bootstrap == (arm == "integrated")
+    assert model._boundary_bootstrap == (arm != "integratedref")
     assert model.compiler is not audit.view.compiler
     ppo = model.learner
     timer = ppo.phase_timer
@@ -208,7 +208,7 @@ def _run(path, arm, names, device, width, layers, terminate):
     assert len(steps) == 2 and not timer.rollouts
     assert steps[-1].terminated == terminate and steps[-1].truncated != terminate
     assert [s.next_values is not None for s in steps] == (
-        [False, not terminate] if arm == "integrated" else [True, True]
+        [False, not terminate] if arm != "integratedref" else [True, True]
     )
     gradients = []
 
@@ -228,6 +228,7 @@ def _run(path, arm, names, device, width, layers, terminate):
     ):
         model.on_episode_end(episode=0, training=True)
     assert not ppo.rollout.steps and ppo.actor_optimizer.state and ppo.critic_optimizer.state
+    assert model.actor._read_graphs is None
     (rollout,) = timer.rollouts
     assert rollout["steps"] == len(steps)
     audit_timer = audit.view.audit_timer
@@ -243,6 +244,10 @@ def _run(path, arm, names, device, width, layers, terminate):
         },
         ppo_ms=1000 * rollout["seconds"],
         graphs=rollout.get("graphs", 0),
+        actor_graphs=rollout.get("actor_graphs", 0),
+        density_graphs=rollout.get("density_graphs", 0),
+        attempts=audit_timer.proofs["proof_attempts"],
+        proofs=audit_timer.proofs["proofs_verified"],
         sampled_choices=sum(c.sampled for s in steps for t in s.traces.values() for c in t.choices),
         optimizer_calls=len(gradients),
         peak_mib=torch.cuda.max_memory_allocated(model.device) / 2**20
@@ -273,9 +278,17 @@ def _run(path, arm, names, device, width, layers, terminate):
 
 
 def profile_pair(
-    *, device="cuda", sites=40, reverse=False, before_arm=None, width=128, layers=2, terminate=False
+    *,
+    device="cuda",
+    sites=40,
+    reverse=False,
+    before_arm=None,
+    width=128,
+    layers=2,
+    terminate=False,
+    arms=("integratedref", "integrated"),
 ):
-    """Compare two calls on the same device. The setup and verification are untimed."""
+    """Compare matched arms on one device. Setup and verification are untimed."""
     previous = torch.get_deterministic_debug_mode()
     try:
         torch.use_deterministic_algorithms(True)
@@ -298,7 +311,6 @@ def profile_pair(
             template = (path / "interfaces/Site_B.yaml").read_text()
             for site in names:
                 (path / f"interfaces/{site}.yaml").write_text(template.replace("Site_B", site))
-            arms = ["integratedref", "integrated"]
             reports, first = {}, None
             for arm in reversed(arms) if reverse else arms:
                 if before_arm:
@@ -324,9 +336,21 @@ def test_integrated_prefix(device, terminate):
         or os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in {":4096:8", ":16:8"}
     ):
         pytest.skip("Strict CUDA workspace required")
-    result = profile_pair(device=device, sites=2, width=32, layers=1, terminate=terminate)
+    result = profile_pair(
+        device=device,
+        sites=2,
+        width=32,
+        layers=1,
+        terminate=terminate,
+        arms=("integratedref", "integrated", "actorcuda", "auditproof"),
+    )
     for arm, row in result.items():
-        assert bool(row["graphs"]) == (device == "cuda" and arm == "integrated")
+        assert bool(row["graphs"]) == (device == "cuda" and arm != "integratedref")
+        assert bool(row["actor_graphs"]) == (
+            device == "cuda" and arm in ("actorcuda", "auditproof")
+        )
+        assert bool(row["density_graphs"]) == bool(row["actor_graphs"])
+        assert row["attempts"] == row["proofs"] == (4 if arm == "auditproof" else 0)
         assert row["sampled_choices"] > 0
         assert 0 < row["ppo_ms"] <= row["phases_ms"]["model_end"] <= row["total_ms"]
         assert sum(row["ppo_detail_ms"].values()) == pytest.approx(row["ppo_ms"])
