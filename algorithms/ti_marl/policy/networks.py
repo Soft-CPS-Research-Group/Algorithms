@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from functools import lru_cache
 import hashlib
 import re
+from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Dict, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -22,7 +22,6 @@ from algorithms.ti_marl.contracts.models import (
     LocalActionBundle,
     ObservationPart,
 )
-
 
 HEALTH_INDEX = {state: index for index, state in enumerate(HealthState)}
 
@@ -257,6 +256,16 @@ class TypedSnapshotEncoder(nn.Module):
                 torch.empty((0, self.d_model), dtype=torch.float32, device=device),
             )
 
+        replay = getattr(self, "_rollout_graphs", None)
+        if replay is not None:
+            encoded = replay.encode(self, prepared)
+            if encoded is not None:
+                return encoded[0], prepared.parts_by_request, encoded[1]
+        local, tokens = self._encode_prepared_batch(prepared, device)
+        return local, prepared.parts_by_request, tokens
+
+    def _encode_prepared_batch(self, prepared, device):
+        request_count = prepared.request_count
         encoded_batch = self._encode_prepared_observations(prepared, device)
         observation_channels = prepared.tensor(
             "observation_channels",
@@ -368,10 +377,13 @@ class TypedSnapshotEncoder(nn.Module):
         active = torch.zeros(
             request_count, dtype=torch.bool, device=device
         )
-        active[sensor_requests] = True
+        # Avoid materializing a Python scalar on CUDA during graph capture.
+        if getattr(self, "_rollout_graphs", None) is not None:
+            active.index_fill_(0, sensor_requests, True)
+        else:
+            active[sensor_requests] = True
         return (
             torch.where(active.unsqueeze(-1), encoded, torch.zeros_like(encoded)),
-            prepared.parts_by_request,
             encoded_batch,
         )
 

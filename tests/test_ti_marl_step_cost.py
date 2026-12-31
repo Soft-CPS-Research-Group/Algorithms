@@ -34,20 +34,22 @@ def controller(path, arm, *, evaluate=False):
         "integrated",
         "actorcuda",
         "auditproof",
+        "rolloutcuda",
     ),
 )
 def test_timing_checkpoint_identity(tmp_path, arm):
     actor = controller(tmp_path / "source", arm)
     assert actor._boundary_bootstrap == (
-        arm in ("boundary", "integrated", "actorcuda", "auditproof")
+        arm in ("boundary", "integrated", "actorcuda", "auditproof", "rolloutcuda")
     )
     assert actor._reuse_signal_snapshot == (
-        arm in ("reuse", "integrated", "actorcuda", "auditproof")
+        arm in ("reuse", "integrated", "actorcuda", "auditproof", "rolloutcuda")
     )
     file = actor.save_checkpoint(tmp_path / "weights", 1631)
     target = controller(tmp_path / "target", arm, evaluate=True)
     target.load_checkpoint(file)
     assert not target.actor.pack_action_draws and not target.learner.actor_read_graphs
+    assert not target.learner.rollout_cuda
     for k, v in actor.actor.state_dict().items():
         assert torch.equal(target.actor.state_dict()[k], v)
     other = {
@@ -56,6 +58,7 @@ def test_timing_checkpoint_identity(tmp_path, arm):
         "integrated": "integratedref",
         "actorcuda": "auditproof",
         "auditproof": "actorcuda",
+        "rolloutcuda": "auditproof",
     }.get(arm, "boundary")
     with pytest.raises(ValueError, match="Mismatched timing"):
         controller(tmp_path / "other", other, evaluate=True).load_checkpoint(file)

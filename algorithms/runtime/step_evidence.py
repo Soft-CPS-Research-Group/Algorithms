@@ -11,13 +11,13 @@ import numpy as np
 def audit_view_for(config, view, settings):
     name = (config.get("metadata") or {}).get("run_name") or ""
     trial = re.fullmatch(
-        r"tm312-lab-gpu-(integratedref|integrated|actorcuda|auditproof)-7220[34]", name
+        r"tm312-lab-gpu-(integratedref|integrated|actorcuda|auditproof|rolloutcuda)-7220[34]", name
     )
     if trial:
         from algorithms.ti_marl.experiments.audit_preparation import profiled_audit
 
         return profiled_audit(
-            view, settings, fast=trial[1] != "integratedref", proof=trial[1] == "auditproof"
+            view, settings, fast=trial[1] != "integratedref", proof=trial[1] in ("auditproof", "rolloutcuda")
         )
     if re.fullmatch(r"tm312-lab-gpu-tableaudit-7220[34]", name):
         from algorithms.ti_marl.experiments.direct_observations import DirectObservations

@@ -54,7 +54,7 @@ def profiled_audit(view, settings, *, fast, proof=False):
         if proof:
 
             def take_audit_witnesses(self, model):
-                if not self._training or getattr(model, "_integrated_arm", None) != "auditproof":
+                if not self._training or getattr(model, "_integrated_arm", None) not in ("auditproof", "rolloutcuda"):
                     return {}
                 return (model._pending or {}).pop("audit_witnesses", {})
 

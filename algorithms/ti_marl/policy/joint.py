@@ -170,10 +170,8 @@ class ConstraintMessages(nn.Module):
             for _ in range(layers)
         )
 
-    def forward(self, contexts: Mapping[str, Tensor], limits):
-        if not contexts or not limits:
-            return contexts
-        keys = tuple(contexts)
+    @staticmethod
+    def _fields(keys, limits):
         by_key = {key: i for i, key in enumerate(keys)}
         incidence, fields = [], []
         for limit in limits:
@@ -202,18 +200,44 @@ class ConstraintMessages(nn.Module):
                     *bounds,
                 )
             )
-        if not incidence:
-            return contexts
-        tokens = torch.stack([contexts[key] for key in keys])
-        adjacency = tokens.new_tensor(incidence)
-        limits = self.limit_encoder(tokens.new_tensor(fields))
+        return incidence, fields
+
+    @staticmethod
+    def _routing(adjacency):
         to_limits = adjacency / adjacency.abs().sum(1, keepdim=True).clamp_min(1e-9)
         to_equipment = adjacency.T / adjacency.abs().sum(0).clamp_min(1e-9)[:, None]
         linked = adjacency.abs().sum(0)[:, None] > 0
+        return to_limits, to_equipment, linked
+
+    def forward(self, contexts: Mapping[str, Tensor], limits, *, prepared=None):
+        if not contexts or (not limits and prepared is None):
+            return contexts
+        keys = tuple(contexts)
+        if prepared is None:
+            incidence, fields = self._fields(keys, limits)
+            if not incidence:
+                return contexts
+        tokens = torch.stack([contexts[key] for key in keys])
+        if prepared is None:
+            adjacency = tokens.new_tensor(incidence)
+            limits = self.limit_encoder(tokens.new_tensor(fields))
+            to_limits, to_equipment, linked = self._routing(adjacency)
+            tokens = self._messages(tokens, limits, to_limits, to_equipment, linked)
+        else:
+            graphs = getattr(self, "_rollout_graphs", None)
+            result = graphs.run(tokens, prepared) if graphs is not None else None
+            tokens = self._propagate(tokens, prepared) if result is None else result
+        return dict(zip(keys, tokens.unbind()))
+
+    def _propagate(self, tokens, prepared):
+        features, to_limits, to_equipment, linked = prepared
+        return self._messages(tokens, self.limit_encoder(features), to_limits, to_equipment, linked)
+
+    def _messages(self, tokens, limits, to_limits, to_equipment, linked):
         for update in self.updates:
             messages = to_equipment @ (limits + to_limits @ tokens)
             tokens = tokens + update(torch.cat((tokens, messages), dim=-1)) * linked
-        return dict(zip(keys, tokens.unbind()))
+        return tokens
 
 
 class SiteInventory(nn.Linear):
@@ -224,7 +248,7 @@ class SiteInventory(nn.Linear):
         self.group_index = group_index
         nn.init.zeros_(self.weight)
 
-    def forward(self, groups_by_site):
+    def _rows(self, groups_by_site):
         rows = []
         for groups in groups_by_site:
             totals = [[0.0] * 4 for _ in self.group_index]
@@ -235,7 +259,12 @@ class SiteInventory(nn.Linear):
                 values[2] += group.max_discharge_power_kw
                 values[3] += group.activation_power_kw
             rows.append([log1p(value) for values in totals for value in values])
-        return super().forward(self.weight.new_tensor(rows))
+        return rows
+
+    def forward(self, groups_by_site, *, prepared=None):
+        if prepared is None:
+            prepared = self.weight.new_tensor(self._rows(groups_by_site))
+        return super().forward(prepared)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # A previous checkpoint starts with exactly its original representation.
@@ -821,6 +850,7 @@ class PrefixCritic(nn.Module):
     """One value head for every prefix, with an independent central encoder."""
 
     _sequence_graphs = None
+    _site_inputs = None
 
     def __init__(
         self, type_registry, *, d_model: int, relation_layers: int, centralised: bool = True, operating_bounds: bool = False
@@ -852,6 +882,27 @@ class PrefixCritic(nn.Module):
             state_dict.setdefault(prefix + "community_reward_value." + key, torch.zeros_like(value))
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
+    @staticmethod
+    def _counts(snapshot):
+        return [
+            log1p(len(snapshot.agent_ids)),
+            log1p(len(snapshot.action_groups)),
+            log1p(
+                sum(
+                    max(g.max_charge_power_kw, g.max_discharge_power_kw, g.activation_power_kw)
+                    for g in snapshot.action_groups
+                )
+            ),
+        ]
+
+    @staticmethod
+    def _part_indices(group, parts, offset):
+        return [
+            offset + j
+            for j, part in enumerate(parts)
+            if TypedActor._group_part_relation(group, part) == 0
+        ]
+
     def prefix_values(self, snapshot, traces=None, *, include_community=False):
         if self.fixed_allocation:
             snapshot = fixed_allocation_view(snapshot)
@@ -864,25 +915,18 @@ class PrefixCritic(nn.Module):
         requests = [(snapshot, site) for site in sites]
         groups_by_site = [snapshot.groups_for(site) for site in sites]
         local, parts, encoded = self.encoder.forward_many_with_parts(requests, device)
-        local = local + self.forecasts(snapshot, sites) + self.site_inventory(groups_by_site)
+        prepared = None
+        if self._site_inputs is not None:
+            prepared = self._site_inputs.get(self, snapshot, groups_by_site, parts, local)
+        local = local + self.forecasts(snapshot, sites)
+        if prepared is None:
+            local = local + self.site_inventory(groups_by_site)
+        else:
+            local = local + self.site_inventory(groups_by_site, prepared=prepared.inventory)
         if self.centralised:
             community = torch.sum(self.site_score(local).softmax(dim=0) * local, dim=0)
-            counts = local.new_tensor(
-                [
-                    log1p(len(sites)),
-                    log1p(len(snapshot.action_groups)),
-                    log1p(
-                        sum(
-                            max(
-                                g.max_charge_power_kw,
-                                g.max_discharge_power_kw,
-                                g.activation_power_kw,
-                            )
-                            for g in snapshot.action_groups
-                        )
-                    ),
-                ]
-            ).expand(len(sites), -1)
+            counts = local.new_tensor(self._counts(snapshot)) if prepared is None else prepared.counts
+            counts = counts.expand(len(sites), -1)
             queries = self.site_query(
                 torch.cat((local, community.expand_as(local), counts), dim=-1)
             )
@@ -892,19 +936,21 @@ class PrefixCritic(nn.Module):
         for i, site in enumerate(sites):
             groups = groups_by_site[i]
             context = {}
-            for g in groups:
-                indices = [
-                    offset + j
-                    for j, p in enumerate(parts[i])
-                    if TypedActor._group_part_relation(g, p) == 0
-                ]
+            for k, g in enumerate(groups):
+                indices = (
+                    self._part_indices(g, parts[i], offset)
+                    if prepared is None else prepared.indices[i][k]
+                )
                 token = self.group_type.weight[self.group_index[g.group_type]]
-                if indices:
+                if len(indices):
                     token = token + encoded[indices].mean(0)
                 context[g.group_id] = token
             offset += len(parts[i])
-            limits = [limit for limit in snapshot.constraints if limit.owner_agent_id == site]
-            context = self.connections(context, limits)
+            if prepared is None:
+                limits = [limit for limit in snapshot.constraints if limit.owner_agent_id == site]
+                context = self.connections(context, limits)
+            else:
+                context = self.connections(context, (), prepared=prepared.connections[i])
             trace = (
                 traces[site]
                 if traces is not None

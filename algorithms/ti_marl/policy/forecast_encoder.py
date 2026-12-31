@@ -4,18 +4,24 @@ import numpy as np
 import torch
 from torch import nn
 
+from algorithms.ti_marl.contracts.models import InterfaceSnapshot
 from algorithms.ti_marl.runtime.forecasts import (
-    ELECTRICAL_BOUNDARIES,
     BLOCK_SECONDS,
+    ELECTRICAL_BOUNDARIES,
     HORIZON,
-    policy_forecast_series,
     PUBLISHED_FAULTS,
+    OperatingSnapshot,
     physical_envelope_features,
+    policy_forecast_series,
     site_fault_indicators,
 )
 
 
 class ForecastEncoder(nn.Module):
+    # Opt-in during a single update. The rollout owns all source snapshots
+    # until both the critic and actor have finished their last replay.
+    _replay_inputs = None
+
     legacy_width = 7 * HORIZON + 7
     # Three clocks for each of the three channels, including a partial final quarter.
     timing_width = 3 * 3 * (HORIZON + 1)
@@ -53,11 +59,30 @@ class ForecastEncoder(nn.Module):
 
     def forward(self, snapshot, agent_ids):
         reference = self.projection[0].weight
+        if not agent_ids:
+            return reference.new_zeros((0, reference.shape[0]))
+        cache = self._replay_inputs
+        if (
+            cache is not None
+            and type(self) is ForecastEncoder
+            and type(snapshot) in (InterfaceSnapshot, OperatingSnapshot)
+            and reference.device.type in ("cpu", "cuda")
+            and not torch.is_autocast_enabled(reference.device.type)
+            and not torch.is_inference_mode_enabled()
+        ):
+            key = (
+                id(snapshot), tuple(agent_ids), reference.device, reference.dtype,
+                self.operating_bounds,
+            )
+            prepared = cache.get(key)
+            if prepared is not None:
+                features, mask = prepared
+                return self.projection(features) * mask
+        else:
+            cache = None
         by_site = {row.site: row for row in getattr(snapshot, "outlooks", ())}
         incentives = getattr(snapshot, "incentives_by_site", {})
         common_incentive = getattr(snapshot, "incentive", ()) or (0.0,) * HORIZON
-        if not agent_ids:
-            return reference.new_zeros((0, reference.shape[0]))
         rows = []
         tails = []
         available = []
@@ -130,4 +155,10 @@ class ForecastEncoder(nn.Module):
                 )
             values.append(reference.new_tensor(np.stack(records)))
         values.append(reference.new_tensor(timing).flatten(1))
-        return self.projection(torch.cat(values, dim=1)) * reference.new_tensor(available)[:, None]
+        features = torch.cat(values, dim=1)
+        projected = self.projection(features)
+        mask = reference.new_tensor(available)[:, None]
+        if cache is not None:
+            # Never retain a projection, a gradient, or a centralised context.
+            cache[key] = (features, mask)
+        return projected * mask

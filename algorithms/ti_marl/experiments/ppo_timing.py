@@ -31,6 +31,7 @@ class PhaseTimer:
             {
                 "steps": steps,
                 "graphs": marks.get("graphs", 0),
+                **{k: v for k, v in marks.items() if k.startswith("replay_")},
                 **({"actor_graphs": marks["actor_graphs"]} if "actor_graphs" in marks else {}),
                 **(
                     {"density_graphs": marks["density_graphs"]} if "density_graphs" in marks else {}

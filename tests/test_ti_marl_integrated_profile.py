@@ -342,15 +342,17 @@ def test_integrated_prefix(device, terminate):
         width=32,
         layers=1,
         terminate=terminate,
-        arms=("integratedref", "integrated", "actorcuda", "auditproof"),
+        arms=("integratedref", "integrated", "actorcuda", "auditproof", "rolloutcuda"),
     )
     for arm, row in result.items():
         assert bool(row["graphs"]) == (device == "cuda" and arm != "integratedref")
         assert bool(row["actor_graphs"]) == (
-            device == "cuda" and arm in ("actorcuda", "auditproof")
+            device == "cuda" and arm in ("actorcuda", "auditproof", "rolloutcuda")
         )
         assert bool(row["density_graphs"]) == bool(row["actor_graphs"])
-        assert row["attempts"] == row["proofs"] == (4 if arm == "auditproof" else 0)
+        assert row["attempts"] == row["proofs"] == (
+            4 if arm in ("auditproof", "rolloutcuda") else 0
+        )
         assert row["sampled_choices"] > 0
         assert 0 < row["ppo_ms"] <= row["phases_ms"]["model_end"] <= row["total_ms"]
         assert sum(row["ppo_detail_ms"].values()) == pytest.approx(row["ppo_ms"])

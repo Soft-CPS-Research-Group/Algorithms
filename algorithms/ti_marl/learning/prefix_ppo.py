@@ -83,6 +83,7 @@ class PrefixPPO:
         self.variant = actor.variant
         self.pack_actor_inputs = False
         self.actor_read_graphs = False
+        self.rollout_cuda = False
         self.critic_sequence_graphs = False
         self.pack_critic_inputs = False
         self.reuse_replay_inputs = False
@@ -162,9 +163,15 @@ class PrefixPPO:
             self.critic.encoder.begin_replay_preparation_cache()
         use_graphs = self.critic_sequence_graphs and reference.is_cuda
         actor_graphs = None
+        session = None
         try:
             if timer is not None:
                 marks["critic"] = timer.now()
+            if self.rollout_cuda:
+                from algorithms.ti_marl.experiments.rollout_session import RolloutSession
+
+                session = RolloutSession(self, marks)
+                session.begin()
             if use_graphs:
                 from algorithms.ti_marl.experiments.prefix_sequences import CriticSequenceGraphs
 
@@ -202,6 +209,8 @@ class PrefixPPO:
                             else:
                                 reports.append(loss.detach())
                             has_loss = True
+                        elif session is not None and session.graphs is not None:
+                            session.graphs.discard_unused()
                     if has_loss:
                         if reports:
                             # Preserve scalar Python addition and division order.
@@ -228,6 +237,8 @@ class PrefixPPO:
                 if timer is not None:
                     marks["graphs"] = len(graphs.plans)
                 self._release_critic_graphs()
+            if session is not None:
+                session.actor_phase()
             if timer is not None:
                 marks["actor"] = timer.now()
             if self.reuse_replay_inputs:
@@ -285,15 +296,19 @@ class PrefixPPO:
             self._actor_inputs = None
             self.actor.encoder.end_replay_preparation_cache()
             self.critic.encoder.end_replay_preparation_cache()
-            if actor_graphs is not None:
-                self.actor._read_graphs = None
-                if timer is not None:
-                    marks["actor_graphs"] = len(actor_graphs.plans)
-                    if actor_graphs.density is not None:
-                        marks["density_graphs"] = len(actor_graphs.density.plans)
-                actor_graphs.close()
-            if use_graphs:
-                self._release_critic_graphs()
+            try:
+                if actor_graphs is not None:
+                    self.actor._read_graphs = None
+                    if timer is not None:
+                        marks["actor_graphs"] = len(actor_graphs.plans)
+                        if actor_graphs.density is not None:
+                            marks["density_graphs"] = len(actor_graphs.density.plans)
+                    actor_graphs.close()
+                if use_graphs:
+                    self._release_critic_graphs()
+            finally:
+                if session is not None:
+                    session.close()
 
     def _release_critic_graphs(self):
         graphs = self.critic._sequence_graphs
@@ -346,6 +361,10 @@ class PrefixPPO:
                 else:
                     policy_loss += float(loss.detach())
                     kl += float(torch.stack(divergences).sum())
+            elif self.rollout_cuda:
+                graphs = getattr(self.actor.encoder, "_rollout_graphs", None)
+                if graphs is not None:
+                    graphs.discard_unused()
         if reports:
             # Keep both the KL stopping boundary and the original two running sums.
             for scalar, divergence in torch.stack(reports).view(-1, 2).tolist():

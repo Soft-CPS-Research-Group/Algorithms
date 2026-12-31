@@ -44,7 +44,7 @@ def device(request, monkeypatch):
 
 @pytest.mark.parametrize("seed", [72203, 72204])
 def test_actor_inputs_arm_identity(tmp_path, seed):
-    for arm in ("integratedref", "integrated", "actorcuda", "auditproof"):
+    for arm in ("integratedref", "integrated", "actorcuda", "auditproof", "rolloutcuda"):
         name = f"tm312-lab-gpu-{arm}-{seed}"
         model = _model(tmp_path, name, seed)
         fast = arm != "integratedref"
@@ -52,8 +52,9 @@ def test_actor_inputs_arm_identity(tmp_path, seed):
         assert model._boundary_bootstrap == model._reuse_signal_snapshot == fast
         assert model.actor.skip_unused_replay_prefixes == fast
         assert model.actor.pack_action_draws == model.learner.actor_read_graphs == (
-            arm in ("actorcuda", "auditproof")
+            arm in ("actorcuda", "auditproof", "rolloutcuda")
         )
+        assert model.learner.rollout_cuda == (arm == "rolloutcuda")
         file = model.save_checkpoint(tmp_path / arm, 1631)
         payload = torch.load(file, map_location="cpu", weights_only=False)
         assert payload["lab"] == dict(arm=arm, seed=seed, run_name=name, version=1)
@@ -187,7 +188,7 @@ def test_actor_inputs_ppo_and_next_sample(tmp_path, device, stop):
         replace(base, observation_parts=base.observation_parts + community), {}, 0
     )
     actions, ref = _exercise(tmp_path / "base", "integratedref", frame, device, stop)
-    for arm in ("integrated", "actorcuda"):
+    for arm in ("integrated", "actorcuda", "rolloutcuda"):
         actual, trial = _exercise(tmp_path / arm, arm, frame, device, stop)
         assert actions == actual
         _assert_same_bits(ref, trial)
