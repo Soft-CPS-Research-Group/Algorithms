@@ -10,6 +10,7 @@ import pytest
 from algorithms.agents.rbc_agent import RulePolicyBase
 from algorithms.comparators.hybrid import HybridComparator
 from algorithms.comparators.interface import ComparatorView
+from algorithms.comparators.observed_view import _derived
 from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.comparators.rule_compiler import DirectComparatorCompiler, RuleCompiler
 from algorithms.comparators.rule_inputs import RuleAuditView, ThesisRBC
@@ -372,7 +373,7 @@ def test_cached_scale_keeps_live_range_checks_and_recovery(tmp_path):
     for compiler in (reference, direct):
         compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
     readings = []
-    for step, value in enumerate((0.5, 0.5, 0.5, 1.25, -0.0, 0.5)):
+    for step, value in enumerate((0.5, 0.5, 0.5, 1.25, 1.25, -0.0, 0.5)):
         payload = entity_payload(sites, time_step=step)
         payload["tables"]["storage"][1, 0] = value
         frame = direct.compile(payload)
@@ -381,8 +382,19 @@ def test_cached_scale_keeps_live_range_checks_and_recovery(tmp_path):
     assert readings[1] is readings[2]
     assert all(p.normalisation == "identity" for p in readings)
     assert not readings[3].valid and readings[3].values == (0.0,)
-    assert readings[4].valid and math.copysign(1, readings[4].values[0]) == -1
-    assert readings[5] == readings[0]
+    assert readings[3] is readings[4]
+    assert readings[5].valid and math.copysign(1, readings[5].values[0]) == -1
+    assert readings[6] == readings[0]
+
+    base = readings[5]
+    same = _derived(base, (base,), lambda value: value, update=direct.update_reading)
+    assert same is base
+    flipped = _derived(base, (base,), abs, update=direct.update_reading)
+    assert math.copysign(1, flipped.values[0]) == 1
+    older = replace(base, age_seconds=0.25, estimated=True)
+    revised = _derived(base, (older,), lambda value: value, update=direct.update_reading)
+    assert revised == older
+    assert revised is not base
 
 
 def test_reattachment_rebinds_columns_without_changing_site_indices(tmp_path):

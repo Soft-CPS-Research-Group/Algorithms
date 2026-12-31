@@ -20,7 +20,7 @@ _PLAIN_READING = "__dict__" in vars(ObservationPart) and not hasattr(
 )
 
 
-def _update_reading(part, **changes):
+def _copy_reading(part, changes):
     """Shallow structural copy of one immutable scalar observation.
 
     ObservationPart is a plain frozen data record. All fields are constructor
@@ -69,6 +69,7 @@ class _TablePlan:
                 table, row, column = source
                 indices[table].append((row, column, pos, part.values[0]))
         self.parts = [part for part, _ in self.columns]
+        self.masked = {}
         self.gathers = {}
         for table, records in indices.items():
             rows, cols, positions, values = zip(*records, strict=True)
@@ -85,7 +86,7 @@ class _TablePlan:
             bits = values.view(np.uint64)
             for i in np.flatnonzero(bits != previous).tolist():
                 pos = positions[i]
-                self.parts[pos] = _update_reading(self.parts[pos], values=(float(values[i]),))
+                self.parts[pos] = _copy_reading(self.parts[pos], {"values": (float(values[i]),)})
             previous[:] = bits
         # The next frame can replace slots, and release and the service
         # ledger update path health in place. Keep earlier snapshots intact.
@@ -181,7 +182,19 @@ def _by_owner(items):
 class DirectComparatorCompiler(ComparatorCompiler):
     """Keep global evidence and the service ledger, index local readings once per pass."""
 
-    update_reading = staticmethod(_update_reading)
+    def update_reading(self, part, **changes):
+        # The release path masks invalid readings with a canonical +0.0.
+        # Reuse only the last identical mask on the exact immutable input.
+        # A rebind replaces the table plan, including this bounded cache.
+        plan = self.adapter.plan
+        if plan is None or not self.adapter.direct or changes.get("valid") is not False:
+            return _copy_reading(part, changes)
+        previous = plan.masked.get(part.part_id)
+        if previous is not None and previous[0] is part and previous[1] == changes:
+            return previous[2]
+        result = _copy_reading(part, changes)
+        plan.masked[part.part_id] = part, changes, result
+        return result
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

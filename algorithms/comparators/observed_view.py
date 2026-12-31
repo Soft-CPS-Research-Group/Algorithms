@@ -201,6 +201,15 @@ def released_field(sensor_type, field):
 _known_field = lru_cache(maxsize=1024)(released_field)
 
 
+def _same_float(left, right):
+    return (
+        type(left) is float
+        and type(right) is float
+        and left == right
+        and (left != 0.0 or math.copysign(1, left) == math.copysign(1, right))
+    )
+
+
 def _derived(template, sources, function, *, update=replace):
     # Propagate validity, the worst health and oldest reading in a single
     # pass. Derived fields often depend on the very same scalar meters.
@@ -237,13 +246,28 @@ def _derived(template, sources, function, *, update=replace):
             health=HealthState.UNKNOWN,
             validity_reasons=("undefined_observed_quantity",),
         )
+    value = float(value)
+    age = 0.0 if age is None else age
+    # Retain an immutable scalar only after evaluating every dependency,
+    # including clocks and quality. Preserve signed zero in both floats.
+    if (
+        update is not replace
+        and template.valid is True
+        and template.health is health
+        and template.estimated is bool(estimated)
+        and template.validity_reasons == ()
+        and len(template.values) == 1
+        and _same_float(template.values[0], value)
+        and _same_float(template.age_seconds, age)
+    ):
+        return template
     return update(
         template,
-        values=(float(value),),
+        values=(value,),
         valid=True,
         validity_reasons=(),
         health=health,
-        age_seconds=0.0 if age is None else age,
+        age_seconds=age,
         estimated=bool(estimated),
     )
 
@@ -365,17 +389,13 @@ def _policy_reading(part, update):
     ):
         part = update(
             part,
+            values=(0.0,) * len(part.values),
             valid=False,
             health=HealthState.UNKNOWN,
             validity_reasons=("outside_observed_range",),
         )
     # Invalid channels keep their health and age, never the hidden value.
-    if not part.valid and not (
-        len(part.values) == 1
-        and type(part.values[0]) is float
-        and part.values[0] == 0.0
-        and math.copysign(1.0, part.values[0]) > 0
-    ):
+    elif not part.valid and not (len(part.values) == 1 and _same_float(part.values[0], 0.0)):
         part = update(part, values=(0.0,) * len(part.values))
     return policy_normalisation(part, update)
 
