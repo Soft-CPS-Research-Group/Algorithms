@@ -81,6 +81,13 @@ class PrefixPPO:
         self.actor = actor
         self.critic = critic
         self.variant = actor.variant
+        self.pack_actor_inputs = False
+        self.critic_sequence_graphs = False
+        self.pack_critic_inputs = False
+        self.reuse_replay_inputs = False
+        self.vector_actor_loss = False
+        self.defer_reports = False
+        self._actor_inputs = None
         self.gamma_reference = float(hyper.get("gamma", 0.99))
         self.timebase = float(hyper.get("discount_timebase_seconds") or 3600.0)
         self.ppo_epochs = int(hyper.get("ppo_epochs", 4))
@@ -118,6 +125,15 @@ class PrefixPPO:
         return torch.randperm(size).split(self.minibatch_steps)
 
     def update(self, *, progress_callback=None):
+        timer = getattr(self, "phase_timer", None)
+        if timer is None or not len(self.rollout):
+            return self._update(progress_callback=progress_callback)
+        count, marks = len(self.rollout), timer.start()
+        metrics = self._update(progress_callback=progress_callback, timer=timer, marks=marks)
+        timer.finish(count, marks)
+        return metrics
+
+    def _update(self, *, progress_callback=None, timer=None, marks=None):
         steps = self.rollout.steps
         if not steps:
             return {}
@@ -143,12 +159,22 @@ class PrefixPPO:
         if not (self.actor.fixed_allocation_modes is not None or self.actor.charger_only):
             self.actor.encoder.begin_replay_preparation_cache()
             self.critic.encoder.begin_replay_preparation_cache()
+        use_graphs = self.critic_sequence_graphs and reference.is_cuda
         try:
+            if timer is not None:
+                marks["critic"] = timer.now()
+            if use_graphs:
+                from algorithms.ti_marl.experiments.prefix_sequences import CriticSequenceGraphs
+
+                graphs = self.critic._sequence_graphs = CriticSequenceGraphs(reference.device)
+                if self.pack_critic_inputs:
+                    graphs.prepare(self.critic, steps)
             for _ in range(self.ppo_epochs):
                 value_loss = 0.0
                 for batch in self._minibatches(len(steps)):
                     self.critic_optimizer.zero_grad(set_to_none=True)
                     has_loss = False
+                    reports = [] if self.defer_reports and reference.is_cuda else None
                     for index in batch.tolist():
                         step, target = steps[index], targets[index]
                         if not step.fits_community:
@@ -169,14 +195,23 @@ class PrefixPPO:
                         if terms:
                             loss = torch.stack(terms).sum()
                             (loss / len(batch)).backward()
-                            value_loss += float(loss.detach()) / len(steps)
+                            if reports is None:
+                                value_loss += float(loss.detach()) / len(steps)
+                            else:
+                                reports.append(loss.detach())
                             has_loss = True
                     if has_loss:
+                        if reports:
+                            # Preserve scalar Python addition and division order.
+                            for scalar in torch.stack(reports).tolist():
+                                value_loss += scalar / len(steps)
                         torch.nn.utils.clip_grad_norm_(
                             self.critic.parameters(), self.max_grad_norm, error_if_nonfinite=True
                         )
                         self.critic_optimizer.step()
 
+            if timer is not None:
+                marks["credit"] = timer.now()
             with torch.no_grad():
                 fixed = []
                 for step, target in zip(steps, targets):
@@ -187,6 +222,20 @@ class PrefixPPO:
                             for site, v in values.items()
                         }
                     )
+            if use_graphs:
+                if timer is not None:
+                    marks["graphs"] = len(graphs.plans)
+                self._release_critic_graphs()
+            if timer is not None:
+                marks["actor"] = timer.now()
+            if self.reuse_replay_inputs:
+                from algorithms.ti_marl.experiments.input_buffer import transfer_replay_inputs
+
+                transfer_replay_inputs(self.critic, self.actor)
+            if self.pack_actor_inputs:
+                from algorithms.ti_marl.experiments.actor_inputs import ActorInputCache
+
+                self._actor_inputs = ActorInputCache.for_actor(self.actor)
             policy_loss, sampled, conditional_kl = 0.0, 0, 0.0
             incentivised_updates = 0
             stopped = False
@@ -227,18 +276,42 @@ class PrefixPPO:
             self.rollout.clear()
             return metrics
         finally:
+            if use_graphs:
+                self._release_critic_graphs()
+            self._actor_inputs = None
             self.actor.encoder.end_replay_preparation_cache()
             self.critic.encoder.end_replay_preparation_cache()
 
+    def _release_critic_graphs(self):
+        graphs = self.critic._sequence_graphs
+        if graphs is not None:
+            self.critic._sequence_graphs = None
+            graphs.close()
+
     def _actor_minibatch(self, steps, fixed, batch):
+        if self.vector_actor_loss:
+            from algorithms.ti_marl.experiments.actor_loss import vector_terms
+
         policy_loss, sampled, kl = 0.0, 0, 0.0
+        reports = []
         incentivised = False
         for index in batch.tolist():
             step, credits = steps[index], fixed[index]
             terms, divergences = [], []
             curves = getattr(step.snapshot, "incentives_by_site", {})
-            for site, choices in self.actor.replay(step.snapshot, step.traces, include_kl=True).items():
+            prepared = self._actor_inputs.get(step) if self._actor_inputs is not None else None
+            if prepared is None:
+                replay = self.actor.replay(step.snapshot, step.traces, include_kl=True)
+            else:
+                replay = self.actor.replay(step.snapshot, step.traces, include_kl=True, prepared=prepared)
+            packed = None
+            if self.vector_actor_loss:
+                packed = vector_terms(replay, step.traces, credits, self.clip_eps, self.entropy_coeff)
+            for site, choices in replay.items():
                 incentivised |= bool(choices) and any(curves.get(site, ()))
+                if packed is not None:
+                    divergences.extend(row[3] for row in choices)
+                    continue
                 for k, log_prob, entropy, divergence in choices:
                     old = step.traces[site].choices[k].old_log_prob
                     log_ratio = log_prob - old
@@ -250,12 +323,21 @@ class PrefixPPO:
                         - self.entropy_coeff * entropy
                     )
                     divergences.append(divergence)
-            if terms:
-                loss = torch.stack(terms).sum()
+            del replay, prepared
+            if divergences:
+                loss = (torch.stack(terms) if packed is None else packed).sum()
                 (loss / len(batch)).backward()
-                policy_loss += float(loss.detach())
-                sampled += len(terms)
-                kl += float(torch.stack(divergences).sum())
+                sampled += len(divergences)
+                if self.defer_reports and loss.is_cuda:
+                    reports.extend((loss.detach(), torch.stack(divergences).sum().detach()))
+                else:
+                    policy_loss += float(loss.detach())
+                    kl += float(torch.stack(divergences).sum())
+        if reports:
+            # Keep both the KL stopping boundary and the original two running sums.
+            for scalar, divergence in torch.stack(reports).view(-1, 2).tolist():
+                policy_loss += scalar
+                kl += divergence
         return policy_loss, sampled, kl / sampled if sampled else 0.0, incentivised
 
     def state_dict(self):

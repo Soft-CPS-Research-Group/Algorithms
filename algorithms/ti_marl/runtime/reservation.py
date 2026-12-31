@@ -117,6 +117,8 @@ class _UnavoidableForecastFlow(ReservationInfeasible):
 
 
 class SiteReservation:
+    model_type = LinearModel
+
     @classmethod
     def from_snapshot(
         cls,
@@ -226,7 +228,7 @@ class SiteReservation:
             raise ValueError("Invalid site construction order")
         self.limits = inputs.limits
         self.notes = inputs.diagnostics
-        self.model = LinearModel(budget_seconds)
+        self.model = self.model_type(budget_seconds)
         self.modes = {}
         self.controls = {}
         self.binary = {}

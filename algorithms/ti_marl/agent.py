@@ -52,6 +52,12 @@ if TYPE_CHECKING:
     from algorithms.comparators.rule_inputs import RuleInputs
 
 
+_TIMING_TRIAL_NAME = (
+    r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit|"
+    r"integratedref|integrated)-(7220[34])"
+)
+
+
 def _boundary_bootstrap_trial(config, hyper):
     """Only the isolated V5 development arm changes training-time critic calls."""
     name = (config.get("metadata") or {}).get("run_name") or ""
@@ -167,6 +173,13 @@ class TypedController(BaseAgent):
                 from algorithms.ti_marl.experiments.direct_observations import DirectObservations
 
                 compiler_class = DirectObservations
+        from algorithms.ti_marl.experiments.integrated import training_arm
+
+        self._integrated_arm = training_arm(config, hyper)
+        if self._integrated_arm == "integrated":
+            from algorithms.ti_marl.experiments.observation_fields import DirectFieldCompiler
+
+            compiler_class = DirectFieldCompiler
         self.compiler = compiler_class(
             contract_version=str(hyper.get("contract_version", "ti_marl_v1")),
             typed_interfaces_dir=str(hyper.get("typed_interfaces_dir", "")),
@@ -551,6 +564,10 @@ class TypedController(BaseAgent):
             ),
             critic_loss=str(hyper.get("critic_loss", "huber")),
         )
+        if self._integrated_arm:
+            from algorithms.ti_marl.experiments.integrated import configure
+
+            configure(self)
         bc_cfg = hyper.get("behavior_cloning")
         self.behavior_cloning = None
         self._bc_teacher = None
@@ -681,7 +698,9 @@ class TypedController(BaseAgent):
         self._episode_ev_control: Counter[str] = Counter()
         self._current_episode = 0
         self._current_episode_is_training = False
-        self._boundary_bootstrap = _boundary_bootstrap_trial(config, hyper)
+        self._boundary_bootstrap = (
+            self._integrated_arm == "integrated" or _boundary_bootstrap_trial(config, hyper)
+        )
 
     def _require_declared_electrical_service(self) -> None:
         """Fail before training when controllable members lack grid contracts.
@@ -1666,6 +1685,10 @@ class TypedController(BaseAgent):
                 f"TI_MARL/train_{key}": float(value) for key, value in metrics.items()
             }
         self.trace_writer.flush()
+        timer = getattr(self.learner, "phase_timer", None)
+        if timer is not None:
+            self._latest_training_metrics.update(timer.metrics())
+            self.learner.phase_timer = None
 
     def set_training_progress_callback(
         self,
@@ -1683,6 +1706,10 @@ class TypedController(BaseAgent):
     def on_episode_start(self, *, episode: int, training: bool) -> None:
         self._current_episode = int(episode)
         self._current_episode_is_training = bool(training)
+        if self._integrated_arm:
+            from algorithms.ti_marl.experiments.ppo_timing import PhaseTimer
+
+            self.learner.phase_timer = PhaseTimer(self.device) if training else None
         if self._charger_only_rule is not None:
             self._charger_only_rule.rule.on_episode_start(episode=episode, training=training)
         if self.thesis_method:
@@ -1753,13 +1780,19 @@ class TypedController(BaseAgent):
             ),
         }
         name = (self.config.get("metadata") or {}).get("run_name") or ""
-        timed = re.fullmatch(r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit)-(7220[34])", name)
+        timed = re.fullmatch(_TIMING_TRIAL_NAME, name)
+        if self._integrated_arm and not timed:
+            raise ValueError("Missing integrated timing identity")
         if timed:
             arm, seed = timed[1], training_job_seed(self.config)
+            if self._integrated_arm or arm in ("integrated", "integratedref"):
+                from algorithms.ti_marl.experiments.integrated import check_identity
+
+                check_identity(self, arm)
             if int(timed[2]) != seed or (
-                self._boundary_bootstrap != (arm == "boundary")
-                or getattr(self, "_reuse_signal_snapshot", False) != (arm == "reuse")
-                or getattr(self.actor, "skip_unused_replay_prefixes", False) != (arm == "neural")
+                self._boundary_bootstrap != (arm in ("boundary", "integrated"))
+                or getattr(self, "_reuse_signal_snapshot", False) != (arm in ("reuse", "integrated"))
+                or getattr(self.actor, "skip_unused_replay_prefixes", False) != (arm in ("neural", "integrated"))
             ):
                 raise ValueError("Unexpected timing campaign identity")
             payload["lab"] = dict(arm=arm, seed=seed, run_name=name, version=1)
@@ -1792,7 +1825,7 @@ class TypedController(BaseAgent):
         if payload.get("format") != "ti_marl_checkpoint_v1":
             raise ValueError("Unsupported TIMARL checkpoint format")
         name = (self.config.get("metadata") or {}).get("run_name") or ""
-        timed = re.fullmatch(r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit)-(7220[34])(-e[345])?", name)
+        timed = re.fullmatch(_TIMING_TRIAL_NAME + r"(-e[345])?", name)
         if "lab" in payload or timed:
             if not timed or not timed[3] or payload.get("step") != 1631:
                 raise ValueError("Timing checkpoints are for matched evaluation only")

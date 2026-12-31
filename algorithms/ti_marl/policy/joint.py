@@ -91,6 +91,16 @@ class SiteTrace:
         return not (self.supervised or self.unresolved)
 
 
+def _last_replay_read(choices, skip_unused):
+    """Keep immutable input packing and replay aligned across site boundaries."""
+    end = len(choices)
+    if skip_unused:
+        end -= 1
+        while end >= 0 and not choices[end].sampled:
+            end -= 1
+    return end
+
+
 @dataclass
 class JointEvaluation:
     bundles: tuple[LocalActionBundle, ...]
@@ -125,15 +135,10 @@ class PrefixMemory(nn.Module):
         scores = self.key(tokens) @ self.query(query) / sqrt(query.numel())
         return self.norm(query + scores.softmax(0) @ self.value(tokens))
 
-    def extend(
-        self, prefix: tuple[Tensor, ...], group: Tensor, choice: Choice
-    ) -> tuple[Tensor, ...]:
-        if choice.stage == "inapplicable":
-            return prefix
+    def token_features(self, choice: Choice, position: int):
         selected = [0.0] * self.mode_count
         selected[choice.mode] = 1.0
-        position = len(prefix)
-        features = [
+        return [
             *selected,
             *choice.domain_features(self.mode_count),
             choice.fraction,
@@ -142,7 +147,15 @@ class PrefixMemory(nn.Module):
             cos(position),
             *choice.witness,
         ]
-        token = group + self.token(group.new_tensor(features))
+
+    def extend(
+        self, prefix: tuple[Tensor, ...], group: Tensor, choice: Choice, *, features=None
+    ) -> tuple[Tensor, ...]:
+        if choice.stage == "inapplicable":
+            return prefix
+        if features is None:
+            features = group.new_tensor(self.token_features(choice, len(prefix)))
+        token = group + self.token(features)
         return (*prefix, token)
 
 
@@ -237,6 +250,9 @@ class JointActor(TypedActor):
         super().__init__(*args, **kwargs)
         self.variant = canonical_timarl_variant(variant)
         self.skip_unused_replay_prefixes = False
+        self.reuse_verification_inputs = False
+        self.reuse_action_density = False
+        self.batch_replay_validation = False
         if operating_bounds is None:  # Older actor bundles only encoded the bounds for V1.
             operating_bounds = self.variant == "V1-Independent"
         self.forecasts = ForecastEncoder(self.d_model, operating_bounds=operating_bounds)
@@ -279,35 +295,44 @@ class JointActor(TypedActor):
             offset += len(site_groups)
         return result
 
-    def _distribution(self, group_context: Tensor, state: tuple[Tensor, ...], c: Choice):
+    def _distribution(
+        self, group_context: Tensor, state: tuple[Tensor, ...], c: Choice, *,
+        domain=None, allowed=None, validate_args=None,
+    ):
         context = group_context if self.independent else self.memory.read(state, group_context)
-        context = self.condition(
-            context
-            + self.domain_context(context.new_tensor(c.domain_features(self.memory.mode_count)))
-        )
+        if domain is None:
+            domain = context.new_tensor(c.domain_features(self.memory.mode_count))
+        context = self.condition(context + self.domain_context(domain))
         if c.stage == "mode":
             logits = self.mode_heads[c.group_type](context)
-            return Categorical(logits=logits[list(c.allowed)])
+            index = list(c.allowed) if allowed is None else allowed
+            return Categorical(logits=logits[index], validate_args=validate_args)
         context = self.condition(context + self.selected_mode.weight[c.mode])
         a, b = (F.softplus(self.beta_heads[c.group_type](context)) + 1.0).unbind()
-        return Beta(a, b)
+        return Beta(a, b, validate_args=validate_args)
 
     @staticmethod
-    def _score(dist, c: Choice, ref: Tensor):
+    def _score(dist, c: Choice, ref: Tensor, *, sample=None, checks=None, with_entropy=True):
         if c.stage == "mode":
-            idx = torch.tensor(c.allowed.index(c.mode), device=ref.device)
-            return dist.log_prob(idx), dist.entropy()
+            if sample is None:
+                sample = torch.tensor(c.allowed.index(c.mode), device=ref.device)
+            if checks is not None:
+                checks.record(dist, sample)
+            return dist.log_prob(sample), dist.entropy() if with_entropy else None
         log_width_kw = log((c.upper - c.lower) * c.scale_kw)
         # EV power heads can sample in float64 while the actor context is float32.
         # Rounding an interior draw to 1 changes its density and breaks PPO replay.
-        sample = dist.concentration1.new_tensor(c.unit_sample)
+        if sample is None or sample.dtype != dist.concentration1.dtype:
+            sample = dist.concentration1.new_tensor(c.unit_sample)
+        if checks is not None:
+            checks.record(dist, sample)
         return (
             dist.log_prob(sample) - log_width_kw,
-            dist.entropy() + log_width_kw,
+            dist.entropy() + log_width_kw if with_entropy else None,
         )
 
     @staticmethod
-    def _draw(distribution, deterministic, rng):
+    def _draw(distribution, deterministic, rng, *, beta_parameters=None):
         categorical = isinstance(distribution, Categorical)
         if deterministic:
             return distribution.probs.argmax() if categorical else distribution.mean
@@ -318,24 +343,55 @@ class JointActor(TypedActor):
         if categorical:
             probabilities = distribution.probs.detach().double().cpu().numpy()
             return rng.choice(len(probabilities), p=probabilities / probabilities.sum())
-        alpha, beta = distribution.concentration1, distribution.concentration0
-        sample = alpha.new_tensor(rng.beta(float(alpha), float(beta)))
+        if beta_parameters is None:
+            alpha, beta = distribution.concentration1, distribution.concentration0
+            sample = alpha.new_tensor(rng.beta(float(alpha), float(beta)))
+        else:
+            sample = distribution.concentration1.new_tensor(rng.beta(*beta_parameters))
         precision = torch.finfo(sample.dtype)
         return sample.clamp(precision.tiny, 1.0 - precision.eps)
 
     def _choose(self, c, group_context, state, deterministic, rng=None):
         if not c.sampled:
             return c
+        # Experimental readouts can override both the draw and the density.
+        fast_density = self.reuse_action_density and type(self) is JointActor
         dist = self._distribution(group_context, state, c)
         if c.stage == "mode":
             idx = self._draw(dist, deterministic, rng)
             c = replace(c, mode=c.allowed[int(idx)])
             parameters = tuple(dist.logits.detach().tolist())
+            if (
+                fast_density
+                and type(dist) is Categorical
+                and not dist.batch_shape
+                and len(parameters) == len(c.allowed)
+            ):
+                # Categorical.log_prob gathers one normalized logit. Match
+                # _score's mask lookup, which yields an in-support integer
+                # for this scalar distribution. The trace already owns it.
+                index = c.allowed.index(c.mode)
+                return replace(c, old_log_prob=parameters[index], behavior_parameters=parameters)
         else:
-            sample = float(self._draw(dist, deterministic, rng))
+            if fast_density and not deterministic and rng is not None:
+                # The per-site NumPy draw needs the same two host scalars as the trace.
+                parameters = (
+                    float(dist.concentration1.detach()),
+                    float(dist.concentration0.detach()),
+                )
+                sample = float(self._draw(dist, deterministic, rng, beta_parameters=parameters))
+            else:
+                sample = float(self._draw(dist, deterministic, rng))
+                parameters = (
+                    float(dist.concentration1.detach()),
+                    float(dist.concentration0.detach()),
+                )
             c = replace(c, unit_sample=sample, fraction=c.lower + (c.upper - c.lower) * sample)
-            parameters = (float(dist.concentration1.detach()), float(dist.concentration0.detach()))
-        score, _ = self._score(dist, c, group_context)
+        # PPO still needs entropy on replay. Collection stores just the density.
+        if fast_density:
+            score, _ = self._score(dist, c, group_context, with_entropy=False)
+        else:
+            score, _ = self._score(dist, c, group_context)
         return replace(c, old_log_prob=float(score.detach()), behavior_parameters=parameters)
 
     def _decode_site(
@@ -452,7 +508,12 @@ class JointActor(TypedActor):
         return bundle, final, SiteTrace(policy_order, tuple(choices)), domain.diagnostics
 
     def _site_reservation(self, snapshot, site, budget, supervised, rule_decisions):
-        return SiteReservation.from_snapshot(
+        reservation = SiteReservation
+        if self.reuse_verification_inputs and type(self) is JointActor:
+            from algorithms.ti_marl.experiments.reservation_checks import ActorReservation
+
+            reservation = ActorReservation
+        return reservation.from_snapshot(
             snapshot,
             site,
             step_seconds=self.step_seconds,
@@ -576,36 +637,75 @@ class JointActor(TypedActor):
         diagnostics.update(construction_seconds=elapsed, site_budget_reached=elapsed >= 5.0)
         return proposal, verified, trace, diagnostics
 
-    def replay(self, snapshot: InterfaceSnapshot, traces: Mapping[str, SiteTrace], *, include_kl=False):
+    def replay(
+        self, snapshot: InterfaceSnapshot, traces: Mapping[str, SiteTrace], *, include_kl=False,
+        prepared=None,
+    ):
         """Evaluate only sampled choices using the recorded order, mask and interval."""
+        if type(self) is not JointActor:
+            # Alternative readouts may change the parameter dtype, sample or score.
+            prepared = None
+        elif self.batch_replay_validation and include_kl and Categorical._validate_args and Beta._validate_args:
+            from algorithms.ti_marl.experiments.replay_validation import ReplayValidation
+
+            checks = ReplayValidation()
+            result = self._replay(snapshot, traces, include_kl, checks, prepared)
+            if checks.valid():
+                return result
+            # Replay eagerly for the original first exception. The input
+            # iterator has already been consumed and must not be used twice.
+            del result, checks
+            prepared = None
+        return self._replay(snapshot, traces, include_kl, prepared=prepared)
+
+    def _replay(self, snapshot, traces, include_kl, checks=None, prepared=None):
         result = {}
+        validate_args = None if checks is None else False
         for site, (latent, contexts) in self._contexts(snapshot).items():
             trace = traces[site]
             # Only a sampled choice reads the actor's prefix. Forced choices
             # before that read still contribute to its context and gradients.
             # Keep the full order in the GRU and leave the critic untouched.
-            last_read = len(trace.choices)
-            if self.skip_unused_replay_prefixes:
-                last_read -= 1
-                while last_read >= 0 and not trace.choices[last_read].sampled:
-                    last_read -= 1
+            last_read = _last_replay_read(trace.choices, self.skip_unused_replay_prefixes)
             ordered = [contexts[g] for g in trace.order]
             state = self.memory.start(ordered, latent) if last_read >= 0 else ()
             scores = []
             for k, choice in enumerate(trace.choices):
                 group = contexts[choice.group_id]
+                if k > last_read:
+                    continue
+                token = None
+                if prepared is not None and choice.stage != "inapplicable":
+                    token, domain, previous_params, unit, indices = next(prepared)
                 if choice.sampled:
-                    dist = self._distribution(group, state, choice)
-                    score, entropy = self._score(dist, choice, group)
+                    if prepared is None and checks is None:
+                        dist = self._distribution(group, state, choice)
+                        score, entropy = self._score(dist, choice, group)
+                    elif prepared is None:
+                        dist = self._distribution(group, state, choice, validate_args=False)
+                        score, entropy = self._score(dist, choice, group, checks=checks)
+                    else:
+                        allowed = indices[1 : 1 + len(choice.allowed)]
+                        sample = indices[0] if choice.stage == "mode" else unit
+                        dist = self._distribution(
+                            group, state, choice, domain=domain, allowed=allowed,
+                            validate_args=validate_args,
+                        )
+                        score, entropy = self._score(dist, choice, group, sample=sample, checks=checks)
                     recorded_score = (k, score, entropy)
                     if include_kl:
                         if choice.behavior_parameters:
-                            parameters = score.new_tensor(choice.behavior_parameters)
+                            if prepared is not None and previous_params.dtype == score.dtype:
+                                parameters = previous_params[: len(choice.behavior_parameters)]
+                            else:
+                                parameters = score.new_tensor(choice.behavior_parameters)
                             previous = (
-                                Categorical(logits=parameters)
+                                Categorical(logits=parameters, validate_args=validate_args)
                                 if choice.stage == "mode"
-                                else Beta(*parameters.unbind())
+                                else Beta(*parameters.unbind(), validate_args=validate_args)
                             )
+                            if checks is not None:
+                                checks.record(previous)
                             with torch.no_grad():
                                 divergence = kl_divergence(previous, dist).clamp_min(0)
                         else:
@@ -614,13 +714,18 @@ class JointActor(TypedActor):
                         recorded_score = (*recorded_score, divergence)
                     scores.append(recorded_score)
                 if not self.independent and k < last_read:
-                    state = self.memory.extend(state, group, choice)
+                    if token is None:
+                        state = self.memory.extend(state, group, choice)
+                    else:
+                        state = self.memory.extend(state, group, choice, features=token)
             result[site] = scores
         return result
 
 
 class PrefixCritic(nn.Module):
     """One value head for every prefix, with an independent central encoder."""
+
+    _sequence_graphs = None
 
     def __init__(
         self, type_registry, *, d_model: int, relation_layers: int, centralised: bool = True, operating_bounds: bool = False
@@ -716,6 +821,9 @@ class PrefixCritic(nn.Module):
                 )
             )
             state = self.memory.start([context[key] for key in trace.order], queries[i])
+            if self._sequence_graphs is not None and self._sequence_graphs.accepts(self, trace):
+                values[site] = self._sequence_graphs.values(self, state, context, trace, queries[i])
+                continue
             states = [self.memory.read(state, queries[i])]
             prefix_indices = [0]
             for choice in trace.choices:

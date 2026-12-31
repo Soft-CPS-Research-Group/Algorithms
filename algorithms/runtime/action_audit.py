@@ -459,7 +459,11 @@ class RequestedActionAudit:
             if any(v < 1.0 - 1e-8 for v in domain.protected.values()):
                 partial.add("partial_service")
             result["scope_limits"] = sorted(partial)
-            domain.check_request(commands)
+            timer = getattr(self.view, "audit_timer", None)
+            if timer is None:
+                domain.check_request(commands)
+            else:
+                timer.measure("check_request", domain.check_request, commands)
             result["checked_continuation"] = "admissible"
             if partial:
                 result["reason"] = "feasible only for the recorded horizon and protected service"

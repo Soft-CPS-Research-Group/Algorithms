@@ -37,7 +37,7 @@ class OperatingControl:
         super().__init__(config)
         hyper = config["algorithm"]["hyperparameters"]
         run_name = str((config.get("metadata") or {}).get("run_name", ""))
-        self._reuse_signal_snapshot = bool(
+        self._reuse_signal_snapshot = self._integrated_arm == "integrated" or bool(
             re.fullmatch(r"tm312-lab-gpu-reuse-7220[34](?:-e[345])?", run_name)
         )
         self.manager = None
@@ -166,7 +166,12 @@ class OperatingControl:
     def _new_forecasts(self, seconds):
         # A calibration-only controller can bind before it has an actor.
         actor = getattr(self, "actor", None)
-        return ForecastInputs(
+        inputs = ForecastInputs
+        if getattr(self, "aligned_forecast_grid", False):
+            from algorithms.ti_marl.experiments.forecast_grid import AlignedForecastInputs
+
+            inputs = AlignedForecastInputs
+        return inputs(
             seconds, metered_export_reserve=self.metered_export_reserve,
             adaptive_reservation_error=self.adaptive_reservation_error,
             frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),

@@ -1,0 +1,87 @@
+"""Matched local V5 timing pair. No effect on other recipes or evaluation."""
+
+import re
+
+from algorithms.runtime.randomness import training_job_seed
+
+_NAME = re.compile(r"tm312-lab-gpu-(integratedref|integrated)-(7220[34])")
+
+
+def training_arm(config, hyper):
+    name = (config.get("metadata") or {}).get("run_name") or ""
+    trial = _NAME.fullmatch(name)
+    if not trial:
+        return None
+    hierarchy = hyper.get("hierarchy") or {}
+    if (
+        hyper.get("method_variant") != "V5-Choice-Critic"
+        or hierarchy.get("training_phase") != "local"
+        or hierarchy.get("signal") != "learned_per_site"
+        or (config.get("training") or {}).get("steps_between_training_updates", 1) != 1
+        or training_job_seed(config) != int(trial[2])
+        or (config.get("job") or {}).get("profile") != "train"
+    ):
+        raise ValueError("Unexpected configuration for the integrated V5 timing pair")
+    return trial[1]
+
+
+def configure(model):
+    from algorithms.ti_marl.learning.prefix_ppo import PrefixPPO
+    from algorithms.ti_marl.policy.joint import JointActor, PrefixCritic, PrefixMemory
+
+    if (
+        model.actor_readout != "standard"
+        or model.critic_kind != "set"
+        or model.backbone_name != "mappo"
+        or type(model.learner) is not PrefixPPO
+        or type(model.actor) is not JointActor
+        or type(model.critic) is not PrefixCritic
+        or type(model.actor.memory) is not PrefixMemory
+        or type(model.critic.memory) is not PrefixMemory
+        or model.actor.fixed_allocation_modes is not None
+        or model.actor.charger_only
+    ):
+        raise ValueError("Unexpected architecture for integrated V5 timing")
+    fast = model._integrated_arm == "integrated"
+    model.aligned_forecast_grid = fast
+    model.actor.encoder.batch_scalar_features = fast
+    model.critic.encoder.batch_scalar_features = fast
+    model.actor.skip_unused_replay_prefixes = fast
+    model.actor.reuse_action_density = fast
+    model.actor.batch_replay_validation = fast
+    model.actor.reuse_verification_inputs = fast
+    model.learner.critic_sequence_graphs = fast
+    model.learner.pack_critic_inputs = fast
+    model.learner.pack_actor_inputs = fast
+    model.learner.reuse_replay_inputs = fast
+    model.learner.vector_actor_loss = fast
+    model.learner.defer_reports = fast
+
+
+def check_identity(model, arm):
+    from algorithms.comparators.operating_compiler import ComparatorCompiler
+    from algorithms.ti_marl.experiments.observation_fields import DirectFieldCompiler
+
+    fast = arm == "integrated"
+    if (
+        arm != model._integrated_arm
+        or type(model.compiler) is not (DirectFieldCompiler if fast else ComparatorCompiler)
+        or any(
+            flag != fast
+            for flag in (
+                model.aligned_forecast_grid,
+                model.actor.encoder.batch_scalar_features,
+                model.critic.encoder.batch_scalar_features,
+                model.actor.reuse_action_density,
+                model.actor.batch_replay_validation,
+                model.actor.reuse_verification_inputs,
+                model.learner.critic_sequence_graphs,
+                model.learner.pack_critic_inputs,
+                model.learner.pack_actor_inputs,
+                model.learner.reuse_replay_inputs,
+                model.learner.vector_actor_loss,
+                model.learner.defer_reports,
+            )
+        )
+    ):
+        raise ValueError("Unexpected integrated timing identity")

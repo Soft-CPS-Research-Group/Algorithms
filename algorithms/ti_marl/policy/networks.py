@@ -201,6 +201,7 @@ class TypedSnapshotEncoder(nn.Module):
         self.pool_query = nn.Parameter(torch.zeros(d_model))
         nn.init.normal_(self.pool_query, std=0.02)
         self.pool_projection = nn.Sequential(nn.Linear(d_model, d_model), nn.Tanh())
+        self.batch_scalar_features = False
         self._replay_preparation_cache_enabled = False
         self._replay_preparation_cache: dict[
             tuple[tuple[int, str], ...], _PreparedSnapshotRequests
@@ -389,7 +390,13 @@ class TypedSnapshotEncoder(nn.Module):
             for snapshot, agent_id in requests
         )
         all_parts = tuple(part for parts in parts_by_request for part in parts)
-        if all_parts:
+        if all_parts and self.batch_scalar_features:
+            from algorithms.ti_marl.experiments.scalar_features import scalar_feature_batch
+
+            feature_batch = scalar_feature_batch(
+                all_parts, self.observation_encoder[0].in_features, self._feature_array
+            )
+        elif all_parts:
             feature_batch = np.stack(
                 [self._feature_array(part) for part in all_parts]
             ).astype(np.float32, copy=False)

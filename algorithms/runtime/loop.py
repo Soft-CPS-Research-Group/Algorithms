@@ -1205,6 +1205,9 @@ def run_episodes(
             episode_metrics.update(timing.metrics())
         if episode_evidence is not None:
             episode_metrics.update(episode_evidence.metrics())
+            audit_timer = getattr(audit.view, "audit_timer", None)
+            if audit_timer is not None:
+                episode_metrics.update(audit_timer.metrics())
         if metrics_active(mlflow):
             mlflow.log_metrics(episode_metrics, step=episode)
         elif self.local_metrics_logger:

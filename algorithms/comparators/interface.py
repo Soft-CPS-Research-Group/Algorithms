@@ -86,6 +86,7 @@ class ComparatorView:
     requires_public_service_contracts = True
 
     compiler_type = ComparatorCompiler
+    forecast_type = ForecastInputs
 
     def __init__(self, settings):
         self.settings = settings
@@ -167,7 +168,7 @@ class ComparatorView:
             action_space=action_space,
         )
         if calibration_changed or self.forecasts is None or self.forecasts.step_seconds != seconds:
-            self.forecasts = ForecastInputs(
+            self.forecasts = self.forecast_type(
                 seconds,
                 metered_export_reserve=self.metered_export_reserve,
                 frozen_calibration=True,
@@ -189,7 +190,7 @@ class ComparatorView:
         self.initial_population = None
         self.next_snapshot = self.following = None
         if self.forecasts is not None:
-            self.forecasts = ForecastInputs(
+            self.forecasts = self.forecast_type(
                 self.forecasts.step_seconds,
                 metered_export_reserve=self.metered_export_reserve,
                 frozen_calibration=True,
