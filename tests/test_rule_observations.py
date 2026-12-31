@@ -53,7 +53,7 @@ def test_direct_readings_keep_signed_zero_and_do_not_mutate_previous_frames(tmp_
     )
     compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
     frames = []
-    for step, value in enumerate((0.0, -0.0, 0.75)):
+    for step, value in enumerate((0.0, -0.0, 0.75, 0.75, -0.0, 0.0)):
         payload = entity_payload(sites, time_step=step)
         payload["tables"]["building"][0, 0] = value
         frames.append(compiler.compile(payload))
@@ -61,10 +61,11 @@ def test_direct_readings_keep_signed_zero_and_do_not_mutate_previous_frames(tmp_
         next(p for p in frame.parts_for(sites[0]) if p.observation_id == "non_shiftable_load")
         for frame in frames
     ]
-    assert [p.values[0] for p in readings] == [0, 0, 0.75]
-    assert [math.copysign(1, p.values[0]) for p in readings] == [1, -1, 1]
+    assert [p.values[0] for p in readings] == [0, 0, 0.75, 0.75, 0, 0]
+    assert [math.copysign(1, p.values[0]) for p in readings] == [1, -1, 1, 1, -1, 1]
     assert readings[1] == replace(readings[0], values=(-0.0,))
     assert readings[1] is not readings[0]
+    assert readings[2] is readings[3]
 
 
 def test_direct_compiler_revalidates_inputs_after_restore_and_reset(tmp_path):
@@ -231,6 +232,84 @@ def test_direct_tables_follow_live_readings_and_fall_back_on_changes(tmp_path, m
     assert reads == [0, 2, 3, 4, 5, 6, 8]
     # External consumers of the adapter still get a self-contained frame.
     assert rules.adapter.to_frame(payload).samples == reference.adapter.to_frame(payload).samples
+
+
+@pytest.mark.parametrize("compiler_type", [DirectComparatorCompiler, RuleCompiler])
+def test_connection_refresh_keeps_other_sites_live(tmp_path, monkeypatch, compiler_type):
+    sites = ("Building_1", "Building_3", "Building_2")
+    directory = write_typed_interfaces(tmp_path / "interfaces", sites)
+    reference, direct = [
+        cls(contract_version="ti_marl_v1", typed_interfaces_dir=directory)
+        for cls in (ComparatorCompiler, compiler_type)
+    ]
+    for compiler in (reference, direct):
+        compiler.attach_entity_specs(entity_specs(sites), seconds_per_time_step=900)
+
+    visits = {}
+    sample = SimulatorAdapter._samples
+
+    def track(adapter, payload, rows, owners, agents, *rest):
+        if adapter is direct.adapter:
+            visits.setdefault(payload["meta"]["time_step"], []).extend(agents)
+        return sample(adapter, payload, rows, owners, agents, *rest)
+
+    monkeypatch.setattr(SimulatorAdapter, "_samples", track)
+    for step in range(10):
+        payload = entity_payload(sites, time_step=step)
+        connections = payload["meta"]["runtime_status"]["asset_connections"]
+        event = connections[0]
+        event.update(target_type="charger", target_id=event["source_id"])
+        if step in (2, 3):
+            payload["edges"]["charger_to_ev_connected_mask"][:] = 0
+            payload["tables"]["charger"][0, 0] = 0
+            event.update(connection="DISCONNECTED", availability="UNAVAILABLE")
+        if step == 6:
+            connections.clear()
+        if step == 8:
+            event["target_id"] = "*"
+        payload["tables"]["building"][1, 0] = step / 2
+        payload["tables"]["storage"][2, 0] = step / 10
+        assert direct.compile(payload) == reference.compile(payload)
+        assert direct.checkpoint_state() == reference.checkpoint_state()
+
+    assert visits[0] == visits[8] == visits[9] == list(sites)
+    assert 1 not in visits
+    for step in (2, 4, 6, 7):
+        assert visits[step] == [sites[0]]
+    assert all(agents == [sites[0]] for step, agents in visits.items() if 1 <= step < 8)
+
+
+def test_ev_move_refreshes_both_sites_only(tmp_path, monkeypatch):
+    sites = ("Building_1", "Building_2", "Building_3")
+    directory = write_typed_interfaces(tmp_path / "interfaces", sites)
+    reference, direct = [
+        cls(contract_version="ti_marl_v1", typed_interfaces_dir=directory)
+        for cls in (ComparatorCompiler, RuleCompiler)
+    ]
+    specs = entity_specs(sites)
+    for key in ("tables", "actions"):
+        specs[key]["charger"]["ids"] = ["Building_1/charger_1", "Building_2/charger_1"]
+    for compiler in (reference, direct):
+        compiler.attach_entity_specs(specs, seconds_per_time_step=900)
+    visits = []
+    sample = SimulatorAdapter._samples
+
+    def track(adapter, payload, rows, owners, agents, *rest):
+        if adapter is direct.adapter:
+            visits.append(tuple(agents))
+        return sample(adapter, payload, rows, owners, agents, *rest)
+
+    monkeypatch.setattr(SimulatorAdapter, "_samples", track)
+    for step, charger in enumerate((0, 1, 0)):
+        payload = entity_payload(sites, time_step=step)
+        payload["tables"]["charger"] = payload["tables"]["charger"].repeat(2, axis=0)
+        payload["tables"]["charger"][1 - charger, 0] = 0
+        edges = payload["edges"]
+        edges["building_to_charger"] = [[0, 0], [1, 1]]
+        edges["charger_to_ev_connected"] = [[charger, 0]]
+        payload["meta"]["runtime_status"]["asset_connections"].clear()
+        assert direct.compile(payload) == reference.compile(payload)
+    assert visits == [sites, sites[:2], sites[:2]]
 
 
 def test_reattachment_rebinds_columns_without_changing_site_indices(tmp_path):
