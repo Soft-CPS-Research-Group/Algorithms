@@ -84,11 +84,13 @@ Python process from startup through the end of the audit. It includes the simula
 and any earlier episodes in that process. The value is null when unavailable.
 Compare single-episode jobs on the same hardware.
 
-The `ThesisLocalRBC` and `ThesisCommunityRBC` templates retain the full audit.
-For electrical diagnostics only, set `tracking.action_audit_scope: electrical`
-on a standalone thesis RBC. This measures requested and applied excess,
-corrections, disturbances and clipping at every interval. The summary counts
-each skipped future service feasibility check under `not_checked`.
+With `tracking.action_audit` configured, standalone `ThesisLocalRBC` (Smart) and
+`ThesisCommunityRBC` default to `tracking.action_audit_scope: electrical`.
+They measure requested and applied electrical excess, corrections, disturbances
+and clipping at each interval. The summary records future service feasibility
+as `not_checked`. Set `tracking.action_audit_scope: full` to check feasible
+continuations as well, including when reproducing older full-audit runs.
+Other controllers retain the full audit when enabled.
 The independent `action_audit_step_export` setting controls which per-step
 records are written to disk.
 

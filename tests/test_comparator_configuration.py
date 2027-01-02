@@ -17,20 +17,36 @@ def recipe(name):
 
 
 @pytest.mark.parametrize("name", ["local-rbc", "community-rbc"])
-def test_rbc_electrical_scope_preserves_legacy_full_audits(name):
+def test_rbc_electrical_default_and_full_override_survive_round_trip(name):
     config = recipe(name)
+    assert config["tracking"].pop("action_audit_scope") == "electrical"
     default = validate_config(config)
-    assert default.tracking.action_audit_scope == "full"
+    assert default.tracking.action_audit_scope == "electrical"
     tracking = default.to_dict()["tracking"]
-    assert "action_audit_scope" not in tracking
+    assert tracking["action_audit_scope"] == "electrical"
+    assert tracking["action_audit_step_export"] == "summary"
     assert "action_audit_decision_timing" not in tracking
-    config["tracking"]["action_audit_scope"] = "electrical"
-    electrical = validate_config(config)
-    assert electrical.to_dict()["tracking"]["action_audit_scope"] == "electrical"
+    assert "action_audit_scope" not in config["tracking"]
+    for scope in ("full", "electrical"):
+        config["tracking"]["action_audit_scope"] = scope
+        config["tracking"]["action_audit_step_export"] = "corrections"
+        resolved = validate_config(config).to_dict()
+        assert resolved["tracking"]["action_audit_scope"] == scope
+        assert resolved["tracking"]["action_audit_step_export"] == "corrections"
+        assert validate_config(resolved).to_dict() == resolved
     del config["tracking"]["action_audit"]
     with pytest.raises(ValueError, match="requires action_audit"):
         validate_config(config)
+    del config["tracking"]["action_audit_scope"]
+    disabled = validate_config(config)
+    assert disabled.tracking.action_audit is None
+    assert "action_audit_scope" not in disabled.to_dict()["tracking"]
+
+
+def test_electrical_audit_stays_exclusive_to_the_two_thesis_rbcs():
     other = recipe("bau")
+    assert validate_config(other).tracking.action_audit_scope == "full"
+    assert "action_audit_scope" not in validate_config(other).to_dict()["tracking"]
     other["tracking"]["action_audit_scope"] = "electrical"
     with pytest.raises(ValueError, match="thesis RBC"):
         validate_config(other)

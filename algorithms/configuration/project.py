@@ -27,6 +27,7 @@ from algorithms.configuration.common import (
     TopologyConfig,
     TrackingConfig,
     TrainingConfig,
+    default_action_audit_scope,
 )
 from algorithms.configuration.forecasts import simulator_forecasts
 from algorithms.configuration.migration import SCHEMA_VERSION, normalize_config
@@ -226,10 +227,13 @@ class ProjectConfig(BaseModel):
                 )
         if self.tracking.action_audit_decision_timing and self.tracking.action_audit is None:
             raise ValueError("tracking.action_audit_decision_timing requires tracking.action_audit")
+        default_scope = default_action_audit_scope(
+            self.pipeline[0].algorithm, self.tracking.action_audit
+        )
+        if default_scope == "electrical" and "action_audit_scope" not in self.tracking.model_fields_set:
+            self.tracking = self.tracking.model_copy(update={"action_audit_scope": default_scope})
         if self.tracking.action_audit_scope == "electrical" and (
-            self.tracking.action_audit is None
-            or len(self.pipeline) != 1
-            or self.pipeline[0].algorithm not in {"ThesisLocalRBC", "ThesisCommunityRBC"}
+            default_scope != "electrical" or len(self.pipeline) != 1
         ):
             raise ValueError("Electrical-only auditing requires action_audit and a thesis RBC")
         if self.tracking.action_audit is not None and (
@@ -477,7 +481,10 @@ class ProjectConfig(BaseModel):
         payload = self.model_dump(by_alias=True)
         # Omit inactive options so pre-existing resolved recipes keep their identity.
         tracking = payload["tracking"]
-        if tracking.get("action_audit_scope") == "full":
+        # An explicit full audit on a thesis RBC must survive a round trip.
+        if tracking.get("action_audit_scope") == "full" and default_action_audit_scope(
+            self.pipeline[0].algorithm, self.tracking.action_audit
+        ) == "full":
             tracking.pop("action_audit_scope")
         if not tracking.get("action_audit_decision_timing"):
             tracking.pop("action_audit_decision_timing", None)

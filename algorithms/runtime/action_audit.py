@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from time import perf_counter
 
+from algorithms.configuration.common import default_action_audit_scope
 from algorithms.runtime.atomic import atomic_json
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
 from algorithms.ti_marl.runtime.reservation_solver import (
@@ -445,10 +446,11 @@ class RequestedActionAudit:
             and controller.config.get("tracking", {}).get("action_audit_decision_timing", False)
             else None
         )
-        self.step_export = controller.config.get("tracking", {}).get(
-            "action_audit_step_export", "full"
+        tracking = controller.config.get("tracking", {})
+        self.step_export = tracking.get("action_audit_step_export", "full")
+        self.scope = tracking.get(
+            "action_audit_scope", default_action_audit_scope(algorithm, tracking.get("action_audit"))
         )
-        self.scope = controller.config.get("tracking", {}).get("action_audit_scope", "full")
         configure = getattr(self.view, "set_audit_scope", None)
         if configure is not None:
             configure(self.scope)

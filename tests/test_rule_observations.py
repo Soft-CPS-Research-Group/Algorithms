@@ -154,13 +154,14 @@ def test_full_checks_can_resume_on_the_same_rule_view(tmp_path, monkeypatch):
         assert bool(snapshot.constraints) == (scope == "full")
 
 
-def test_electrical_audit_skips_solver_but_counts_requested_and_applied(tmp_path, monkeypatch):
+@pytest.mark.parametrize("algorithm", ["ThesisLocalRBC", "ThesisCommunityRBC"])
+def test_electrical_audit_skips_solver_but_counts_requested_and_applied(tmp_path, monkeypatch, algorithm):
     from algorithms.runtime import action_audit
 
     controller = SimpleNamespace(
         config={
-            "pipeline": [{"algorithm": "ThesisCommunityRBC"}],
-            "tracking": {"action_audit_scope": "electrical", "action_audit_step_export": "summary"},
+            "pipeline": [{"algorithm": algorithm}],
+            "tracking": {"action_audit": {}, "action_audit_step_export": "summary"},
         },
         env=SimpleNamespace(seconds_per_time_step=900),
     )
