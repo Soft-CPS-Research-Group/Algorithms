@@ -47,6 +47,29 @@ def test_repeated_layout_different_masks_scalars_and_partial_batches(device):
         assert graphs.loss({}, {}, {}, None) is None
         x = template.detach().requires_grad_()
         values = {j: x[j, : lengths[j]] for j in traces}
+        if device == "cuda":
+            # A warmed plan must not wait on earlier prefix kernels when
+            # targets change with supervised and unresolved sites excluded.
+            previous = torch.cuda.get_sync_debug_mode()
+            try:
+                torch.cuda.set_sync_debug_mode("error")
+                pending = graphs.loss(values, traces, target, None)
+            finally:
+                torch.cuda.set_sync_debug_mode(previous)
+            changed = {s: v + 0.125 for s, v in target.items()}
+            assert graphs.loss(values, traces, changed, None) is not None
+            pending.backward()
+            actual = x.grad
+            y = template.detach().requires_grad_()
+            expected = torch.stack(
+                [
+                    (y[s, : lengths[s]] - target[s]).square().mean()
+                    for s in traces
+                    if traces[s].has_policy_decision
+                ]
+            ).sum()
+            expected.backward()
+            _assert_same_bits((pending, actual), (expected, y.grad))
         assert graphs.loss(values, traces, {**target, 1: float("inf")}, None) is None
         assert graphs.loss(values, traces, {**target, 1: torch.tensor(1.0)}, None) is None
         with torch.no_grad():

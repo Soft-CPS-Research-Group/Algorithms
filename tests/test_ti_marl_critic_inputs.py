@@ -11,6 +11,7 @@ import torch
 from algorithms.ti_marl.contracts.models import LocalConstraint
 from algorithms.ti_marl.experiments.constraint_graphs import ConstraintGraphs
 from algorithms.ti_marl.experiments.critic_fit import CriticFit
+from algorithms.ti_marl.experiments.critic_groups import CriticGroupGraphs
 from algorithms.ti_marl.experiments.critic_inputs import CriticSiteInputs
 from algorithms.ti_marl.experiments.critic_site_graphs import CriticSiteGraphs
 from algorithms.ti_marl.experiments.prefix_sequences import CriticSequenceGraphs
@@ -204,9 +205,17 @@ def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, devic
     if typed:
         # Six recorded orders exceed the five-plan budget even before the
         # other site. Incidence and typed observation order must not move.
-        extra = replace(first.groups_for(a)[0], group_id="third", module_id="absent-third")
+        # Three and five groups also exercise the matrix path with uneven
+        # site rows once the group graph has warmed up.
+        extra = (
+            replace(first.groups_for(a)[0], group_id="third", module_id="absent-third"),
+            *(
+                replace(first.groups_for(b)[0], group_id=f"b{i}", module_id=f"absent-b{i}")
+                for i in range(4)
+            ),
+        )
         first, second = (
-            replace(frame, action_groups=(*frame.action_groups, extra))
+            replace(frame, action_groups=(*frame.action_groups, *extra))
             for frame in (first, second)
         )
     steps = []
@@ -278,16 +287,20 @@ def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, devic
     cache = CriticSiteInputs(critic, compact=True)
     sequences = CriticSequenceGraphs(critic.group_type.weight.device)
     sites = CriticSiteGraphs(critic, pack=pack, fit=fit, typed=typed)
+    if typed:
+        cache.group_graphs = CriticGroupGraphs(critic, sites.stream)
     fitting = CriticFit(sites) if fit else None
     try:
         sequences.prepare(critic, steps)
         _assert_same_bits(evaluate(), evaluate(cache, sequences, sites, fitting))
         if typed:
             # Two sites and two distinct electrical layouts per site. Each
-            # captures on its sixth occurrence and replays all six orders.
+            # captures on its sixth occurrence. The first site has six
+            # permutations and the second one has a fixed order.
             assert len(sites.plans) == 4
-            assert len(sites.orders) == 6
+            assert set(sites.orders) == {*permutations(range(3)), tuple(range(5))}
             assert fitting.hits == len(steps) - 12
+            assert fitting.matrix_hits > 0 and fitting.row_hits == 0
             groups = [first.groups_for(s) for s in first.agent_ids]
             routes = cache.entries[id(first)][1].connections
 
@@ -330,6 +343,8 @@ def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, devic
                 and not fitting.totals
                 and not fitting.adders
             )
+        if cache.group_graphs is not None:
+            cache.group_graphs.close()
         sites.close()
         sequences.close()
         cache.close()

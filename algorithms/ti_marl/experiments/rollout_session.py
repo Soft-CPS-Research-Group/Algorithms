@@ -141,6 +141,7 @@ class RolloutSession:
                         self.marks["replay_critic_fit_hits"] = plans.hits
                         if self.typed_prefixes:
                             self.marks["replay_critic_matrix_hits"] = plans.matrix_hits
+                            self.marks["replay_critic_row_hits"] = plans.row_hits
             plans.close()
         if self.critic._site_inputs is not None:
             if self.marks is not None:
