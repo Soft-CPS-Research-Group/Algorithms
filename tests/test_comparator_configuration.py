@@ -178,3 +178,17 @@ def test_registered_methods_have_an_inference_route():
     assert routes["LocalMPC"]["demand_and_solar"]["issued"] == "algorithms_entity_policy"
     assert routes["TotalOracleReplayPolicy"]["role"] == "historical_reference"
     assert routes["CCLevel2"]["role"] == "pipeline_signal"
+
+
+@pytest.mark.parametrize("name", ["maddpg", "matd3"])
+def test_optional_actor_cuda_preserves_existing_recipe_identity(name):
+    config = recipe(name)
+    original = validate_config(config).to_dict()
+    assert "actor_cuda" not in original["pipeline"][0]["hyperparameters"]
+    params = config["pipeline"][0]["hyperparameters"]
+    params["actor_cuda"] = False
+    assert validate_config(config).to_dict() == original
+    params["actor_cuda"] = True
+    enabled = validate_config(config).to_dict()
+    assert enabled["pipeline"][0]["hyperparameters"]["actor_cuda"] is True
+    assert validate_config(enabled).to_dict() == enabled

@@ -172,6 +172,13 @@ class PaddedSettings(MAPPOSettings):
 
 class MADDPGSettings(ActorCriticSettings):
     hidden_size: int = Field(default=256, gt=0)
+    actor_cuda: bool = Field(
+        default=False,
+        description=(
+            "Accelerate deterministic actor proposals with CUDA and Triton when the "
+            "single-threaded CPU reference matches. Keep sampling and replay on CPU."
+        ),
+    )
     critic_lr: float = Field(default=0.001, gt=0, allow_inf_nan=False)
     replay_capacity: int = Field(default=200000, gt=0)
     replay_batch_size: int = Field(default=256, gt=0)
