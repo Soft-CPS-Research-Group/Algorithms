@@ -535,7 +535,7 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
         coeff = dict(limit.member_group_coefficients) or dict.fromkeys(members, 1.0)
         constant = kind == "group_import_limit_kw"
         future = tuple(local.get(limit.constraint_id, envelopes.get(limit.constraint_id, ())))
-        if any(not math.isfinite(v) for v in future):
+        if not all(map(math.isfinite, future)):
             raise ReservationUnavailable(f"{limit.constraint_id}: nonfinite capacity forecast")
         if not future and not constant:
             diagnostics.append(f"{limit.constraint_id}:future_flexible_headroom_reserved_at_zero")

@@ -231,3 +231,58 @@ def test_fast_projection_still_rejects_bad_physical_deliveries(tmp_path, bad):
     rows[sites[0]]["solar_kw"][2] = bad
     with pytest.raises(ValueError, match="Invalid forecast for solar_kw"):
         ComparatorForecastInputs(900).snapshot(base, {}, 0, entity_windows=rows)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_aligned_entity_arrays_preserve_masks_clocks_and_site_order(tmp_path, dtype):
+    from algorithms.runtime.entity_forecasts import AlignedDelivery
+
+    sites = ("Building_2", "Building_1")
+    _, base = compile_snapshot(tmp_path, buildings=sites)
+    base = replace(base, observation_parts=tuple(
+        replace(p, policy_input=False)
+        if p.owner_agent_id == sites[0] and p.observation_id == "non_shiftable_load" else p
+        for p in base.observation_parts
+    ))
+    settings = {"initial_demand_kw": {sites[1]: [8.0] * 96}}
+    streams = [ForecastInputs(900, **settings) for _ in range(2)]
+    for step in (0, 1, 1, 2):
+        payload = with_series(entity_payload(sites), sites, step=step)
+        series = payload["forecasts"]
+        payload["meta"]["forecast_observations"]["signals"] = SIGNALS[::-1]
+        for k in SIGNALS:
+            series[k] = series[k].astype(dtype)
+        series["price_per_kwh"][1, 0] = -0.0
+        series["valid"]["price_per_kwh"][0, 1] = 0
+        series["valid"]["solar_kw"][1, 2] = 0
+        series["solar_kw"][1, 2] = np.nan
+        now = step * 900
+        records = [entity_deliveries(payload, sites, now, 900, aligned=f) for f in (False, True)]
+        row = records[1][sites[0]]
+        assert isinstance(row, AlignedDelivery)
+        assert not row.values.flags.writeable and not row.valid.flags.writeable
+        series["price_per_kwh"].fill(10)
+        series["published_price"].fill(0)
+        series["valid"]["solar_kw"].fill(0)
+        results = [s.snapshot(base, {}, now, entity_windows=w, load_lag_steps=1)
+                   for s, w in zip(streams, records, strict=True)]
+        assert results[0] == results[1]
+        for a, b in zip(results[0].outlooks, results[1].outlooks, strict=True):
+            for field in ("values", "policy_values"):
+                assert np.asarray(getattr(a, field)).tobytes() == np.asarray(getattr(b, field)).tobytes()
+    with pytest.raises(ValueError, match="different observation time"):
+        ForecastInputs(900).snapshot(base, {}, now + 900, entity_windows=records[1])
+
+
+def test_array_delivery_keeps_validation_and_falls_back_on_explicit_outages():
+    from algorithms.ti_marl.runtime.issued_forecasts import JoinedForecast
+
+    sites = ("A",)
+    payload = with_series(entity_payload(sites), sites)
+    series = payload["forecasts"]
+    series["solar_kw"][0, 4] = -1.0
+    with pytest.raises(ValueError, match="Invalid solar_kw"):
+        entity_deliveries(payload, sites, 0, 900, aligned=True)
+    series["valid"]["solar_kw"][0, 4] = 0
+    payload["meta"]["forecast_observations"]["disturbances_applied"] = True
+    assert isinstance(entity_deliveries(payload, sites, 0, 900, aligned=True)["A"], JoinedForecast)

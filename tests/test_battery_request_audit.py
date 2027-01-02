@@ -93,3 +93,37 @@ def test_service_and_forced_modes_keep_their_original_constraints():
     assert site.model.solves == 1
     with pytest.raises(ReservationInfeasible):
         site.check_request({"A": OFF, "B": OFF})
+
+
+def test_storage_proof_is_independent_after_changes_to_the_live_model():
+    commands = {"A": (CHARGE.name, 1.1), "B": OFF}
+    site = SiteReservation(storage(), audit_commands=commands)
+    assert site.model.solves == 0 and site.model.matrix is None
+    original = site._original_problem
+    reference = site.model.verification_problem()
+    initial = site.verified_fallback("house")
+    for x in (site.witness, -site.witness, np.zeros_like(site.witness)):
+        np.testing.assert_array_equal(original.rows @ x, reference.rows @ x)
+        assert original.verify(x, strict=True) == reference.verify(x, strict=True)
+    site.model.bound(0, 0.5, 1.0)
+    site.model.row({}, 1.0, 1.0)
+    assert not site.model.verify(site.witness)
+    assert site.verified_fallback("house") == initial
+    assert original.verify(site.witness, strict=True)
+
+
+def test_small_request_proof_retains_empty_rows_order_and_strict_thresholds():
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel
+
+    model = LinearModel(5, defer_solver=True)
+    a, b, c = (model.var(-2.0, 2.0) for _ in range(3))
+    model.row({})
+    model.row({a: 1e17, c: 1.0, b: -1e17}, 0.0, 0.0)
+    model.row({c: 1.0}, hi=1.0)
+    proof = model.storage_request_problem()
+    reference = model.verification_problem()
+    for delta in (0, 1e-10, 2e-10, 1e-7, 2e-6):
+        x = np.array([1.0, 1.0, 1.0 + delta])
+        assert (proof.rows @ x).tobytes() == (reference.rows @ x).tobytes()
+        for strict in (True, False):
+            assert proof.verify(x, strict=strict) == reference.verify(x, strict=strict)

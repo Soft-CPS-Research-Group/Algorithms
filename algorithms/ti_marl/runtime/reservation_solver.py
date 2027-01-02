@@ -21,9 +21,27 @@ class ReservationInfeasible(ReservationUnavailable):
 
 
 @dataclass(frozen=True)
+class _RequestRows:
+    """Detached rows for a small, single-use storage proof with no solver."""
+
+    row: np.ndarray
+    column: np.ndarray
+    data: np.ndarray
+    count: int
+
+    def __matmul__(self, x):
+        # Unbuffered addition visits even repeated indices in the original
+        # equation order. Unused rows retain zero activity.
+        values = self.data * x[self.column]
+        activity = np.zeros(self.count, dtype=values.dtype)
+        np.add.at(activity, self.row, values)
+        return activity
+
+
+@dataclass(frozen=True)
 class VerificationProblem:
     bounds: np.ndarray
-    rows: csr_matrix
+    rows: csr_matrix | _RequestRows
     row_bounds: np.ndarray
     integer_columns: tuple[int, ...]
 
@@ -346,6 +364,23 @@ class LinearModel:
                 bounds, self._csr(), np.asarray(self.limits), columns
             )
         return problem
+
+    def storage_request_problem(self):
+        """Freeze all original constraints without first loading a sparse solver matrix."""
+        if self.loaded or self.matrix is not None or len(self.rows) > 64:
+            return self.verification_problem()
+        row, column, data = [], [], []
+        for i, terms in enumerate(self.rows):
+            row.extend([i] * len(terms))
+            column.extend(terms)
+            data.extend(terms.values())
+        rows = _RequestRows(
+            np.asarray(row, dtype=np.intp), np.asarray(column, dtype=np.intp),
+            np.asarray(data), len(self.rows),
+        )
+        return VerificationProblem(
+            np.asarray(self.bounds), rows, np.asarray(self.limits), tuple(self.integer)
+        )
 
     def verification_problem(self):
         # Public snapshots retain their bounds when the prefix changes.

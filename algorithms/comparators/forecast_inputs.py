@@ -2,12 +2,15 @@
 
 import numpy as np
 
-from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED, ForecastInputs
+from algorithms.runtime.entity_forecasts import AlignedDelivery
+from algorithms.ti_marl.runtime.forecasts import ForecastInputs
 from algorithms.ti_marl.runtime.issued_forecasts import BLOCK_SECONDS, CHANNELS
 
 
 class ComparatorForecastInputs(ForecastInputs):
     """Keep the original histories, provenance and calibration for each consumer."""
+
+    aligned_entity_arrays = True
 
     @staticmethod
     def _overlay(record, now, block, physical, policy, *, visible=None, restricted=(), startup=0):
@@ -61,19 +64,7 @@ class ComparatorForecastInputs(ForecastInputs):
         published = np.asarray(record["published_price"])
         if published.dtype != np.bool_:
             return project()
-        covered[1, :startup] = False
-        quality = np.full(values.shape, ESTIMATED, dtype=np.int8)
-        quality[0, published] = PUBLISHED
-        for is_policy, (data, flags, native) in enumerate((physical, policy)):
-            if is_policy:
-                for channel in range(len(CHANNELS)):
-                    if channel not in visible:
-                        covered[channel] = False
-                for channel, slot in restricted:
-                    covered[channel, slot] = False
-            np.copyto(data, values, where=covered)
-            np.copyto(flags, quality, where=covered)
-            for key in tuple(native):
-                if covered[key]:
-                    del native[key]
-        return ((float(now), float(now), float(BLOCK_SECONDS)),), covered.astype(np.int32)
+        return ForecastInputs._apply_delivery(
+            AlignedDelivery(now, values, covered, published), now, block, physical, policy,
+            visible=visible, restricted=restricted, startup=startup,
+        )

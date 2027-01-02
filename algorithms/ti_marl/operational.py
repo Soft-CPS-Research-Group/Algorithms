@@ -233,6 +233,7 @@ class OperatingControl:
         if not archive_only and "forecasts" in payload:
             windows = entity_deliveries(
                 payload, self.codec.building_names, now, self.forecasts.step_seconds,
+                aligned=getattr(self.forecasts, "aligned_entity_arrays", False) is True,
             )
         enriched = self.forecasts.snapshot(
             snapshot, records, now, error_kw=self.reservation_error, entity_windows=windows,

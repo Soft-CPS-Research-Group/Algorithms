@@ -12,6 +12,7 @@ from typing import Mapping
 
 import numpy as np
 
+from algorithms.runtime.entity_forecasts import AlignedDelivery
 from algorithms.ti_marl.contracts.models import InterfaceSnapshot
 from algorithms.ti_marl.runtime.issued_forecasts import (
     BLOCK_SECONDS,
@@ -225,6 +226,8 @@ def _freeze_views(physical, policy):
         return readings, tuple(map(tuple, policy.tolist()))
     # Preserve the sign of zero, unlike numeric equality. No mutable array
     # or unfiltered value crosses the policy boundary.
+    if physical.tobytes() == policy.tobytes():
+        return readings, readings
     visible = tuple(
         frozen if raw.tobytes() == allowed.tobytes() else tuple(allowed.tolist())
         for raw, allowed, frozen in zip(physical, policy, readings, strict=True)
@@ -422,10 +425,14 @@ class ForecastInputs:
             # external calibration and receipt-only certificates separate.
             window = (entity_windows or {}).get(site)
             if window is not None and record is None:
-                window = project_single(window, now)
+                if isinstance(window, AlignedDelivery):
+                    overlay = self._apply_delivery
+                else:
+                    window = project_single(window, now)
+                    overlay = self._overlay
                 allowed = {forecast_source_slot(name, now)[0] for name in admitted}
                 restricted = native.keys() - policy_native.keys()
-                timings, source_ids = self._overlay(
+                timings, source_ids = overlay(
                     window, now, block, (values, quality, native),
                     (policy_values, policy_quality, policy_native),
                     visible=allowed, restricted=restricted,
@@ -690,6 +697,29 @@ class ForecastInputs:
                 for lead in leads
             ]
         )
+
+    @staticmethod
+    def _apply_delivery(window, now, block, physical, policy, *, visible, restricted, startup):
+        if window.now != now or block * BLOCK_SECONDS != now:
+            raise ValueError("Aligned delivery used at a different observation time")
+        covered = window.valid.copy()
+        covered[1, :startup] = False
+        quality = np.full(covered.shape, ESTIMATED, dtype=np.int8)
+        quality[0, window.published] = PUBLISHED
+        # Narrow the mask only after the physical view has received its data.
+        for is_policy, (data, flags, native) in enumerate((physical, policy)):
+            if is_policy:
+                for channel in range(len(CHANNELS)):
+                    if channel not in visible:
+                        covered[channel] = False
+                for channel, slot in restricted:
+                    covered[channel, slot] = False
+            np.copyto(data, window.values, where=covered)
+            np.copyto(flags, quality, where=covered)
+            for key in tuple(native):
+                if covered[key]:
+                    del native[key]
+        return ((float(now), float(now), float(BLOCK_SECONDS)),), covered.astype(np.int32)
 
     @staticmethod
     def _overlay(record, now, block, physical, policy, *, visible=None, restricted=(), startup=0):

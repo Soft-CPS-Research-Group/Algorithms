@@ -321,7 +321,8 @@ class SiteReservation:
             ):
                 raise _UnavoidableForecastFlow(*min(forecast_rows.values()))
             raise
-        self._original_problem = self.model.verification_problem()
+        if self._certified_request is None:
+            self._original_problem = self.model.verification_problem()
         self._initial_witness = self.witness.copy()
 
     def verified_fallback(self, agent_id, *, cause=None):
@@ -1388,10 +1389,12 @@ class SiteReservation:
         start = len(model.rows)
         try:
             self._constrain_request(commands)
-            if not model._current_problem().verify(x, strict=True):
+            problem = model.storage_request_problem()
+            if not problem.verify(x, strict=True):
                 return False
             model.remaining_seconds()
             self.witness = x
+            self._original_problem = problem
             self._certified_request = dict(commands)
             return True
         except ReservationUnavailable:
