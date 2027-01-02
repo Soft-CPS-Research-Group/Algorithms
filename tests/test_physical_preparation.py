@@ -113,3 +113,64 @@ def test_net_envelopes_match_general_calculation(monkeypatch, share, flags):
     assert list(actual) == list(reference) and len(actual) == 4
     for key in reference:
         assert np.asarray(actual[key]).tobytes() == np.asarray(reference[key]).tobytes()
+
+
+@pytest.mark.parametrize("lag", [0, 1, None])
+@pytest.mark.parametrize("seconds", [60, 900])
+def test_history_slots_keep_late_readings_per_site_and_channel(lag, seconds):
+    feed = forecasts.ForecastInputs(seconds)
+    shared = {}
+    block = forecasts.HORIZON + 1
+    now = block * forecasts.BLOCK_SECONDS
+    load = {1: {"b": (9.0, 3)}, 2: {"c": (-0.0, 1)}}
+    solar = {1: {"c": (10.0, 2)}, 2: {"b": (6.0, 2)}}
+    # The first site has no reading. The next one can append a missing
+    # bucket. A third site then adds a reading to that same live bucket.
+    for i, site in enumerate(("a", "b", "c")):
+        obs = {"non_shiftable_load": i * 0.25, "pv_power_kw": i * 2.0} if i else {}
+        values, quality, _ = feed._causal_points(
+            site, obs, {}, load, solar, block, now, True, lag, lag, history_slots=shared
+        )
+        for channel, history, raw in ((1, load, i * 900 / seconds), (2, solar, i * 2.0)):
+            expected = np.full(forecasts.HORIZON, raw, dtype=float)
+            flags = np.full(forecasts.HORIZON, forecasts.PERSISTENCE if i else forecasts.MISSING)
+            if lag is not None:
+                for slot in range(0 if lag else 1, forecasts.HORIZON):
+                    item = history.get(block + slot - forecasts.HORIZON, {}).get(site)
+                    if item:
+                        expected[slot] = item[0] / item[1]
+                        flags[slot] = forecasts.ESTIMATED
+            assert values[channel].tobytes() == expected.tobytes()
+            np.testing.assert_array_equal(quality[channel], flags)
+
+
+def test_envelopes_read_meters_only_for_unresolved_ratings(monkeypatch):
+    from algorithms.ti_marl.runtime import reservation_inputs
+
+    rows = ((0.1,), (2.0,), (0.0,))
+    curves = tuple(
+        forecasts.SiteOutlook(site, rows, ((1,),) * 3, calibration_error_kw=(0.0, 0.0))
+        for site in ("a", "b", "c")
+    )
+    limits = (
+        LocalConstraint("a:grid", "a", "charging_headroom_kw", nameplate_kw=8.0,
+                        rating_source="typed_interface"),
+        LocalConstraint("a:present", "a", "export_headroom_kw",
+                        rating_source="current_available_grid_power"),
+        LocalConstraint("b:in", "b", "charging_headroom_kw"),
+        LocalConstraint("b:out", "b", "export_headroom_kw"),
+    )
+    snap = SimpleNamespace(outlooks=curves, observation_parts=(), constraints=limits)
+    registry = SimpleNamespace(for_agent=lambda site: SimpleNamespace(constraints={}))
+    calls = []
+
+    def readings(snapshot, site):
+        calls.append(site)
+        return {"self": {"net_power_kw": 1.0, "building_import_headroom_kw": 4.0,
+                         "building_export_headroom_kw": 3.0}}
+
+    monkeypatch.setattr(reservation_inputs, "_parts_by_sensor", readings)
+    expected = {"a:grid": (6.0,), "b:in": (3.0,), "b:out": (4.0,)}
+    for _ in range(2):
+        assert forecasts.reservation_envelopes(snap, registry, None) == expected
+    assert calls == ["b", "b"]

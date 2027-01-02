@@ -289,8 +289,10 @@ class ForecastInputs:
 
     def _causal_points(
         self, site, obs, origins, load_history, pv_history, block, now, new_instant,
-        load_lag_steps, pv_lag_steps,
+        load_lag_steps, pv_lag_steps, *, history_slots=None,
     ):
+        if history_slots is None:
+            history_slots = {}
         size = HORIZON + int(now % BLOCK_SECONDS != 0)
         load = obs.get("non_shiftable_load")
         load_kw = None if load is None else load * 3600 / self.step_seconds
@@ -313,10 +315,18 @@ class ForecastInputs:
                 current_bin = history.setdefault(math.floor(measured_at / BLOCK_SECONDS), {})
                 total, count = current_bin.get(site, (0.0, 0))
                 current_bin[site] = (total + reading, count + 1)
-            for slot in range(0 if lag else 1, HORIZON):
-                bucket = history.get(block + slot - HORIZON)
-                if not bucket:
-                    continue
+            # Within this snapshot each channel only grows by setdefault
+            # above. The first valid reading can arrive from a later site.
+            # Keep live buckets, never a site's values, and refresh on growth.
+            key = channel, len(history)
+            slots = history_slots.get(key)
+            if slots is None:
+                slots = history_slots[key] = tuple(
+                    (slot, bucket)
+                    for slot in range(0 if lag else 1, HORIZON)
+                    if (bucket := history.get(block + slot - HORIZON)) is not None
+                )
+            for slot, bucket in slots:
                 historical = bucket.get(site)
                 if historical:
                     values[channel, slot] = historical[0] / historical[1]
@@ -362,6 +372,9 @@ class ForecastInputs:
         for history in (self.history, self.policy_history, self.pv_history, self.policy_pv_history):
             for expired in tuple(b for b in history if b < block - HORIZON):
                 del history[expired]
+        # Histories, delivery windows and permissions are independent.
+        # Discard both indices when the observation clock advances or repeats.
+        physical_slots, policy_slots = {}, {}
         outlooks = []
         for site in base.agent_ids:
             sources = forecast_source_parts(base, site, policy_only=False)
@@ -387,11 +400,13 @@ class ForecastInputs:
             values, quality, native = self._causal_points(
                 site, observed, origins, self.history, None if native_policy_price_only else self.pv_history,
                 block, now, new_instant, load_lag_steps, pv_lag_steps,
+                history_slots=physical_slots,
             )
             policy_values, policy_quality, policy_native = self._causal_points(
                 site, admitted, admitted_origins, self.policy_history,
                 None if native_policy_price_only else self.policy_pv_history,
                 block, now, new_instant, load_lag_steps, pv_lag_steps,
+                history_slots=policy_slots,
             )
             board = (day_ahead_tariff or {}).get(site)
             if board is not None:
@@ -838,7 +853,7 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
     from .reservation_inputs import _parts_by_sensor, live_rating_kw
 
     curves = {curve.site: curve for curve in snapshot.outlooks}
-    meters = {site: _parts_by_sensor(snapshot, site).get("self", {}) for site in curves}
+    meters = {}
     installed = {}
     for part in snapshot.observation_parts:
         if (part.sensor_type == "pv_monitor" and part.observation_id == "installed_power_kw"
@@ -876,6 +891,10 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
             rating = spec.get(name, {}).get("max")
             if phase:
                 rating = rating.get(phase[1]) if isinstance(rating, Mapping) else None
+            # A resolved rating already includes its meter evidence. Recover
+            # legacy limits only when needed, once per site and snapshot.
+            if site not in meters:
+                meters[site] = _parts_by_sensor(snapshot, site).get("self", {})
             rating = live_rating_kw(meters[site], rating, export=export, phase=phase[1] if phase else None)
         if rating is None:
             continue
