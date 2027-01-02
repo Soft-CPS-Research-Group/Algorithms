@@ -195,9 +195,11 @@ class _Plan:
                     q = grads[2]
                     for other in grads[3 : 2 + n]:
                         q = q + other
-                    local = torch.cat((grads[0].reshape(-1), grads[1], q))
+                    # Preserve the scalar error alongside its local derivatives.
+                    # A replay can then save all four with one device copy.
+                    local = torch.cat((grads[0].reshape(-1), grads[1], q, term.detach().view(1)))
                     weights = torch.cat([g.reshape(-1) for g in grads[2 + n :]])
-                    return values.detach(), term.detach(), local, weights
+                    return values.detach(), local, weights
 
             for _ in range(3):
                 backward()
@@ -218,9 +220,10 @@ class _Plan:
                 self.fit_graph = torch.cuda.CUDAGraph()
                 self.fit_graph.capture_begin(pool=self.forward_graph.pool())
                 try:
-                    self.fit_values, self.term, self.local, flat = fit_step()
+                    self.fit_values, self.fit_row, flat = fit_step()
                 finally:
                     self.fit_graph.capture_end()
+                self.local, self.term = self.fit_row[:-1], self.fit_row[-1]
                 self.fit_grads = flat.split(self.segments[2 + n :])
         caller.wait_stream(stream)
 

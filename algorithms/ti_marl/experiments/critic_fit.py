@@ -33,6 +33,7 @@ class CriticFit:
         self.totals = ()
         self.hits = 0
         self.matrix_hits = 0
+        self.row_hits = 0
 
     def begin(self, step, target, batch, *, return_values=True):
         if (
@@ -134,13 +135,19 @@ class _Transition:
     @torch.no_grad()
     def evaluate(self, sites, groups, routes, step, matrices=None):
         graphs = self.owner.graphs
-        terms = self.scale.new_empty(len(sites))
+        uniform = matrices is not None and all(g.shape == groups[0].shape for g in groups)
+        if uniform:
+            first = graphs.plans[step.layouts[0].key]
+            packed = self.scale.new_empty((len(sites), first.fit_row.numel()))
+            local_rows = packed.unbind()
+        else:
+            terms = self.scale.new_empty(len(sites))
+            if matrices is not None:
+                local_rows = [None] * len(sites)
         outputs = {}
         loaded = {} if graphs.typed else None
         self.inputs = []
         self.grads = []
-        if matrices is not None:
-            local_rows = [None] * len(sites)
         # Match the reverse creation order of the packed site autograd nodes.
         # Keep each use of token and attention weights in the original order.
         last = len(sites) - 1
@@ -160,28 +167,42 @@ class _Transition:
             plan.fit_graph.replay()
             if self.return_values:
                 outputs[sites[i]] = plan.fit_values.clone()
-            terms[i].copy_(plan.term)
             n = plan.n
-            local = plan.local.clone().split(plan.segments[:3])
-            if matrices is None:
-                self.inputs.extend((groups[i], step.initial[i], step.queries[i]))
-                self.grads.extend((local[0].view_as(groups[i]), local[1], local[2]))
+            if uniform:
+                local_rows[i].copy_(plan.fit_row)
             else:
-                local_rows[i] = local
+                terms[i].copy_(plan.term)
+                local = plan.local.clone().split(plan.segments[:3])
+                if matrices is None:
+                    self.inputs.extend((groups[i], step.initial[i], step.queries[i]))
+                    self.grads.extend((local[0].view_as(groups[i]), local[1], local[2]))
+                else:
+                    local_rows[i] = local
             self.owner.accumulate(plan, first=i == last)
         if matrices is not None:
             # The prior split and unbind backward nodes only concatenate their
             # gradients in site order. Preserve both query edges separately.
             tokens, queries = matrices
-            token_grad, initial_grad, query_grad = zip(*local_rows, strict=True)
-            self.inputs.extend((tokens, queries, queries))
-            self.grads.extend(
-                (
+            if uniform:
+                # The site order is fixed even when prefix lengths differ.
+                # Recreate the original contiguous inputs before reduction.
+                x, initial, repeated, losses = packed.split((*first.segments[:3], 1), dim=1)
+                terms = losses.flatten().contiguous()
+                gradients = (
+                    x.contiguous().view_as(tokens),
+                    initial.contiguous(),
+                    repeated.contiguous(),
+                )
+                self.owner.row_hits += 1
+            else:
+                token_grad, initial_grad, query_grad = zip(*local_rows, strict=True)
+                gradients = (
                     torch.cat(token_grad).view_as(tokens),
                     torch.stack(initial_grad),
                     torch.stack(query_grad),
                 )
-            )
+            self.inputs.extend((tokens, queries, queries))
+            self.grads.extend(gradients)
             self.owner.matrix_hits += 1
         edges = step.edges[n]
         self.inputs.extend((edges[0], edges[1], edges[n], edges[n + 1]))

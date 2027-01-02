@@ -9,6 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path
+from struct import Struct
 from typing import Mapping
 
 import numpy as np
@@ -34,6 +35,14 @@ from algorithms.ti_marl.runtime.programme_envelope import ProgrammeMeterEnvelope
 # Quality of each forecast value, supplied to both policies.
 MISSING, ESTIMATED, PUBLISHED, PERSISTENCE = 0, 1, 2, 3
 _NATIVE_POINT = re.compile(r"forecast_(price|pv)_next_(\d+)(m|h)(?:_kw)?$")
+_DAY_ROW = Struct(f"={HORIZON}d")
+
+
+def _daily_rows(values):
+    """Freeze native float64 delivery rows without an intermediate list per row."""
+    if values.flags.c_contiguous and values.dtype == np.float64 and values.shape[1] == HORIZON:
+        return _DAY_ROW.iter_unpack(values)
+    return map(tuple, values.tolist())
 
 
 def causal_native_forecast(signal, config):
@@ -183,21 +192,28 @@ def physical_envelope_features(snapshot, site):
     return rows.ravel()
 
 
+@lru_cache(maxsize=512)
+def _forecast_signal(name):
+    """Classify a static channel name. Ownership and permission remain live."""
+    if name == "electricity_pricing":
+        return "price"
+    if name in {"non_shiftable_load", "pv_power_kw"}:
+        return "meter"
+    match = _NATIVE_POINT.fullmatch(name)
+    return match[1] if match else None
+
+
 def forecast_source_parts(snapshot, site, *, policy_only):
     for part in snapshot.parts_for(site):
-        name = part.observation_id
-        if name not in {"electricity_pricing", "non_shiftable_load", "pv_power_kw"} and not name.startswith("forecast_"):
+        signal = _forecast_signal(part.observation_id)
+        if signal is None:
             continue
         if (part.owner_agent_id != site or part.use in {"trace_only", "excluded"}
                 or (policy_only and not part.policy_input)):
             continue
-        native = _NATIVE_POINT.fullmatch(name) if name.startswith("forecast_") else None
-        tariff = name == "electricity_pricing" or (native is not None and native[1] == "price")
-        if part.scope == "community" and part.sensor_type == "community_aggregate_service" and tariff:
+        if part.scope == "community" and part.sensor_type == "community_aggregate_service" and signal == "price":
             yield part
-        elif part.scope == "local" and part.sensor_type == "building_meter" and part.source_entity_id == site and (
-            tariff or native is not None or part.observation_id in {"non_shiftable_load", "pv_power_kw"}
-        ):
+        elif part.scope == "local" and part.sensor_type == "building_meter" and part.source_entity_id == site:
             yield part
 
 
@@ -372,6 +388,7 @@ class ForecastInputs:
         forecast_disturbances=None,
         load_lag_steps: int = 0,
         native_margins=None, day_ahead_tariff=None, native_policy_price_only=False, entity_windows=None,
+        aligned_bounds=None,
     ) -> OperatingSnapshot:
         block = math.floor(now / BLOCK_SECONDS)
         if self.calibration_cutoff is None:
@@ -657,7 +674,7 @@ class ForecastInputs:
             else:
                 # The aligned delivery is detached and has no overlays. Freeze its
                 # live numerical rows once, even when policy PV is withheld.
-                readings = tuple(map(tuple, values.tolist()))
+                readings = tuple(_daily_rows(values))
                 admitted_readings = readings if direct.pv else (*readings[:2], _HIDDEN_PV)
                 flags, admitted_flags, frozen_sources = direct.flags, direct.policy, direct.sources
             outlooks.append(
@@ -684,6 +701,8 @@ class ForecastInputs:
                     delivery_source_ids=frozen_sources,
                 )
             )
+            if direct is not None and aligned_bounds is not None:
+                aligned_bounds.add(outlooks[-1], values)
         attrs = {f.name: getattr(base, f.name) for f in fields(InterfaceSnapshot)}
         return OperatingSnapshot(**attrs, outlooks=tuple(outlooks), clock_seconds=now)
 
@@ -952,6 +971,56 @@ class PhysicalForecastFeedback:
         return tuple(map(max, self.calibration, self.max_abs))
 
 
+class AlignedBounds:
+    """Keep the original physical matrices only until this decision's limits are ready."""
+
+    def __init__(self):
+        self._windows = {}
+        self._rows = {}
+
+    def add(self, curve, values):
+        # Only the complete, detached, read-only matrices of entity_deliveries
+        # qualify. Record outlook identity so a replaced curve cannot reuse it.
+        if not values.flags.writeable:
+            self._windows[curve.site] = curve, values
+
+    def collect(self, key, curve, margin, export, share, rating):
+        entry = self._windows.get(curve.site)
+        if (
+            entry is None or entry[0] is not curve or type(share) is not float
+            or margin is None or type(margin[0]) is not float or type(margin[1]) is not float
+            or curve.programme_meter_bounds or curve.native_net_upper_kw
+            or (export and curve.passive_export_error_kw)
+            or curve.physical_min_kw or curve.physical_max_kw
+        ):
+            return False
+        high, low = (2, 1) if export else (1, 2)
+        values = entry[1]
+        self._rows[key] = (
+            values[high], values[low], margin[high - 1], margin[low - 1], share, float(rating)
+        )
+        return True
+
+    def fill(self, result):
+        self._windows.clear()
+        if not self._rows:
+            return
+        incoming, outgoing, upper, lower, shares, ratings = zip(*self._rows.values())
+        a = np.asarray(incoming)
+        b = np.asarray(outgoing)
+        # Same operations as _calibrated_net_curve. A zero input selects
+        # positive zero. Keep multiplication separate from subtraction.
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            high = np.where(a > 0.0, a, 0.0) + np.asarray(upper)[:, None]
+            low = np.where(b > 0.0, b, 0.0) - np.asarray(lower)[:, None]
+            net = high - np.where(low > 0.0, low, 0.0)
+            bounds = np.asarray(ratings)[:, None] - np.asarray(shares)[:, None] * net
+        for key, row in zip(self._rows, _daily_rows(bounds), strict=True):
+            if result[key] is None:
+                result[key] = row
+        self._rows.clear()
+
+
 def _calibrated_net_curve(curve, margin, export):
     """Net consumption or export before distribution across phases.
 
@@ -983,7 +1052,7 @@ def _calibrated_net_curve(curve, margin, export):
     return tuple(result)
 
 
-def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=False):
+def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=False, aligned_bounds=None):
     """Bounds conditional on the declared net-load error and equipment ratings.
 
     A configured scalar bounds each channel separately. A missing solar
@@ -1056,6 +1125,12 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
         # These values belong to this frame only. Each site/phase still
         # applies its own published rating and the original phase weight.
         if share is not None:
+            if aligned_bounds is not None and aligned_bounds.collect(
+                constraint.constraint_id, curve, margin, export, share, rating
+            ):
+                # Insert here so a subsequent scalar fallback cannot reorder limits.
+                result[constraint.constraint_id] = None
+                continue
             key = site, export
             if key not in net_curves:
                 net_curves[key] = _calibrated_net_curve(curve, margin, export)
@@ -1147,4 +1222,6 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
                     background = min(background, max(rating, net_bound) if export else net_bound)
             bounds.append(float(rating) - background)
         result[constraint.constraint_id] = tuple(bounds)
+    if aligned_bounds is not None:
+        aligned_bounds.fill(result)
     return result

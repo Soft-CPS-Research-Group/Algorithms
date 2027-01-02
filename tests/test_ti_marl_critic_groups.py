@@ -223,10 +223,12 @@ def test_fixed_groups_replay_current_weights_in_repeated_ppo(cuda):
     )
     assert "replay_critic_fixed_hits" not in reports["solvercuda"]
     assert "replay_critic_matrix_hits" not in reports["solvercuda"]
+    assert "replay_critic_row_hits" not in reports["solvercuda"]
     row = reports["typedcuda"]
     for result in (row, *row["repetitions"]):
         assert result["replay_critic_fixed_hits"] == row["steps"]
         assert 0 < result["replay_critic_matrix_hits"] <= result["replay_critic_fit_hits"]
+        assert result["replay_critic_row_hits"] == result["replay_critic_matrix_hits"]
 
 
 def test_release_only_growing_idle_segments_of_one_native_device():

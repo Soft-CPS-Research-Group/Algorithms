@@ -117,7 +117,12 @@ class CriticLossGraphs:
                 return None
             plan = self.plans[lengths] = _Plan(lengths, self.stream)
         self.hits += 1
-        terms = _Terms.apply(plan, torch.cat(rows), rows[0].new_tensor(numbers))
+        # A partial step can skip the fitted site graphs. Queue its current
+        # targets on the same stream as the values without waiting for all
+        # preceding prefixes. Backward retains its own copy across plan reuse.
+        host = torch.tensor(numbers, dtype=rows[0].dtype, device="cpu", pin_memory=True)
+        targets = host.to(self.stream.device, non_blocking=True)
+        terms = _Terms.apply(plan, torch.cat(rows), targets)
         if base_loss is not None:
             terms = torch.cat((terms, base_loss.reshape(1)))
         return terms.sum()
