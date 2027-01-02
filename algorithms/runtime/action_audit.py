@@ -449,7 +449,8 @@ class RequestedActionAudit:
         tracking = controller.config.get("tracking", {})
         self.step_export = tracking.get("action_audit_step_export", "full")
         self.scope = tracking.get(
-            "action_audit_scope", default_action_audit_scope(algorithm, tracking.get("action_audit"))
+            "action_audit_scope",
+            default_action_audit_scope(algorithm, tracking.get("action_audit")),
         )
         configure = getattr(self.view, "set_audit_scope", None)
         if configure is not None:

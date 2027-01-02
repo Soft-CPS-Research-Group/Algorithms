@@ -111,7 +111,9 @@ class AlignedDelivery:
     published: np.ndarray
 
 
-def entity_deliveries(payload, names, now, step_seconds, *, method="daily_persistence", aligned=False):
+def entity_deliveries(
+    payload, names, now, step_seconds, *, method="daily_persistence", aligned=False
+):
     """Read one entity observation in the order of its attached building table.
 
     The simulator uses zero padding and a separate mask. The controllers consume
@@ -134,24 +136,32 @@ def entity_deliveries(payload, names, now, step_seconds, *, method="daily_persis
     # subscriptions, explicit outages and other grids on the general path.
     order = ("price_per_kwh", "non_shiftable_kw", "solar_kw")
     direct = (
-        aligned and step_seconds == 900 and now % 900 == 0 and count == 96
+        aligned
+        and step_seconds == 900
+        and now % 900 == 0
+        and count == 96
         and desc.get("disturbances_applied") is not True
-        and len(desc["signals"]) == len(order) and set(desc["signals"]) == set(order)
+        and len(desc["signals"]) == len(order)
+        and set(desc["signals"]) == set(order)
         and all(np.asarray(series[k]).dtype in (np.float32, np.float64) for k in order)
     )
     if direct:
         data = np.empty((len(names), len(order), count))
         coverage = np.empty(data.shape, dtype=bool)
-    records = {} if direct else {
-        site: {
-            "site": site,
-            "issued_at_seconds": now,
-            "received_at_seconds": now,
-            "valid_from_seconds": now,
-            "interval_seconds": step_seconds,
+    records = (
+        {}
+        if direct
+        else {
+            site: {
+                "site": site,
+                "issued_at_seconds": now,
+                "received_at_seconds": now,
+                "valid_from_seconds": now,
+                "interval_seconds": step_seconds,
+            }
+            for site in names
         }
-        for site in names
-    }
+    )
     gaps = set()
     for signal in desc["signals"]:
         key = "price_eur_per_kwh" if signal == "price_per_kwh" else signal

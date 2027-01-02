@@ -230,7 +230,10 @@ class ProjectConfig(BaseModel):
         default_scope = default_action_audit_scope(
             self.pipeline[0].algorithm, self.tracking.action_audit
         )
-        if default_scope == "electrical" and "action_audit_scope" not in self.tracking.model_fields_set:
+        if (
+            default_scope == "electrical"
+            and "action_audit_scope" not in self.tracking.model_fields_set
+        ):
             self.tracking = self.tracking.model_copy(update={"action_audit_scope": default_scope})
         if self.tracking.action_audit_scope == "electrical" and (
             default_scope != "electrical" or len(self.pipeline) != 1
@@ -482,9 +485,11 @@ class ProjectConfig(BaseModel):
         # Omit inactive options so pre-existing resolved recipes keep their identity.
         tracking = payload["tracking"]
         # An explicit full audit on a thesis RBC must survive a round trip.
-        if tracking.get("action_audit_scope") == "full" and default_action_audit_scope(
-            self.pipeline[0].algorithm, self.tracking.action_audit
-        ) == "full":
+        if (
+            tracking.get("action_audit_scope") == "full"
+            and default_action_audit_scope(self.pipeline[0].algorithm, self.tracking.action_audit)
+            == "full"
+        ):
             tracking.pop("action_audit_scope")
         if not tracking.get("action_audit_decision_timing"):
             tracking.pop("action_audit_decision_timing", None)

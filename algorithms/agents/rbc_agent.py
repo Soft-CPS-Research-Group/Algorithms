@@ -570,8 +570,7 @@ class RulePolicyBase(BaseAgent):
     ) -> Tuple[str, ...]:
         """Keep layout order, including aliases. Resolve indices and readings live."""
         return tuple(
-            name for name in map(str, names)
-            if name.startswith(prefix) and name.endswith(suffixes)
+            name for name in map(str, names) if name.startswith(prefix) and name.endswith(suffixes)
         )
 
     def _observed_storage_soc_limits(

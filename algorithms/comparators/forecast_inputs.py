@@ -65,6 +65,12 @@ class ComparatorForecastInputs(ForecastInputs):
         if published.dtype != np.bool_:
             return project()
         return ForecastInputs._apply_delivery(
-            AlignedDelivery(now, values, covered, published), now, block, physical, policy,
-            visible=visible, restricted=restricted, startup=startup,
+            AlignedDelivery(now, values, covered, published),
+            now,
+            block,
+            physical,
+            policy,
+            visible=visible,
+            restricted=restricted,
+            startup=startup,
         )

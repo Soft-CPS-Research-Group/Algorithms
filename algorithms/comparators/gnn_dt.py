@@ -161,7 +161,9 @@ class GraphDT(nn.Module):
         # Only settled history has the metered actions. Never cache the current
         # graph with the zero action placeholders used before dispatch.
         reuse = (
-            latest and not torch.is_grad_enabled() and not torch.is_inference_mode_enabled()
+            latest
+            and not torch.is_grad_enabled()
+            and not torch.is_inference_mode_enabled()
             and not torch.is_autocast_enabled(sequence[0].features.device.type)
         )
         signature = self._encoder_signature() if reuse else None
@@ -548,9 +550,7 @@ class GNNDT(ComparatorInterface):
             self.current[site] = graph, keys
             if keys:
                 output = self.network([*history, graph], latest=True)[-1].tolist()
-                self.rb.charging.update(
-                    {(site, name): output[i] for i, (name, _) in keys.items()}
-                )
+                self.rb.charging.update({(site, name): output[i] for i, (name, _) in keys.items()})
         dispatch = self.rule_inputs.typed_dispatch(self.snapshot, observations, self.codec, MODES)
         self.requested = self.codec.encode(self.snapshot, dispatch)
         return self.requested

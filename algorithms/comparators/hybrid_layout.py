@@ -509,7 +509,11 @@ class PaddedInventory:
                 offset = end
                 allocated.extend([None] * (count - len(ranked)))
             row[offset:-OUTLOOK_WIDTH] = topology_vector(
-                snapshot, site, allocated, self.action_slots, self.group_limits,
+                snapshot,
+                site,
+                allocated,
+                self.action_slots,
+                self.group_limits,
                 site_limits=limits[site],
             )
             row[-OUTLOOK_WIDTH:] = outlook_vector(

@@ -343,7 +343,9 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         # Resolve each connector once for priority and dispatch. A live
         # rating can replace charger_info during dispatch, so identity of
         # the row alone is insufficient. Never carry state across decisions.
-        reuse_readings = self.prioritise_service_deadlines or getattr(self, "_uses_user_target", False)
+        reuse_readings = self.prioritise_service_deadlines or getattr(
+            self, "_uses_user_target", False
+        )
         self._decision_ev_readings = {} if reuse_readings else None
         try:
             for agent_idx, raw_obs in enumerate(observations):
@@ -3016,9 +3018,7 @@ class _EconomicSmartPolicy(RBCSmartPolicy):
         surplus = self._usable_surplus_kw(agent_idx, obs, obs_map)
         expected = self._expected_surplus_kw(obs, obs_map)
         price = self._get_price_context(obs, obs_map)
-        demand, peak = self._storage_demand(
-            agent_idx, obs, obs_map, expensive=price["expensive"]
-        )
+        demand, peak = self._storage_demand(agent_idx, obs, obs_map, expensive=price["expensive"])
         ceiling = (
             max_soc
             if local_surplus > self.pv_surplus_threshold_kw
@@ -3309,9 +3309,7 @@ class RBCCommunityPolicy(_EconomicSmartPolicy):
         return max(local, self._forecast_community_surplus_kw(obs, obs_map))
 
     def _storage_demand(self, agent_idx, obs, obs_map, *, expensive):
-        local, local_peak = super()._storage_demand(
-            agent_idx, obs, obs_map, expensive=expensive
-        )
+        local, local_peak = super()._storage_demand(agent_idx, obs, obs_map, expensive=expensive)
         if not self.community_market_enabled:
             return local, local_peak
         shared = self._budget_value(
@@ -3465,7 +3463,9 @@ class _LegacyCommunityPolicy(RBCSmartPolicy):
         community_surplus = self._budget_value(
             agent_idx,
             "community_surplus_kw",
-            self._community_surplus_kw, obs, obs_map,
+            self._community_surplus_kw,
+            obs,
+            obs_map,
         )
         community_stressed_or_forecast = self._is_community_stressed_or_forecast_stressed(
             obs, obs_map
@@ -3510,7 +3510,9 @@ class _LegacyCommunityPolicy(RBCSmartPolicy):
         community_surplus = self._budget_value(
             agent_idx,
             "community_surplus_kw",
-            self._community_surplus_kw, obs, obs_map,
+            self._community_surplus_kw,
+            obs,
+            obs_map,
         )
         forecast_community_surplus = self._forecast_community_surplus_kw(obs, obs_map)
         price_ctx = self._get_price_context(obs, obs_map)
@@ -3845,12 +3847,16 @@ class SignalAwareRBCSmartLocal(SignalAwareRBC, RBCSmartLocalPolicy):
             local_surplus = self._budget_value(
                 agent_idx,
                 "local_surplus_kw",
-                self._pv_surplus_kw, obs, obs_map,
+                self._pv_surplus_kw,
+                obs,
+                obs_map,
             )
             import_power = self._budget_value(
                 agent_idx,
                 "local_import_kw",
-                self._get_import_power, obs, obs_map,
+                self._get_import_power,
+                obs,
+                obs_map,
             )
             surcharge_reference = max(
                 self.signal_price_discharge_reference_multiplier - 1.0,
