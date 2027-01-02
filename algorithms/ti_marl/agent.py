@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 
 _TIMING_TRIAL_NAME = (
     r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit|"
-    r"integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda|actioncuda|criticcuda|prefixcuda|actorfitcuda|groupcuda|assemblycuda)-(7220[34])"
+    r"integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda|actioncuda|criticcuda|prefixcuda|actorfitcuda|groupcuda|assemblycuda|solvercuda)-(7220[34])"
 )
 
 
@@ -182,7 +182,7 @@ class TypedController(BaseAgent):
 
         self._optimized_execution = optimized_training(config, hyper)
         self._integrated_arm = (
-            "assemblycuda" if self._optimized_execution else training_arm(config, hyper)
+            "solvercuda" if self._optimized_execution else training_arm(config, hyper)
         )
         self._integrated_fast = self._integrated_arm in FAST_ARMS
         if self._integrated_fast:

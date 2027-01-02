@@ -289,6 +289,7 @@ class JointActor(TypedActor):
     _routes = None
     action_cuda = False
     assemble_actions = False
+    direct_mode_proofs = False
     prefix_cuda = False
 
     def __init__(self, *args, variant: str, operating_bounds=None, **kwargs):
@@ -619,9 +620,15 @@ class JointActor(TypedActor):
                 if not preselected:
                     domain.select_mode(key, vocabulary[c.mode])
                 if key == order[-1]:
-                    verified = domain.diagnostics
-                    levels = verified["protected_fractions"].values()
-                    completion = verified["earliest_completion_seconds"].values()
+                    if self.direct_mode_proofs and type(self) is JointActor:
+                        # The final mode already fixed and verified the calendar.
+                        # Only the two service summaries enter this prefix.
+                        levels = domain.protected.values()
+                        completion = domain.early.values()
+                    else:
+                        verified = domain.diagnostics
+                        levels = verified["protected_fractions"].values()
+                        completion = verified["earliest_completion_seconds"].values()
                     c = replace(
                         c,
                         witness=(
@@ -699,6 +706,10 @@ class JointActor(TypedActor):
 
     def _site_reservation(self, snapshot, site, budget, supervised, rule_decisions):
         reservation = SiteReservation
+        if self.direct_mode_proofs and type(self) is JointActor:
+            from algorithms.ti_marl.experiments.actor_reservation import DecisionReservation
+
+            reservation = DecisionReservation
         # LinearModel now maintains the live bounds itself. Older timing
         # trials retain their separate copy and its original cost.
         if self.reuse_verification_inputs and not self.assemble_actions and type(self) is JointActor:

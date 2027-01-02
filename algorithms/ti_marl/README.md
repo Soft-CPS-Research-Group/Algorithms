@@ -35,6 +35,8 @@ During a CUDA critic update, repeated action-group layouts with disjoint observa
 
 During collection, the actor also reuses matching connection matrices within each snapshot. CUDA inference can retain the constraint graphs and site workers between decisions. Each site keeps its own random draw sequence, solver and time budget. The worker pool retains capacity for all active sites so a slow solver cannot delay the start of another site.
 
+For a single stationary battery with no future service, the actor may prove each available mode by changing just the switch bits of an initial zero-power solution. All candidates must pass strict checks against the complete model. Any failure returns the whole mask to the ordinary solver. The initial solution, idle verification, continuous power extrema, final setpoint and independent audit keep their original checks. Fewer solver calls change the diagnostic count of solves.
+
 The actor and auditor gather validated table columns separately. Each keeps its own readings, permissions, history and calibration. The auditor groups safety events once and checks the actual command against its own reservation. Its contract checks can invalidate the evidence needed to calculate the reward, so training retains the full audit.
 
 Set `simulator.entity_encoding.batch_transfer=true` separately to group wrapper transfers. Both options default to false. Keep `require_cuda=true` when the job must fail if CUDA is unavailable.

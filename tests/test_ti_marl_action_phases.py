@@ -14,11 +14,12 @@ from algorithms.runtime import action_audit
 from algorithms.runtime.randomness import seeded
 from algorithms.ti_marl.agent import TIMARL
 from algorithms.ti_marl.experiments import snapshot_json
+from algorithms.ti_marl.experiments.actor_reservation import ActorLinearModel, DecisionReservation
 from algorithms.ti_marl.experiments.decision_graphs import DecisionGraphs
 from algorithms.ti_marl.experiments.reservation_checks import CheckedLinearModel
 from algorithms.ti_marl.policy import joint
 from algorithms.ti_marl.runtime.reservation import SiteReservation
-from algorithms.ti_marl.runtime.reservation_solver import LinearModel
+from algorithms.ti_marl.runtime.reservation_solver import LinearModel, VerificationProblem
 from tests.test_ti_marl_audit_preparation import _ratings
 from tests.test_ti_marl_community_episodes import _recipe
 from tests.test_ti_marl_forty_ppo import _collect
@@ -44,7 +45,7 @@ def action_phases(arm, sites=40, frames=8, device="cuda", pause=None, *, batch=N
 
     def timed(fn, name, clock):
         def measure(*args, **kwargs):
-            if current is None:
+            if current is None or (name == "proof" and not kwargs.get("strict")):
                 return fn(*args, **kwargs)
             begin = clock()
             result = fn(*args, **kwargs)
@@ -103,7 +104,10 @@ def action_phases(arm, sites=40, frames=8, device="cuda", pause=None, *, batch=N
         )
         stack.enter_context(patch.object(TIMARL, "predict", decision))
         stack.enter_context(patch.object(probe, "_prepare", prepare(probe._prepare)))
-        solver = LinearModel if arm == "assemblycuda" else CheckedLinearModel
+        solver = {"assemblycuda": LinearModel, "solvercuda": ActorLinearModel}.get(
+            arm, CheckedLinearModel
+        )
+        domain = DecisionReservation if arm == "solvercuda" else SiteReservation
         for owner, method, name, clock in (
             (joint.JointActor, "_contexts", "contexts", perf_counter_ns),
             (DecisionGraphs, "prepare", "plans", perf_counter_ns),
@@ -113,7 +117,8 @@ def action_phases(arm, sites=40, frames=8, device="cuda", pause=None, *, batch=N
             (joint.JointActor, "_choose", "choice", thread_time_ns),
             (joint.PrefixMemory, "start", "order", thread_time_ns),
             (joint.PrefixMemory, "extend", "extend", thread_time_ns),
-            (SiteReservation, "admissible_modes", "allowed", thread_time_ns),
+            (domain, "admissible_modes", "allowed", thread_time_ns),
+            (VerificationProblem, "verify", "proof", thread_time_ns),
             (SiteReservation, "select_mode", "select", thread_time_ns),
             (SiteReservation, "fraction_bounds", "bounds", thread_time_ns),
             (SiteReservation, "select_fraction", "fraction", thread_time_ns),

@@ -172,8 +172,9 @@ def test_custom_critic_memory_and_alternate_activation_stay_eager(tmp_path):
     assert not graphs.accepts(critic, trace)
 
 
-def test_inputs_are_local_and_ordered_even_after_centralised_credit(tmp_path, device):
-    model = _model(tmp_path, "tm312-lab-gpu-integrated-72203")
+@pytest.mark.parametrize("arm", ["integrated", "solvercuda"])
+def test_inputs_are_local_and_ordered_even_after_centralised_credit(tmp_path, device, arm):
+    model = _model(tmp_path, f"tm312-lab-gpu-{arm}-72203")
     actor, critic = model.actor, model.critic
     a, c = actor.encoder, critic.encoder
     assert critic.centralised and type(a) is type(c)
