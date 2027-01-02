@@ -4,7 +4,8 @@ import re
 
 from algorithms.runtime.randomness import training_job_seed
 
-ACTOR_FIT_ARMS = ("actorfitcuda", "groupcuda")
+GROUP_ARMS = ("groupcuda", "assemblycuda")
+ACTOR_FIT_ARMS = ("actorfitcuda", *GROUP_ARMS)
 PREFIX_ARMS = ("prefixcuda", *ACTOR_FIT_ARMS)
 CRITIC_ARMS = ("criticcuda", *PREFIX_ARMS)
 ACTION_ARMS = ("actioncuda", *CRITIC_ARMS)
@@ -75,11 +76,13 @@ def configure(model):
     model.learner.rollout_cuda = model._integrated_arm in ROLLOUT_ARMS
     if fast:
         model.compiler.reuse_declarations = model._integrated_arm in REGISTRY_ARMS
+        model.compiler.gather_readings = model._integrated_arm == "assemblycuda"
     model.actor.action_cuda = model.learner.action_cuda = model._integrated_arm in ACTION_ARMS
     model.learner.critic_cuda = model._integrated_arm in CRITIC_ARMS
     model.actor.prefix_cuda = model.learner.prefix_cuda = model._integrated_arm in PREFIX_ARMS
     model.learner.actor_fit_cuda = model._integrated_arm in ACTOR_FIT_ARMS
-    model.learner.critic_group_cuda = model._integrated_arm == "groupcuda"
+    model.learner.critic_group_cuda = model._integrated_arm in GROUP_ARMS
+    model.actor.assemble_actions = model._integrated_arm == "assemblycuda"
     model.actor.pack_action_draws = actor_cuda
     model.learner.actor_read_graphs = actor_cuda
     model.aligned_forecast_grid = fast
@@ -113,7 +116,9 @@ def check_identity(model, arm):
         or model.learner.prefix_cuda != (arm in PREFIX_ARMS)
         or model.actor.prefix_cuda != (arm in PREFIX_ARMS)
         or model.learner.actor_fit_cuda != (arm in ACTOR_FIT_ARMS)
-        or model.learner.critic_group_cuda != (arm == "groupcuda")
+        or model.learner.critic_group_cuda != (arm in GROUP_ARMS)
+        or model.actor.assemble_actions != (arm == "assemblycuda")
+        or getattr(model.compiler, "gather_readings", False) != (arm == "assemblycuda")
         or model.actor.pack_action_draws != actor_cuda
         or model.learner.actor_read_graphs != actor_cuda
         or type(model.compiler) is not (DirectFieldCompiler if fast else ComparatorCompiler)

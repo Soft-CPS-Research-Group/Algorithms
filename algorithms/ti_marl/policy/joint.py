@@ -288,6 +288,7 @@ class JointActor(TypedActor):
     _decision_graphs = None
     _routes = None
     action_cuda = False
+    assemble_actions = False
     prefix_cuda = False
 
     def __init__(self, *args, variant: str, operating_bounds=None, **kwargs):
@@ -353,7 +354,11 @@ class JointActor(TypedActor):
         ):
             from algorithms.ti_marl.experiments.constraint_graphs import ConstraintGraphs
 
-            # Keep these addresses only for this decision, including failures.
+            if self.assemble_actions and self._decision_graphs is not None:
+                graphs = self._decision_graphs.site_constraints(self.connections)
+                if graphs is not None:
+                    return self._site_contexts(snapshot, groups, local, flat, prepared, graphs)
+            # First decision or no eligible owner for longer-lived plans.
             stream = getattr(self._decision_graphs, "stream", None)
             graphs = ConstraintGraphs(self.connections, inference=True, stream=stream)
             try:
@@ -694,7 +699,9 @@ class JointActor(TypedActor):
 
     def _site_reservation(self, snapshot, site, budget, supervised, rule_decisions):
         reservation = SiteReservation
-        if self.reuse_verification_inputs and type(self) is JointActor:
+        # LinearModel now maintains the live bounds itself. Older timing
+        # trials retain their separate copy and its original cost.
+        if self.reuse_verification_inputs and not self.assemble_actions and type(self) is JointActor:
             from algorithms.ti_marl.experiments.reservation_checks import ActorReservation
 
             reservation = ActorReservation
@@ -736,11 +743,6 @@ class JointActor(TypedActor):
         supervised = self.reservation_failure == "verified_fallback"
         if decision_deadline is None:
             decision_deadline = monotonic() + 10.0
-        contexts = self._contexts(snapshot)
-        seeds = {}
-        if not deterministic and len(contexts) > 1:
-            draws = torch.randint(0, 2**63 - 1, (len(contexts),), device="cpu").tolist()
-            seeds = dict(zip(sorted(contexts), draws, strict=True))
 
         def decide(site):
             latent, groups = contexts[site]
@@ -752,6 +754,12 @@ class JointActor(TypedActor):
             )
 
         try:
+            contexts = self._contexts(snapshot)
+            seeds = {}
+            if not deterministic and len(contexts) > 1:
+                draws = torch.randint(0, 2**63 - 1, (len(contexts),), device="cpu").tolist()
+                seeds = dict(zip(sorted(contexts), draws, strict=True))
+            pool = None
             if (
                 self.action_cuda and type(self) is JointActor and type(self.memory) is PrefixMemory
                 and seeds and self.domain_context.weight.is_cuda and not self.training
@@ -762,7 +770,12 @@ class JointActor(TypedActor):
                 if self._decision_graphs is None:
                     self._decision_graphs = DecisionGraphs(self)
                 self._decision_graphs.prepare()
-            results = dispatch_sites(contexts, decide)
+                if self.assemble_actions:
+                    pool = self._decision_graphs.site_pool(len(contexts))
+            if pool is None:
+                results = dispatch_sites(contexts, decide)
+            else:
+                results = dispatch_sites(contexts, decide, pool=pool)
         except BaseException:
             self.release_decision_graphs()
             raise
@@ -777,9 +790,14 @@ class JointActor(TypedActor):
         )
 
     def release_decision_graphs(self):
-        graphs, self._decision_graphs = self._decision_graphs, None
+        graphs = self._decision_graphs
         if graphs is not None:
-            graphs.close()
+            try:
+                # A sibling site may still need the same plans while the
+                # pool drains after an exception in another worker.
+                graphs.close()
+            finally:
+                self._decision_graphs = None
 
     @torch.no_grad()
     def _construct_site(

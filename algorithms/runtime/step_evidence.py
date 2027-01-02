@@ -11,7 +11,7 @@ import numpy as np
 def audit_view_for(config, view, settings, model=None):
     name = (config.get("metadata") or {}).get("run_name") or ""
     trial = re.fullmatch(
-        r"tm312-lab-gpu-(integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda|actioncuda|criticcuda|prefixcuda|actorfitcuda|groupcuda)-7220[34]",
+        r"tm312-lab-gpu-(integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda|actioncuda|criticcuda|prefixcuda|actorfitcuda|groupcuda|assemblycuda)-7220[34]",
         name,
     )
     optimized = getattr(model, "_optimized_execution", False) is True
@@ -25,6 +25,7 @@ def audit_view_for(config, view, settings, model=None):
             fast=optimized or trial[1] != "integratedref",
             proof=optimized or trial[1] in PROOF_ARMS,
             reuse_declarations=optimized or trial[1] in REGISTRY_ARMS,
+            assemble=optimized or trial[1] == "assemblycuda",
             measure=not optimized,
         )
     if re.fullmatch(r"tm312-lab-gpu-tableaudit-7220[34]", name):

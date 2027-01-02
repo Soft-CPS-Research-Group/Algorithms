@@ -3,6 +3,7 @@
 from collections import Counter
 from time import perf_counter
 
+from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.ti_marl.experiments.direct_observations import DirectObservations
 from algorithms.ti_marl.experiments.forecast_grid import AlignedForecastInputs
 from algorithms.ti_marl.experiments.integrated import PROOF_ARMS
@@ -45,10 +46,21 @@ class RegistryAuditCompiler(AuditCompiler):
     reuse_declarations = True
 
 
-def profiled_audit(view, settings, *, fast, proof=False, reuse_declarations=False, measure=True):
+class AssemblyAuditCompiler(RegistryAuditCompiler):
+    # ComparatorCompiler already partitions readings and events by owner.
+    # Keep RuleCompiler's per-site order for missing commissioned phases.
+    _apply_safety = ComparatorCompiler._apply_safety
+    gather_readings = True
+
+
+def profiled_audit(
+    view, settings, *, fast, proof=False, reuse_declarations=False, measure=True, assemble=False
+):
     class ProfiledAudit(view):
         if fast:
             compiler_type = RegistryAuditCompiler if reuse_declarations else AuditCompiler
+            if assemble:
+                compiler_type = AssemblyAuditCompiler
             forecast_type = AlignedForecastInputs
 
         def on_episode_start(self, **kwargs):

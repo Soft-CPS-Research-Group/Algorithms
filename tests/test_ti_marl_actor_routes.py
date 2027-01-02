@@ -115,6 +115,11 @@ def test_actor_routes_one_storage_for_forty_sites_and_distinct_limits(tmp_path, 
         assert route[0].untyped_storage().data_ptr() == data.inventory.data_ptr()
         assert route[0].storage_offset() % 64 == 0
     assert cache.get(actor, frame, groups, local) is data
+    actor.assemble_actions = True
+    reused = ActorRoutes(actor).get(actor, frame, groups, local)
+    assert _bits(reused.connections) == _bits(data.connections)
+    assert all(row[1] is reused.connections[0][1] for row in reused.connections)
+    assert len({row[0].data_ptr() for row in reused.connections}) == len(sites)
     cache.close()
 
 

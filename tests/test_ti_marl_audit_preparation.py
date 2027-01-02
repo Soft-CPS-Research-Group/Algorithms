@@ -142,13 +142,14 @@ def _prepare(controller, step):
     return controller._last_proposed_actions
 
 
-def test_audit_record_evidence_and_invalidation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arm", ["integrated", "assemblycuda"])
+def test_audit_record_evidence_and_invalidation(tmp_path, monkeypatch, arm):
     _recipe(tmp_path)
     sites = ["Site_B", "Site_D"]
     monkeypatch.setattr(action_audit, "_service_limits_at", _ratings)
     cases = [
         (*_observer(tmp_path / k, k, sites, tmp_path / "interfaces"), EpisodeEvidence())
-        for k in ("integratedref", "integrated")
+        for k in ("integratedref", arm)
     ]
     ref, fast = [audit.view for _, audit, _ in cases]
     for step in range(8):
@@ -199,7 +200,7 @@ def test_audit_record_evidence_and_invalidation(tmp_path, monkeypatch):
     assert type(fast.forecasts) is AlignedForecastInputs
 
 
-@pytest.mark.parametrize("arm", ["integratedref", "integrated"])
+@pytest.mark.parametrize("arm", ["integratedref", "integrated", "assemblycuda"])
 def test_meter_only_misses_contract_disagreement(arm, tmp_path, monkeypatch):
     from algorithms.ti_marl.learning.operating_reward import (
         OPTIONAL_TERMS,

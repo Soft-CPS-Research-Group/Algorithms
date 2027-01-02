@@ -11,6 +11,14 @@ class DirectObservations(RuleCompiler):
     reuse_declarations = False
     _declared = None
 
+    def for_community(self, metadata):
+        compiler = super().for_community(metadata)
+        if compiler is not self:
+            # Keep the execution mode, never the old bindings, readings or state.
+            compiler.reuse_declarations = self.reuse_declarations
+            compiler.gather_readings = self.gather_readings
+        return compiler
+
     def _dependencies(self):
         # Only frozen commissioning records, sorted by the original compiler.
         # A reload can change them without changing the observation layout.

@@ -33,6 +33,10 @@ For local `learned_per_site` training with the standard V5 actor, MAPPO and the 
 
 During a CUDA critic update, repeated action-group layouts with disjoint observation rows can reuse the same forward and backward operations. Each pass reads the current observations and weights. Within a single snapshot, identical ordered connection coefficients can share normalized matrices. Each site's limit values stay separate. The critic releases its graphs and prepared inputs before the actor update.
 
+During collection, the actor also reuses matching connection matrices within each snapshot. CUDA inference can retain the constraint graphs and site workers between decisions. Each site keeps its own random draw sequence, solver and time budget. The worker pool retains capacity for all active sites so a slow solver cannot delay the start of another site.
+
+The actor and auditor gather validated table columns separately. Each keeps its own readings, permissions, history and calibration. The auditor groups safety events once and checks the actual command against its own reservation. Its contract checks can invalidate the evidence needed to calculate the reward, so training retains the full audit.
+
 Set `simulator.entity_encoding.batch_transfer=true` separately to group wrapper transfers. Both options default to false. Keep `require_cuda=true` when the job must fail if CUDA is unavailable.
 
 The site encoder uses the typed links from chargers to vehicle sessions and includes equipment counts and rated powers by type. When a scenario exposes the SoftCPS demand-response bundle, regenerate its interfaces to include the active request in the authorised community view. The simulator's monetary settlement for the request enters the interval reward.

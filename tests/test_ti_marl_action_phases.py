@@ -18,12 +18,13 @@ from algorithms.ti_marl.experiments.decision_graphs import DecisionGraphs
 from algorithms.ti_marl.experiments.reservation_checks import CheckedLinearModel
 from algorithms.ti_marl.policy import joint
 from algorithms.ti_marl.runtime.reservation import SiteReservation
+from algorithms.ti_marl.runtime.reservation_solver import LinearModel
 from tests.test_ti_marl_audit_preparation import _ratings
 from tests.test_ti_marl_community_episodes import _recipe
 from tests.test_ti_marl_forty_ppo import _collect
 
 
-def action_phases(arm, sites=40, frames=8, device="cuda", pause=None):
+def action_phases(arm, sites=40, frames=8, device="cuda", pause=None, *, batch=None):
     """Instrument the model only. Never count concurrent worker times as wall time."""
     rows = []
     current = None
@@ -102,6 +103,7 @@ def action_phases(arm, sites=40, frames=8, device="cuda", pause=None):
         )
         stack.enter_context(patch.object(TIMARL, "predict", decision))
         stack.enter_context(patch.object(probe, "_prepare", prepare(probe._prepare)))
+        solver = LinearModel if arm == "assemblycuda" else CheckedLinearModel
         for owner, method, name, clock in (
             (joint.JointActor, "_contexts", "contexts", perf_counter_ns),
             (DecisionGraphs, "prepare", "plans", perf_counter_ns),
@@ -116,9 +118,9 @@ def action_phases(arm, sites=40, frames=8, device="cuda", pause=None):
             (SiteReservation, "fraction_bounds", "bounds", thread_time_ns),
             (SiteReservation, "select_fraction", "fraction", thread_time_ns),
             *(
-                (CheckedLinearModel, name, name, thread_time_ns)
+                (solver, name, name, thread_time_ns)
                 for name in ("_current_problem", "verification_problem", "verify", "bound", "solve")
-                if hasattr(CheckedLinearModel, name)
+                if hasattr(solver, name)
             ),
         ):
             stack.enter_context(
@@ -133,7 +135,7 @@ def action_phases(arm, sites=40, frames=8, device="cuda", pause=None):
         for name in names:
             (path / f"interfaces/{name}.yaml").write_text(template.replace("Site_B", name))
         with seeded(72203):
-            model, _, report, proof = _collect(path, arm, names, device, 128, 2, frames)
+            model, _, report, proof = _collect(path, arm, names, device, 128, 2, frames, batch=batch)
             model.actor.release_decision_graphs()
             assert not model.learner.phase_timer.rollouts
         assert len(rows) == report["frames"] == frames

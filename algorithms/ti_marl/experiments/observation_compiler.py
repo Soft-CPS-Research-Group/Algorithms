@@ -11,6 +11,7 @@ import numpy as np
 
 from algorithms.comparators.observed_view import released_field
 from algorithms.comparators.operating_compiler import ComparatorCompiler
+from algorithms.comparators.rule_compiler import TableReadings
 from algorithms.ti_marl.contracts.enums import EventDomain
 from algorithms.ti_marl.runtime.adapters import SimulatorAdapter
 
@@ -37,8 +38,12 @@ class _TablePlan:
     paths: dict
     actuators: set
     sensors: set
+    gathered: TableReadings | None = None
 
     def read(self, tables):
+        # A subclass may implement scalar lookup (for example masked data).
+        if self.gathered is not None and all(type(t) is np.ndarray for t in tables.values()):
+            return self.gathered.read(tables), self.paths.copy(), set(), self.actuators, self.sensors
         readings = []
         for part, source in self.columns:
             if source is not None:
@@ -126,6 +131,8 @@ def _by_owner(items):
 class RuleCompiler(ComparatorCompiler):
     """Keep global evidence and the service ledger, index local readings once per pass."""
 
+    gather_readings = False
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.adapter = _RuleAdapter(self.interface_registry, bindings=self.simulator_bindings)
@@ -173,8 +180,11 @@ class RuleCompiler(ComparatorCompiler):
                 row = layout.rows[kind, sample.source_entity_id]
                 source = kind, row, indices[kind, sample.source_feature]
             columns.append((part, source))
+        # The V5 contract and its health checks select the columns above.
+        # Never share a reader, previous values or paths with the other view.
+        gathered = TableReadings(columns) if self.gather_readings else None
         self.adapter.plan = _TablePlan(
-            layout, health, tuple(columns), paths.copy(), actuators, sensors
+            layout, health, tuple(columns), paths.copy(), actuators, sensors, gathered
         )
         return inputs
 

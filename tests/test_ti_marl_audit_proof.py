@@ -95,12 +95,13 @@ def test_partial_service_requires_original_optimisation():
     assert fast.model.solves == ref.model.solves
 
 
-def test_training_only_independent_meter_contract_and_forecast_isolation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arm", ["auditproof", "assemblycuda"])
+def test_training_only_independent_meter_contract_and_forecast_isolation(tmp_path, monkeypatch, arm):
     _recipe(tmp_path)
     sites = ["Site_B"]
     cases = [
         (*_observer(tmp_path / k, k, sites, tmp_path / "interfaces"), EpisodeEvidence())
-        for k in ("actorcuda", "auditproof")
+        for k in ("actorcuda", arm)
     ]
     for step in range(5):
         candidate = np.empty(0)
@@ -119,7 +120,7 @@ def test_training_only_independent_meter_contract_and_forecast_isolation(tmp_pat
                     "actual_future"
                 )
             if i:
-                ctrl.model._integrated_arm = "auditproof"
+                ctrl.model._integrated_arm = arm
                 ctrl.model._pending = {"audit_witnesses": {"Site_B": candidate}}
             record = audit.before(ctrl, actions, step)
             if not i and step != 3:

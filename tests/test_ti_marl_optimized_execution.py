@@ -60,6 +60,7 @@ def _exercise(tmp_path, fast):
     assert getattr(model.learner, "phase_timer", None) is None
     assert model.learner.actor_fit_cuda == model.learner.critic_cuda == fast
     assert model.learner.critic_group_cuda == fast
+    assert model.actor.assemble_actions == fast
     evidence = EpisodeEvidence()
     _prepare(ctrl, 0)
     for i in range(2):

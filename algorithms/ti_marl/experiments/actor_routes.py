@@ -6,6 +6,7 @@ from weakref import ref
 
 import torch
 
+from algorithms.ti_marl.experiments.constraint_routes import prepare_routes
 from algorithms.ti_marl.policy.joint import (
     ConstraintMessages,
     JointActor,
@@ -97,13 +98,10 @@ class ActorRoutes:
             section, rows = span
             return packed[section].view(rows, -1)
 
-        def prepare(route):
-            if route is None:
-                return None
-            edges, fields = route
-            return matrix(fields), *actor.connections._routing(matrix(edges))
-
-        return _Prepared(matrix(inventory), tuple(map(prepare, routes)))
+        connections = prepare_routes(
+            actor.connections, routes, numbers, matrix, actor.assemble_actions
+        )
+        return _Prepared(matrix(inventory), tuple(connections))
 
 
 @dataclass(frozen=True)

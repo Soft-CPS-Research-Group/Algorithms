@@ -2,12 +2,15 @@
 
 import math
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from threading import Lock, current_thread
 
 import torch
 from torch import nn
 from torch.nn.modules import module as module_hooks
 
+from algorithms.ti_marl.experiments.constraint_graphs import ConstraintGraphs
+from algorithms.ti_marl.experiments.constraint_graphs import _standard as standard_connections
 from algorithms.ti_marl.policy.joint import Choice, JointActor, PrefixMemory
 
 
@@ -174,6 +177,71 @@ class DecisionGraphs:
         self.hits = 0
         self.power = None
         self.score_hits = 0
+        self.constraints = self.constraint_signature = None
+        self.pool = None
+        self.capacity = 0
+
+    def site_pool(self, workers):
+        """Only reuse threads across complete decisions on the owner's CUDA device."""
+        if (
+            current_thread() is not self.owner
+            or self.stream is None
+            or self.signature is None
+            or not self._eligible()
+            or torch.cuda.current_stream(self.stream.device) != torch.cuda.default_stream(self.stream.device)
+        ):
+            return None
+        # Retain full parallelism. Queuing a site behind a slow solver can
+        # consume the global decision budget before its local clock starts.
+        if self.pool is None or workers != self.capacity:
+            if self.pool is not None:
+                self.pool.shutdown(wait=True)
+            self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ti-marl-site")
+            self.capacity = workers
+        return self.pool
+
+    def site_constraints(self, module):
+        """Reuse only captured operations. Every site's inputs are copied on replay."""
+        if (
+            current_thread() is not self.owner
+            or self.stream is None
+            or not self._eligible()
+            or not standard_connections(module)
+            or self.stream.device != module.limit_encoder.weight.device
+        ):
+            return None
+        layers = tuple(module.modules())
+        params = tuple(module.parameters())
+        if any(_hooks(layer) for layer in layers) or any(
+            p.device != self.stream.device
+            or p.dtype != torch.float32
+            or not p.requires_grad
+            or not p.is_contiguous()
+            or p._backward_hooks
+            or p._post_accumulate_grad_hooks
+            for p in params
+        ):
+            return None
+        caller = torch.cuda.current_stream(self.stream.device)
+        signature = (
+            caller,
+            tuple(map(id, layers)),
+            tuple((id(p), p.data_ptr(), p.shape, p.stride()) for p in params),
+            torch.get_float32_matmul_precision(),
+            torch.get_deterministic_debug_mode(),
+        )
+        if self.constraint_signature != signature:
+            self._release_constraints()
+            self.constraints = ConstraintGraphs(module, inference=True, stream=self.stream)
+            self.constraint_signature = signature
+        return self.constraints
+
+    def _release_constraints(self):
+        if self.constraints is not None:
+            # The last replay may have run on a different caller stream.
+            with torch.cuda.stream(self.constraint_signature[0]):
+                self.constraints.close()
+            self.constraints = self.constraint_signature = None
 
     def _eligible(self):
         actor = self.actor
@@ -293,6 +361,11 @@ class DecisionGraphs:
             return result
 
     def close(self):
+        # A worker may still be about to take the lock after a sibling failed.
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+            self.pool = None
+        self._release_constraints()
         with self.lock:
             self.plans.clear()
             self.counts.clear()

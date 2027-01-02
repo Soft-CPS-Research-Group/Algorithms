@@ -47,27 +47,18 @@ class _Layout:
     shapes: dict
 
 
-@dataclass
-class _TablePlan:
-    """Reference-validated columns and paths, before any derived quantities."""
+class TableReadings:
+    """Gather already validated columns for one reader, without selecting fields."""
 
-    layout: _Layout
-    connections: dict
-    columns: list
-    paths: dict
-    actuators: set
-    sensors: set
-
-    def __post_init__(self):
+    def __init__(self, columns):
         # Gather each table once. Only changed scalars need new immutable
         # records. Compare float64 bits so a transition to -0.0 is visible.
         indices = defaultdict(list)
-        for pos, (part, source) in enumerate(self.columns):
+        for pos, (part, source) in enumerate(columns):
             if source is not None:
                 table, row, column = source
                 indices[table].append((row, column, pos, part.values[0]))
-        self.parts = [part for part, _ in self.columns]
-        self.masked = {}
+        self.parts = [part for part, _ in columns]
         self.gathers = {}
         for table, records in indices.items():
             rows, cols, positions, values = zip(*records, strict=True)
@@ -86,9 +77,28 @@ class _TablePlan:
                 pos = positions[i]
                 self.parts[pos] = _copy_reading(self.parts[pos], {"values": (float(values[i]),)})
             previous[:] = bits
-        # The next frame can replace slots, and release and the service
-        # ledger update path health in place. Keep earlier snapshots intact.
-        return self.parts.copy(), self.paths.copy(), set(), self.actuators, self.sensors
+        # The next frame can replace slots. Keep earlier snapshots intact.
+        return self.parts.copy()
+
+
+@dataclass
+class _TablePlan:
+    """Reference-validated columns and paths, before any derived quantities."""
+
+    layout: _Layout
+    connections: dict
+    columns: list
+    paths: dict
+    actuators: set
+    sensors: set
+
+    def __post_init__(self):
+        self.readings = TableReadings(self.columns)
+        self.masked = {}
+
+    def read(self, tables):
+        # Release and the service ledger update path health in place.
+        return self.readings.read(tables), self.paths.copy(), set(), self.actuators, self.sensors
 
 
 class _RuleAdapter(SimulatorAdapter):
