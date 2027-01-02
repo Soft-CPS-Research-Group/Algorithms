@@ -2,7 +2,8 @@
 
 import math
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from queue import SimpleQueue
 from threading import Lock, current_thread
 
 import torch
@@ -163,6 +164,60 @@ class _PowerScore:
         return self.result.tolist()
 
 
+class _InferenceQueue:
+    """Let the dispatching thread run CUDA calls while independent solvers run."""
+
+    def __init__(self):
+        self.queue = SimpleQueue()
+        self.owner = current_thread()
+        self.lock = Lock()
+        self.waiting = set()
+        self.closed = False
+
+    def call(self, fn, *args):
+        if current_thread() is self.owner:
+            return fn(*args)
+        reply = Future()
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("Decision dispatch closed")
+            self.waiting.add(reply)
+            self.queue.put((reply, fn, args))
+        try:
+            return reply.result()
+        finally:
+            with self.lock:
+                self.waiting.discard(reply)
+
+    def _finished(self, _):
+        self.queue.put(None)
+
+    def serve(self, jobs):
+        remaining = len(jobs)
+        for job in jobs:
+            job.add_done_callback(self._finished)
+        while remaining:
+            request = self.queue.get()
+            if request is None:
+                remaining -= 1
+                continue
+            reply, fn, args = request
+            try:
+                value = fn(*args)
+            except Exception as error:
+                reply.set_exception(error)
+            else:
+                reply.set_result(value)
+
+    def close(self):
+        # If submission or dispatch failed, release workers before joining
+        # their pool. No further request can wait for an absent owner.
+        with self.lock:
+            self.closed = True
+            for reply in self.waiting:
+                reply.cancel()
+
+
 class DecisionGraphs:
     """One bounded set of inference plans shared by a V5 actor's site threads."""
 
@@ -180,9 +235,11 @@ class DecisionGraphs:
         self.constraints = self.constraint_signature = None
         self.pool = None
         self.capacity = 0
+        self.inference = None
 
     def site_pool(self, workers):
         """Only reuse threads across complete decisions on the owner's CUDA device."""
+        self.inference = None
         if (
             current_thread() is not self.owner
             or self.stream is None
@@ -198,7 +255,27 @@ class DecisionGraphs:
                 self.pool.shutdown(wait=True)
             self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ti-marl-site")
             self.capacity = workers
+        if (
+            workers > 1
+            and self.actor.bounded_inference
+            and type(self.actor.memory.token) is nn.Linear
+            and not any(name in vars(self.actor.memory) for name in ("extend", "token_features"))
+            and not any(name in vars(self.actor) for name in ("_choose", "_draw", "_score"))
+            and all(p.requires_grad for p in self.actor.parameters())
+        ):
+            # A CUDA BLAS workspace can outlive the host thread that first
+            # used it. Keep CPU solvers parallel and use the owner's existing
+            # handle on the same default CUDA stream for the neural calls.
+            self.inference = _InferenceQueue()
         return self.pool
+
+    def choose(self, choice, context, state, deterministic, rng):
+        if not choice.sampled:
+            return choice
+        return self.inference.call(self.actor._choose, choice, context, state, deterministic, rng)
+
+    def extend(self, prefix, context, choice):
+        return self.inference.call(self.actor.memory.extend, prefix, context, choice)
 
     def site_constraints(self, module):
         """Reuse only captured operations. Every site's inputs are copied on replay."""
@@ -274,7 +351,14 @@ class DecisionGraphs:
             if signature is None:
                 return
             if self.stream is None or self.stream.device != device:
-                self.stream = torch.cuda.Stream(device=device)
+                if self.actor.bounded_inference:
+                    # The serial critic and actor phases release their plans
+                    # before the next decision. Keep the stream's workspace.
+                    from algorithms.ti_marl.experiments.prefix_sequences import _capture_stream
+
+                    self.stream = _capture_stream(device)
+                else:
+                    self.stream = torch.cuda.Stream(device=device)
             self.stream.wait_stream(torch.cuda.current_stream(device))
             # Only the owner captures, between decisions. Workers never attempt
             # capture while another site may be using CUDA outside this lock.
@@ -362,9 +446,12 @@ class DecisionGraphs:
 
     def close(self):
         # A worker may still be about to take the lock after a sibling failed.
+        if self.inference is not None:
+            self.inference.close()
         if self.pool is not None:
             self.pool.shutdown(wait=True)
             self.pool = None
+        self.inference = None
         self._release_constraints()
         with self.lock:
             self.plans.clear()

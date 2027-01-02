@@ -1,5 +1,7 @@
 """V5 collection equivalence, bounded inference resources and independent evidence."""
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from threading import current_thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,7 +12,8 @@ from algorithms.ti_marl.experiments.audit_preparation import (
     AssemblyAuditCompiler,
     RegistryAuditCompiler,
 )
-from algorithms.ti_marl.experiments.decision_graphs import DecisionGraphs
+from algorithms.ti_marl.experiments.decision_graphs import DecisionGraphs, _InferenceQueue
+from algorithms.ti_marl.runtime.site_dispatch import dispatch_sites
 from tests import test_ti_marl_actor_inputs
 from tests.test_ti_marl_decision_graphs import _inputs
 from tests.test_ti_marl_forty_ppo import profile_many
@@ -19,6 +22,43 @@ from tests.test_ti_marl_neural_replay import _model
 from tests.ti_marl_fixtures import entity_payload, entity_specs, write_typed_interfaces
 
 device = test_ti_marl_actor_inputs.device
+
+
+def test_inference_runs_on_owner_preserving_site_order_and_failures():
+    owner = current_thread()
+
+    def decide(site):
+        assert current_thread() is not owner
+        assert calls.call(current_thread) is owner
+        return calls.call(str.upper, site)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = _InferenceQueue()
+        assert dispatch_sites(("b", "a"), decide, pool=pool, serve=calls.serve) == ["B", "A"]
+        assert not calls.waiting
+        with pytest.raises(ValueError, match="bad"):
+            dispatch_sites(("bad", "2"), lambda s: calls.call(int, s), pool=pool, serve=calls.serve)
+        assert not calls.waiting
+
+
+def test_interrupted_inference_releases_waiting_worker():
+    class Interrupted(BaseException):
+        pass
+
+    def fail():
+        raise Interrupted()
+
+    calls = _InferenceQueue()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(calls.call, fail)
+        try:
+            with pytest.raises(Interrupted):
+                calls.serve([job])
+        finally:
+            calls.close()
+        with pytest.raises(CancelledError):
+            job.result(timeout=2)
+        assert not calls.waiting
 
 
 @pytest.mark.parametrize("seed", [72203, 72204])
@@ -104,14 +144,17 @@ def test_reused_resources_follow_parameters_and_close_on_failure(tmp_path, devic
         pytest.skip("CUDA graph ownership")
     actor, _, _, data = _inputs(tmp_path, device)
     actor.assemble_actions = True
+    actor.bounded_inference = True
     graphs = actor._decision_graphs = DecisionGraphs(actor)
     frame = SimpleNamespace(agent_ids=("b", "a"))
     contexts = {"b": (data[0], {}), "a": (data[1], {})}
     graphs.prepare()
     pool = graphs.site_pool(2)
+    assert graphs.inference is not None
     assert pool is not None and graphs.site_pool(2) is pool
     assert graphs.site_pool(40) is not pool and graphs.capacity == 40
     pool = graphs.site_pool(2)
+    assert graphs.inference is not None
     module = actor.connections
     previous = graphs.site_constraints(module)
     assert previous is not None and graphs.site_constraints(module) is previous
@@ -133,8 +176,36 @@ def test_reused_resources_follow_parameters_and_close_on_failure(tmp_path, devic
     ):
         actor(frame)
     assert actor._decision_graphs is graphs.pool is graphs.constraints is current.stream is None
+    assert graphs.inference is None
     with pytest.raises(RuntimeError):
         pool.submit(lambda: None)
+
+
+@torch.no_grad()
+def test_custom_actor_heads_and_partial_gradients_keep_general_path(tmp_path, device):
+    if device != "cuda":
+        pytest.skip("CUDA graph ownership")
+    actor, mode, _, _ = _inputs(tmp_path, device)
+    actor.bounded_inference = True
+    graphs = DecisionGraphs(actor)
+    try:
+        graphs.prepare()
+        graphs.site_pool(3)
+        assert graphs.inference is not None
+        with patch.object(actor, "_distribution", wraps=actor._distribution):
+            graphs.prepare()
+            assert graphs.site_pool(3) is None and graphs.inference is None
+        original = actor.mode_heads[mode.group_type]
+        actor.mode_heads[mode.group_type] = torch.nn.Sequential(original, torch.nn.Tanh())
+        graphs.prepare()
+        assert graphs.site_pool(3) is None and graphs.inference is None
+        actor.mode_heads[mode.group_type] = original
+        actor.memory.token.weight.requires_grad_(False)
+        graphs.prepare()
+        graphs.site_pool(3)
+        assert graphs.inference is None
+    finally:
+        graphs.close()
 
 
 def test_collection_and_synthetic_ppo_match_with_variable_site_inputs(device):

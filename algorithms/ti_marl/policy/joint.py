@@ -291,6 +291,7 @@ class JointActor(TypedActor):
     assemble_actions = False
     direct_mode_proofs = False
     calendar_checks = False
+    bounded_inference = False
     prefix_cuda = False
 
     def __init__(self, *args, variant: str, operating_bounds=None, **kwargs):
@@ -582,6 +583,17 @@ class JointActor(TypedActor):
             order = tuple(key for key in order if not groups[key].retired_pending_service)
         policy_order = tuple(key for key in order if key in contexts)
         state = self.memory.start([contexts[key] for key in policy_order], site_latent)
+        choose, extend = self._choose, self.memory.extend
+        graphs = self._decision_graphs
+        if (
+            self.bounded_inference
+            and graphs is not None
+            and graphs.inference is not None
+            and not self.training
+            and not deterministic
+            and rng is not None
+        ):
+            choose, extend = graphs.choose, graphs.extend
         modes, fractions, log_probs, choices = {}, {}, {}, []
         skip_tail = (
             self.pack_action_draws
@@ -614,7 +626,7 @@ class JointActor(TypedActor):
             c = Choice(
                 key, group.group_type, "mode", indices[0], allowed=indices, margins_kw=margins
             )
-            c = self._choose(c, contexts[key], state, deterministic, rng)
+            c = choose(c, contexts[key], state, deterministic, rng)
             modes[key] = c.mode
             log_probs[key] = c.old_log_prob
             if not self.independent:
@@ -643,7 +655,7 @@ class JointActor(TypedActor):
                 if skip_tail and has_power(vocabulary[c.mode]):
                     last_power = key
                 if not skip_tail or key != order[-1] or last_power is not None:
-                    state = self.memory.extend(state, contexts[key], c)
+                    state = extend(state, contexts[key], c)
             choices.append(c)
         for key in order:
             group = groups[key]
@@ -678,12 +690,12 @@ class JointActor(TypedActor):
                     if self.independent
                     else domain.remaining_margin_kw(key),
                 )
-                c = self._choose(c, contexts[key], state, deterministic, rng)
+                c = choose(c, contexts[key], state, deterministic, rng)
                 value = c.fraction
                 log_probs[key] += c.old_log_prob
                 choices.append(c)
                 if not self.independent and (not skip_tail or key != last_power):
-                    state = self.memory.extend(state, contexts[key], c)
+                    state = extend(state, contexts[key], c)
             elif any(has_power(name) for name in vocabulary):
                 choices.append(Choice(key, group.group_type, "inapplicable", idx))
             if not self.independent:
@@ -789,6 +801,11 @@ class JointActor(TypedActor):
                     pool = self._decision_graphs.site_pool(len(contexts))
             if pool is None:
                 results = dispatch_sites(contexts, decide)
+            elif self._decision_graphs.inference is not None:
+                results = dispatch_sites(
+                    contexts, decide, pool=pool, serve=self._decision_graphs.inference.serve
+                )
+                self._decision_graphs.inference = None
             else:
                 results = dispatch_sites(contexts, decide, pool=pool)
         except BaseException:

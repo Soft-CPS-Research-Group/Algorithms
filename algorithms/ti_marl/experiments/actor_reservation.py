@@ -115,6 +115,76 @@ class CalendarLinearModel(ActorLinearModel):
 
     _proved_problem = None
     _proved_vector = None
+    _switches = None
+
+    def _round_relaxation(self, x):
+        """Map the current LP solution to discrete switches in column order."""
+        if (
+            not self.loaded
+            or len(self.integer) < 80
+            or type(x) is not np.ndarray
+            or x.dtype != np.float64
+            or x.shape != (len(self.bounds),)
+        ):
+            return super()._round_relaxation(x)
+        if self._switches is None:
+            # Wiring is final when the model is loaded. A power column is
+            # continuous, so no binary assignment can affect a later read.
+            cols = np.asarray(self.integer, dtype=np.intp)
+            powers = np.asarray([self.mode_powers.get(j, -1) for j in self.integer], dtype=np.intp)
+            self._switches = cols, powers
+        cols, powers = self._switches
+        bounds = self._current_problem().bounds
+        mask = bounds[cols, 0] != bounds[cols, 1]
+        free = cols[mask]
+        source = powers[mask]
+        has_power = source >= 0
+        starts = free[~has_power]
+        if not np.isfinite(x[starts]).all():
+            return super()._round_relaxation(x)
+        # np.rint retains negative zero, whereas round(x) returns an int.
+        x[starts] = np.rint(x[starts]) + 0.0
+        x[free[has_power]] = x[source[has_power]] > 1e-8
+        return free.tolist()
+
+    def fix_calendar(self, bits, witness):
+        """Fix disjoint binary columns together between two solver operations."""
+        problem = self._verification
+        if (
+            len(bits) < 6
+            or not self.loaded
+            or problem is None
+            or problem.rows is not self.matrix
+            or problem.bounds.dtype != np.float64
+            or type(witness) is not np.ndarray
+            or witness.dtype != np.float64
+            or witness.ndim != 1
+        ):
+            return super().fix_calendar(bits, witness)
+        # Use the same ties-to-even rounding and the same positive zero
+        # as round(np.float64). Keep fixed columns untouched.
+        changes = []
+        values = []
+        for col in sorted(bits):
+            value = float(round(float(witness[col])))
+            if self.bounds[col] != (value, value):
+                changes.append(col)
+                values.append(value)
+        if not changes:
+            return
+        cols = np.asarray(changes, dtype=np.int32)
+        fixed = np.asarray(values, dtype=np.float64)
+        import highspy
+
+        for backend in (self.solver, self.relaxation):
+            if backend is not None:
+                status = backend.changeColsBounds(len(cols), cols, fixed, fixed)
+                if status != highspy.HighsStatus.kOk:
+                    # Reapply the full block through the scalar path.
+                    return super().fix_calendar(bits, witness)
+        problem.bounds[cols] = fixed[:, None]
+        for col, value in zip(changes, values, strict=True):
+            self.bounds[col] = (value, value)
 
     def bound(self, col, lo, hi):
         # Programme starts and future modes are rounded to Python ints.

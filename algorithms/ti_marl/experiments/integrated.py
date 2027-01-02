@@ -87,6 +87,7 @@ def configure(model):
     model.actor.assemble_actions = model._integrated_arm in ASSEMBLY_ARMS
     model.actor.direct_mode_proofs = model._integrated_arm in SOLVER_ARMS
     model.actor.calendar_checks = model.learner.typed_prefixes = model._integrated_arm == "typedcuda"
+    model.actor.bounded_inference = model._integrated_arm == "typedcuda"
     model.actor.pack_action_draws = actor_cuda
     model.learner.actor_read_graphs = actor_cuda
     model.aligned_forecast_grid = fast
@@ -124,6 +125,7 @@ def check_identity(model, arm):
         or model.actor.assemble_actions != (arm in ASSEMBLY_ARMS)
         or model.actor.direct_mode_proofs != (arm in SOLVER_ARMS)
         or model.actor.calendar_checks != (arm == "typedcuda")
+        or model.actor.bounded_inference != (arm == "typedcuda")
         or model.learner.typed_prefixes != (arm == "typedcuda")
         or getattr(model.compiler, "gather_readings", False) != (arm in ASSEMBLY_ARMS)
         or model.actor.pack_action_draws != actor_cuda

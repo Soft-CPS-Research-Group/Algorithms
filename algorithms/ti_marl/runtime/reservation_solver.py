@@ -165,6 +165,19 @@ class LinearModel:
             if self.relaxation is not None:
                 self.relaxation.changeColBounds(col, lo, hi)
 
+    def fix_calendar(self, bits, witness):
+        """Fix one solved block of binary decisions before the next objective."""
+        for col in bits:
+            value = round(witness[col])
+            self.bound(col, value, value)
+
+    def _round_relaxation(self, x):
+        free = [j for j in self.integer if self.bounds[j][0] != self.bounds[j][1]]
+        for j in free:
+            power = self.mode_powers.get(j)
+            x[j] = round(x[j]) if power is None else float(x[power] > 1e-8)
+        return free
+
     def _csr(self):
         if self.matrix is None:
             ptr, indices, values = [0], [], []
@@ -223,10 +236,7 @@ class LinearModel:
             self.remaining_seconds()
             return known_feasible
         x = np.asarray(lp.getSolution().col_value)
-        free = [j for j in self.integer if self.bounds[j][0] != self.bounds[j][1]]
-        for j in free:
-            power = self.mode_powers.get(j)
-            x[j] = round(x[j]) if power is None else float(x[power] > 1e-8)
+        free = self._round_relaxation(x)
         if not self.verify(x):
             if not free:
                 return None

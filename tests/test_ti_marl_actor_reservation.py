@@ -121,7 +121,9 @@ def test_strict_proof_saves_solves_and_failure_restores_all_probes():
             )
 
 
-@pytest.mark.parametrize("slots,storage", [(4, False), (15, False), (48, False), (15, True)])
+@pytest.mark.parametrize(
+    "slots,storage", [(4, False), (15, False), (48, False), (15, True), (48, True)]
+)
 def test_full_service_and_calendar_retain_reference_solver_sequence(slots, storage):
     inputs = example()
     a, b, washer = inputs.equipment
@@ -165,6 +167,34 @@ def test_full_service_and_calendar_retain_reference_solver_sequence(slots, stora
         )
 
     assert run(CalendarReservation) == run(DecisionReservation) == run(SiteReservation)
+
+
+def test_relaxed_calendar_keeps_switch_order_thresholds_and_signed_zeros():
+    from algorithms.ti_marl.runtime.reservation_solver import LinearModel
+
+    model = CalendarLinearModel(5.0)
+    bits = []
+    for i in range(96):
+        bit = model.var(binary=True)
+        bits.append(bit)
+        if i % 2:
+            model.mode_powers[bit] = model.var(0.0, 7.0)
+    witness = model.solve()
+    before = model.verification_problem()
+    trial = witness.copy()
+    trial[bits[::2]] = np.resize([-0.0, -1e-10, 0.5, 0.5000000001], 48)
+    trial[list(model.mode_powers.values())] = np.resize(
+        [0.0, 1e-8, np.nextafter(1e-8, 1.0)], 48
+    )
+    for batch in ((), bits[1::3], bits[::2], bits):
+        if batch:
+            model.fix_calendar(dict.fromkeys(reversed(batch)), witness)
+        expected, actual = trial.copy(), trial.copy()
+        assert model._round_relaxation(actual) == LinearModel._round_relaxation(model, expected)
+        assert _bits(actual) == _bits(expected)
+        assert _bits(model.verification_problem().bounds) == _bits(np.asarray(model.bounds))
+    assert before.bounds[bits, 1].tolist() == [1.0] * len(bits)
+    assert model.verify(model.solve())
 
 
 def test_calendar_proof_rechecks_bounds_changed_vectors_and_new_equations():

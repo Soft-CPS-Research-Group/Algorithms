@@ -303,7 +303,9 @@ def _update(model, size, pause, reference):
 
         return replay
 
-    if model.device.type == "cuda":
+    cuda = model.device.type == "cuda"
+    initial = torch.cuda.memory_allocated(model.device) if cuda else 0
+    if cuda:
         torch.cuda.reset_peak_memory_stats(model.device)
     with (
         patch.object(timer, "now", lambda: clock() - paused - checking),
@@ -331,6 +333,7 @@ def _update(model, size, pause, reference):
         assert network.forecasts._replay_inputs is None
         assert not network.encoder._replay_preparation_cache
         assert getattr(network.encoder, "_rollout_graphs", None) is None
+    peak = torch.cuda.max_memory_allocated(model.device) if cuda else 0
     report = {
         **{
             k.removesuffix("_seconds") if k != "seconds" else "total": 1000 * v
@@ -347,9 +350,12 @@ def _update(model, size, pause, reference):
         "kl_stopped": stats["kl_stopped"],
         "paused_ms": paused * 1000,
         "gradient_check_ms": checking * 1000,
-        "peak_mib": torch.cuda.max_memory_allocated(model.device) / 2**20
-        if model.device.type == "cuda"
-        else 0,
+        # A previous arm or the rollout can already own cuBLAS workspaces.
+        # The increment measures extra memory above that live baseline.
+        "initial_mib": initial / 2**20,
+        "peak_mib": peak / 2**20,
+        "increment_mib": (peak - initial) / 2**20,
+        "reserved_peak_mib": torch.cuda.max_memory_reserved(model.device) / 2**20 if cuda else 0,
     }
     proof = {
         "orders": orders,
@@ -505,6 +511,9 @@ def test_critic_cuda_with_wrapper_and_full_gradient_comparison():
         else None,
     )
     trial = reports["criticcuda"]
+    for row in reports.values():
+        assert row["peak_mib"] == row["initial_mib"] + row["increment_mib"]
+        assert row["reserved_peak_mib"] >= row["peak_mib"] > row["initial_mib"] > 0
     assert trial["replay_critic_packed_hits"] > 0
     assert trial["replay_critic_loss_hits"] > 0
     assert reports["prefixcuda"]["replay_critic_fit_hits"] > 0
