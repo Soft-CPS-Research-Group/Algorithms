@@ -14,9 +14,10 @@ def _learner(family):
         simulator_bindings_path="unused",
         reference_sites=40,
         hidden_size=32,
-        actor_cuda=True,
     )
-    return OffPolicyLearner(family, 97, 3, range(40), hp).eval()
+    learner = OffPolicyLearner(family, 97, 3, range(40), hp).eval()
+    assert learner._use_actor_cuda
+    return learner
 
 
 def _inputs():
@@ -77,3 +78,20 @@ def test_matched_cuda_keeps_all_cpu_proposal_bits_and_refreshes_weights(family):
     _compare(learner, _inputs())
     assert learner._cuda_actors._layers is not cache
     assert tuple(learner.state_dict()) == state_keys
+
+
+@pytest.mark.parametrize("family", ["ThesisMADDPG", "ThesisMATD3"])
+def test_missing_gpu_and_explicit_cpu_skip_cuda(family, monkeypatch):
+    learner = _learner(family)
+    inputs = _inputs()
+    calls = []
+
+    def unavailable():
+        calls.append(True)
+        return False
+
+    monkeypatch.setattr(torch.cuda, "is_available", unavailable)
+    _compare(learner, inputs)
+    assert not learner._use_actor_cuda and learner._cuda_actors is None
+    learner.propose(*inputs, deterministic=True, warmup=False)
+    assert calls == [True]

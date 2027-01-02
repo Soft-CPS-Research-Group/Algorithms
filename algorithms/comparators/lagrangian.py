@@ -34,6 +34,9 @@ class MAPPOLagrangian(ComparatorInterface):
             relation_layers=settings.attention_layers,
             group_context_kind="action_conditioned",
         )
+        # Reuse the normalized categorical logit already saved in the trace.
+        # Only replay needs the entropy term of the PPO objective.
+        self.actor.reuse_action_density = True
         self.reward_critic = PrefixCritic(
             registry,
             d_model=settings.hidden_size,

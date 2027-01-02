@@ -123,8 +123,9 @@ def debias_samples(model, ordered, rng, budget):
         return None, 0
     scale = sum(bounds[col][1] - lo[col] for col in variable)
     result = []
+    concentration = np.ones(len(variable) + 1)
     for attempt in range(1, min(budget, MAX_DOMAIN_PROPOSALS) + 1):
-        simplex = rng.dirichlet(np.ones(len(variable) + 1))
+        simplex = rng.dirichlet(concentration)
         value = {**lo, **{col: lo[col] + scale * x for col, x in zip(variable, simplex)}}
         if any(value[col] > bounds[col][1] for col in variable):
             continue
@@ -427,9 +428,10 @@ class PASPO(ComparatorInterface):
             signal = (0.0,) * HORIZON
         if len(signal) != HORIZON:
             raise ValueError("The reduced coordinator curve must cover 96 quarter-hours")
-        return torch.tensor(
-            (*values, *signal, *forecast_vector(snapshot, site, curve)), dtype=torch.float32
+        readings = np.asarray(
+            (*values, *signal, *forecast_vector(snapshot, site, curve)), dtype=np.float32
         )
+        return torch.from_numpy(readings)
 
     @torch.no_grad()
     def predict(self, observations, deterministic=None, *, context=None):
@@ -492,7 +494,7 @@ class PASPO(ComparatorInterface):
             return self.teacher.predict(observations, deterministic=True)
 
         view = self._view(self.snapshot, site)
-        state = self.network.encoder(view)
+        state = None
         prefix = torch.zeros(len(self.slots) * 2)
         decisions, trace = {}, []
         groups = {g.group_id: g for g in self.snapshot.groups_for(site)}
@@ -503,12 +505,15 @@ class PASPO(ComparatorInterface):
             if mode == "START":
                 scale = domain.units[key].programme_kw[0]
             width = upper - lower
-            interval = torch.tensor([lower * scale, upper * scale], dtype=torch.float64)
             if width * scale > 1e-7:
                 if key not in self.fitted_slots:
                     raise ValueError(
                         f"{key} has a stochastic interval without a fitted preparation head"
                     )
+                # Fixed intervals consume neither the encoder nor a Beta head.
+                if state is None:
+                    state = self.network.encoder(view)
+                interval = torch.tensor([lower * scale, upper * scale], dtype=torch.float64)
                 distribution = self.network.distribution(state, i, prefix, interval)
                 # Score the latent that was drawn. Clamping before log_prob would turn
                 # continuous Beta tails into atoms while still scoring their densities.

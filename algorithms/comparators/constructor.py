@@ -39,13 +39,14 @@ class SitePriceRule:
         rule._set_site_thresholds(self.i)
         rule._refresh_storage_info(self.i, self.obs, self.index)
         rule._init_dispatch_budget(self.i, self.obs, self.index)
+        self.reduction = rule._reduction_active(self.obs, self.index)
 
     def preferred(self, key):
         group = self.groups[key]
         rule, i, obs, index = self.rule, self.i, self.obs, self.index
         name = self.slots[key]
         local = i, obs, index
-        reduction = rule._reduction_active(obs, index)
+        reduction = self.reduction
         mode, fraction = "IDLE", 0.0
         if group.enabled and name in self.positions:
             if group.group_type == "deferrable":
@@ -57,9 +58,11 @@ class SitePriceRule:
                     mode, fraction = "START", 1.0
             elif group.group_type == "ev_session":
                 charger = rule._get_charger_info(i, self.positions[name])
-                ctx = rule._connected_ev_context(*local, charger, name)
                 value = rule._compute_ev_action(*local, charger, (-1, 1), name)
-                if value > 0 and (not reduction or rule._ev_service_is_urgent(ctx)):
+                if value > 0 and (
+                    not reduction
+                    or rule._ev_service_is_urgent(rule._connected_ev_context(*local, charger, name))
+                ):
                     mode, fraction = "CHARGE_EV", value
             else:
                 value = rule._compute_storage_action(*local, name, (-1, 1))
@@ -170,7 +173,14 @@ class ConstructorPriceRule(ComparatorInterface):
     def predict(self, observations, deterministic=None, *, context=None):
         rows = self.rule_inputs.observations(self.snapshot, observations)
         with self.rule_inputs.current_service(self.snapshot):
-            return self._construct_actions(rows)
+            rule = self.rule_inputs.rule
+            # The mode and fraction passes read the same connector, but each
+            # must still evaluate the dispatch budget of its own prefix.
+            rule._decision_ev_readings = {}
+            try:
+                return self._construct_actions(rows)
+            finally:
+                rule._decision_ev_readings = None
 
     def _construct_actions(self, rows):
         self.rule._dispatch_budgets = {}

@@ -6,7 +6,7 @@ from bisect import bisect_right
 from collections import Counter, deque
 from contextlib import ExitStack
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -76,6 +76,8 @@ class GraphFrame:
     rtg: float
     targets: torch.Tensor
     block_step: int
+    # Owned by this frame, evicted with the history deque and never exported.
+    _encoded: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
 
 def frame(features, edges, actions, active, rtg, targets=None, *, block_step=0):
@@ -128,39 +130,60 @@ class GraphDT(nn.Module):
                 nodes = F.relu(nodes)
         return nodes
 
-    def forward(self, sequence):
+    def _encode_frame(self, sample):
+        kinds = sample.features[:, :NODE_TYPES].argmax(dim=1)
+        embedded = sample.features.new_zeros((len(kinds), self.positions.embedding_dim))
+        for kind, layer in enumerate(self.node_embeddings):
+            mask = kinds == kind
+            embedded[mask] = F.relu(layer(sample.features[mask]))
+        nodes = self._gcn(self.states, embedded, sample.adjacency)
+        ai = sample.active.nonzero().flatten()
+        if len(ai):
+            # The published action GCN connects every pair of active EVs. Its
+            # symmetrically normalised adjacency has entries 1 / n, independent
+            # of the physical state graph or the ordering of the chargers.
+            actions = sample.actions[ai, None]
+            action_adjacency = actions.new_full((len(ai), len(ai)), 1.0 / len(ai))
+            act = self._gcn(self.actions, actions, action_adjacency).mean(0)
+        else:
+            act = nodes.new_zeros(nodes.shape[-1])
+        rtg = self.returns(nodes.new_tensor([math.asinh(sample.rtg)]))
+        return nodes, (rtg, nodes.mean(0), act)
+
+    def _encoder_signature(self):
+        modules = (self.node_embeddings, self.states, self.actions, self.returns)
+        return torch.get_num_threads(), tuple(
+            (id(p), p._version) for module in modules for p in module.parameters()
+        )
+
+    def forward(self, sequence, *, latest=False):
         states, tokens = [], []
-        for sample in sequence:
-            kinds = sample.features[:, :NODE_TYPES].argmax(dim=1)
-            embedded = sample.features.new_zeros((len(kinds), self.positions.embedding_dim))
-            for kind, layer in enumerate(self.node_embeddings):
-                mask = kinds == kind
-                embedded[mask] = F.relu(layer(sample.features[mask]))
-            nodes = self._gcn(self.states, embedded, sample.adjacency)
-            states.append(nodes)
-            ai = sample.active.nonzero().flatten()
-            if len(ai):
-                # The published action GCN connects every pair of active EVs. Its
-                # symmetrically normalised adjacency has entries 1 / n, independent
-                # of the physical state graph or the ordering of the chargers.
-                actions = sample.actions[ai, None]
-                action_adjacency = actions.new_full((len(ai), len(ai)), 1.0 / len(ai))
-                act = self._gcn(self.actions, actions, action_adjacency).mean(0)
+        # Only settled history has the metered actions. Never cache the current
+        # graph with the zero action placeholders used before dispatch.
+        reuse = (
+            latest and not torch.is_grad_enabled() and not torch.is_inference_mode_enabled()
+            and not torch.is_autocast_enabled(sequence[0].features.device.type)
+        )
+        signature = self._encoder_signature() if reuse else None
+        for i, sample in enumerate(sequence):
+            inputs = (sample.features, sample.adjacency, sample.actions, sample.active)
+            if reuse and i < len(sequence) - 1 and not any(map(torch.is_inference, inputs)):
+                key = (signature, sample.rtg, tuple((id(x), x._version) for x in inputs))
+                if sample._encoded is None or sample._encoded[0] != key:
+                    sample._encoded = key, self._encode_frame(sample)[1]
+                tokens.extend(sample._encoded[1])
             else:
-                act = nodes.new_zeros(nodes.shape[-1])
-            tokens.extend(
-                (
-                    self.returns(nodes.new_tensor([math.asinh(sample.rtg)])),
-                    nodes.mean(0),
-                    act,
-                )
-            )
+                nodes, block = self._encode_frame(sample)
+                states.append(nodes)
+                tokens.extend(block)
         tokens = torch.stack(tokens)
         steps = torch.tensor([sample.block_step for sample in sequence], device=tokens.device)
         pos = self.positions(steps).repeat_interleave(3, dim=0)
         tokens = self.input_norm(tokens + pos + self.modality.repeat(len(sequence), 1))
         mask = torch.ones(len(tokens), len(tokens), dtype=torch.bool, device=tokens.device).triu(1)
         encoded = self.temporal(tokens.unsqueeze(0), mask=mask)[0, 1::3]
+        if latest:
+            states, encoded = states[-1:], encoded[-1:]
         return [
             torch.sigmoid(nodes @ self.output(context) / math.sqrt(nodes.shape[-1]))
             for nodes, context in zip(states, encoded, strict=True)
@@ -439,9 +462,9 @@ class GNNDT(ComparatorInterface):
         def add(kind, readings, fields):
             item = np.zeros(feature_width(fields=site_columns), dtype=np.float32)
             item[kind] = 1
-            for i, field in enumerate(fields):
+            for i, name in enumerate(fields):
                 offset = NODE_TYPES + PANEL_METER_SIZE * i
-                item[offset : offset + PANEL_METER_SIZE] = meter_vector(readings.get(field))
+                item[offset : offset + PANEL_METER_SIZE] = meter_vector(readings.get(name))
             if kind == 0:
                 item[-PANEL_FORECAST_SIZE:] = forecast_vector(self.snapshot, site, curve)
             features.append(item)
@@ -522,11 +545,12 @@ class GNNDT(ComparatorInterface):
         for site in self.snapshot.agent_ids:
             graph, keys = self._graph(site, curves.get(site))
             history = self.history.setdefault(site, deque(maxlen=self.settings.context_steps - 1))
-            output = self.network([*history, graph])[-1]
             self.current[site] = graph, keys
-            self.rb.charging.update(
-                {(site, name): float(output[i]) for i, (name, _) in keys.items()}
-            )
+            if keys:
+                output = self.network([*history, graph], latest=True)[-1].tolist()
+                self.rb.charging.update(
+                    {(site, name): output[i] for i, (name, _) in keys.items()}
+                )
         dispatch = self.rule_inputs.typed_dispatch(self.snapshot, observations, self.codec, MODES)
         self.requested = self.codec.encode(self.snapshot, dispatch)
         return self.requested

@@ -1,5 +1,7 @@
 """Hybrid action distributions for fixed-input actor–critic comparators."""
 
+import logging
+
 import torch
 from torch import nn
 from torch.distributions import Beta, Categorical
@@ -124,17 +126,27 @@ def scale_fraction(bounds, modes, unit):
     return low + (high - low) * unit
 
 
-def mixed_distribution(logits, params, mask, bounds, deterministic, given=None):
-    cat = Categorical(logits=logits.masked_fill(~mask, -torch.inf))
-    mode = (
-        given[0]
-        if given is not None
-        else (logits.masked_fill(~mask, -torch.inf).argmax(-1) if deterministic else cat.sample())
-    )
-    chosen_params = params.gather(-2, mode[..., None, None].expand(*mode.shape, 1, 2)).squeeze(-2)
-    distribution = Beta(
-        F.softplus(chosen_params[..., 0]) + 1, F.softplus(chosen_params[..., 1]) + 1
-    )
+def mixed_distribution(logits, params, mask, bounds, deterministic, given=None, *, score=True):
+    masked = logits.masked_fill(~mask, -torch.inf)
+    evaluate = deterministic and given is None and not score
+    cat = None if evaluate else Categorical(logits=masked)
+    if given is not None:
+        mode = given[0]
+    elif deterministic:
+        mode = masked.argmax(-1)
+    else:
+        mode = cat.sample()
+    chosen = params.gather(-2, mode[..., None, None].expand(*mode.shape, 1, 2)).squeeze(-2)
+    alpha = F.softplus(chosen[..., 0]) + 1
+    beta = F.softplus(chosen[..., 1]) + 1
+    if evaluate:
+        # Preserve Beta.mean's arithmetic and let the original distributions
+        # validate exceptional inputs, including a completely masked slot.
+        raw = alpha / (alpha + beta)
+        if torch.isfinite(masked.gather(-1, mode[..., None])).all() and torch.isfinite(raw).all():
+            return mode, raw, scale_fraction(bounds, mode, raw), None, None
+        cat = Categorical(logits=masked)
+    distribution = Beta(alpha, beta)
     raw = (
         given[1]
         if given is not None
@@ -147,16 +159,51 @@ def mixed_distribution(logits, params, mask, bounds, deterministic, given=None):
     # factors. Singleton modes and powers are excluded from the actor update.
     scores = torch.stack((cat.log_prob(mode), distribution.log_prob(raw) - log_width), dim=-1)
     entropies = torch.stack((cat.entropy(), distribution.entropy() + log_width), dim=-1)
-    sampled = sampled_choices(mask, bounds, mode)
+    sampled = torch.stack((mask.sum(-1) > 1, high > low), dim=-1)
     fractions = low + width * raw
     return mode, raw, fractions, scores.masked_fill(~sampled, 0), entropies.masked_fill(~sampled, 0)
 
 
-class OnPolicyNetwork(nn.Module):
+class SiteActorNetwork(nn.Module):
+    """Accelerate independent frozen MLPs without moving the learner or its RNG."""
+
+    def __init__(self, settings):
+        super().__init__()
+        self._use_actor_cuda = getattr(settings, "actor_cuda", False)
+        self._cuda_actors = None
+
+    def _actor_outputs(self, actors, rows, deterministic):
+        if (
+            deterministic
+            and self._use_actor_cuda
+            and not torch.is_grad_enabled()
+            and rows.device.type == "cpu"
+            and rows.dtype == torch.float32
+            and rows.is_contiguous()
+            and not torch.is_autocast_enabled("cpu")
+        ):
+            try:
+                if self._cuda_actors is None:
+                    if torch.cuda.is_available():
+                        from algorithms.comparators.off_policy_cuda import MatchedActors
+
+                        self._cuda_actors = MatchedActors()
+                    else:
+                        self._use_actor_cuda = False
+                if self._cuda_actors is not None:
+                    return self._cuda_actors(actors, rows)
+            except (ImportError, OSError, RuntimeError) as error:
+                self._cuda_actors = None
+                self._use_actor_cuda = False
+                logging.getLogger(__name__).warning("Using CPU actors for this learner: %s", error)
+        return torch.stack([actor(row) for actor, row in zip(actors, rows, strict=True)])
+
+
+class OnPolicyNetwork(SiteActorNetwork):
     """Independent local heads, or MAT's causal action decoder over sites."""
 
     def __init__(self, family, inputs, slots, site_count, settings, *, layout=None):
-        super().__init__()
+        super().__init__(settings)
         self.family = family
         self.slots = slots
         width = settings.hidden_size
@@ -211,15 +258,17 @@ class OnPolicyNetwork(nn.Module):
         # to the public proposal prefix and its own encoded observations only.
         return self.decoder(tokens.expand(len(memory), -1, -1), memory, tgt_mask=mask)
 
-    def policy(self, rows, masks, bounds, deterministic=False, given=None):
+    def policy(self, rows, masks, bounds, deterministic=False, given=None, *, score=True):
         if self.family != "MAT":
             outputs = (
                 self.actor(rows)
                 if self.family == "PaddedMAPPO"
-                else torch.stack([net(row) for net, row in zip(self.heads, rows, strict=True)])
+                else self._actor_outputs(self.heads, rows, deterministic and given is None)
             )
             logits, shapes = self._heads(outputs)
-            return mixed_distribution(logits, shapes, masks, bounds, deterministic, given)
+            return mixed_distribution(
+                logits, shapes, masks, bounds, deterministic, given, score=score
+            )
 
         site_positions = self.site_positions[: len(rows)]
         memory = self.encoder(torch.stack((site_positions, self.embedding(rows)), dim=1))
@@ -237,7 +286,12 @@ class OnPolicyNetwork(nn.Module):
         for i in range(len(rows)):
             decoded = self._mat_decode(memory[i : i + 1], torch.stack(shifted))
             logits, shapes = self._heads(self.head(decoded[0, -1]))
-            choice = mixed_distribution(logits[0], shapes[0], masks[i], bounds[i], deterministic)
+            choice = mixed_distribution(
+                logits[0], shapes[0], masks[i], bounds[i], deterministic, score=score
+            )
             outputs.append(choice)
             shifted.append(action_vector(F.one_hot(choice[0], 3).float(), choice[2]))
-        return tuple(torch.stack(parts) for parts in zip(*outputs, strict=True))
+        return tuple(
+            torch.stack(parts) if parts[0] is not None else None
+            for parts in zip(*outputs, strict=True)
+        )

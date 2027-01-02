@@ -244,7 +244,7 @@ class InventoryLayout:
         return result
 
 
-class OffPolicyInventory(InventoryLayout):
+class CachedInventory(InventoryLayout):
     """Reuse scalar encodings when the compiler retains an immutable reading."""
 
     def _set_dimensions(self):
@@ -422,6 +422,15 @@ class PaddedInventory:
             + topology_width(self.action_slots, self.group_limits)
         )
         self.signature = self.group_limits, tuple(self.counts.items()), tuple(self.spec.items())
+        # Missing sensors carry UNKNOWN health. Build the padding once per
+        # trained layout and overwrite only the ports present at this step.
+        self._empty_ports = {
+            kind: np.asarray(
+                (group_features(None) + EMPTY_READING * len(self.spec[kind])) * count,
+                dtype=np.float32,
+            )
+            for kind, count in self.counts.items()
+        }
 
     @staticmethod
     def field_key(kind, sensor, channel, observation):
@@ -429,7 +438,11 @@ class PaddedInventory:
 
     def project(self, snapshot, declared_sites, orders):
         curves = {c.site: c for c in snapshot.outlooks}
-        sites, rows, slots, outside = [], [], {}, []
+        sites, slots, outside = [], {}, []
+        rows = np.empty((len(declared_sites), self.input_size), dtype=np.float32)
+        limits = defaultdict(list)
+        for limit in getattr(snapshot, "constraints", ()):
+            limits[limit.owner_agent_id].append(limit)
         pv_by_site = {}
         for module in snapshot.modules:
             if module.module_type == "pv":
@@ -469,35 +482,39 @@ class PaddedInventory:
                     else observed.setdefault(part.sensor_id, {})
                 )
                 pool[key] = reading_features(part)
-            row = []
-
-            def append(names, source):
-                for name in names:
-                    row.extend(source.get(name, EMPTY_READING))
-
-            append(self.spec["site"], observed["site"])
-            row.append(float(bool(panels)))
-            append(self.spec["pv"], observed["pv"])
+            row = rows[len(sites)]
+            common = []
+            for name in self.spec["site"]:
+                common.extend(observed["site"].get(name, EMPTY_READING))
+            common.append(float(bool(panels)))
+            for name in self.spec["pv"]:
+                common.extend(observed["pv"].get(name, EMPTY_READING))
+            offset = len(common)
+            row[:offset] = common
             allocated = []
             for kind, count in self.counts.items():
                 ranked = sorted(groups[kind], key=lambda key: orders(site, kind, key))
-                for j in range(count):
-                    group = groups[kind][ranked[j]] if j < len(ranked) else None
-                    row.extend(group_features(group))
-                    append(
-                        self.spec[kind], {} if group is None else observed.get(group.module_id, {})
-                    )
-                    allocated.append(None if group is None else Slot(group.group_id, kind))
-            row.extend(
-                topology_vector(snapshot, site, allocated, self.action_slots, self.group_limits)
+                padding = self._empty_ports[kind]
+                end = offset + len(padding)
+                row[offset:end] = padding
+                for key in ranked:
+                    group = groups[kind][key]
+                    block = list(group_features(group))
+                    source = observed.get(group.module_id, {})
+                    for name in self.spec[kind]:
+                        block.extend(source.get(name, EMPTY_READING))
+                    row[offset : offset + len(block)] = block
+                    offset += len(block)
+                    allocated.append(Slot(group.group_id, kind))
+                offset = end
+                allocated.extend([None] * (count - len(ranked)))
+            row[offset:-OUTLOOK_WIDTH] = topology_vector(
+                snapshot, site, allocated, self.action_slots, self.group_limits,
+                site_limits=limits[site],
             )
-            row.extend(outlook_vector(curves.get(site), getattr(snapshot, "clock_seconds", 0.0)))
+            row[-OUTLOOK_WIDTH:] = outlook_vector(
+                curves.get(site), getattr(snapshot, "clock_seconds", 0.0)
+            )
             sites.append(site)
-            rows.append(row)
             slots[site] = tuple(allocated)
-        return (
-            tuple(sites),
-            np.asarray(rows, dtype=np.float32).reshape(-1, self.input_size),
-            slots,
-            tuple(outside),
-        )
+        return tuple(sites), rows[: len(sites)], slots, tuple(outside)

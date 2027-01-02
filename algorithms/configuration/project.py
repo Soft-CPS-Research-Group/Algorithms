@@ -499,8 +499,9 @@ class ProjectConfig(BaseModel):
             hyperparameters = stage.get("hyperparameters")
             if stage["algorithm"] == "TIMARL" and not hyperparameters.get("optimized_execution"):
                 hyperparameters.pop("optimized_execution", None)
-            if stage["algorithm"] in {"ThesisMADDPG", "ThesisMATD3"} and not hyperparameters.get(
-                "actor_cuda"
+            if (
+                stage["algorithm"] in {"ThesisMADDPG", "ThesisMATD3", "ThesisMAPPO"}
+                and hyperparameters.get("actor_cuda") is True
             ):
                 hyperparameters.pop("actor_cuda", None)
             if isinstance(hyperparameters, dict) and agent_spec(

@@ -204,13 +204,14 @@ class MPCWindows:
             # No previous-day data may cross a departure and re-admission.
             if starts[site]:
                 row["meter_history"] = "settled_since_reset"
-            for slot in range(max(0, DAY - issue)):
+            prefix = max(0, DAY - issue)
+            for slot in range(prefix):
                 if not row["published_price"][slot]:
                     row["price_eur_per_kwh"][slot] = self.prior_prices[issue + slot]
-                if not perfect and not starts[site]:
-                    row["non_shiftable_kw"][slot], row["solar_kw"][slot] = (
-                        previous[issue + slot] * 4
-                    ).tolist()
+            if prefix and not perfect and not starts[site]:
+                load, solar = (previous[issue:] * 4).T
+                row["non_shiftable_kw"][:prefix] = load.tolist()
+                row["solar_kw"][:prefix] = solar.tolist()
             if perfect:
                 row["actual_future"] = True
         return records

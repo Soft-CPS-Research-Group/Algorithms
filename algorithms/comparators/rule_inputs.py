@@ -73,8 +73,7 @@ class RuleInputs:
         return values
 
     def observations(self, snapshot, raw):
-        issued = {c.site: self.curves(c) for c in snapshot.outlooks}
-        absent = self.curves(None)
+        issued = {c.site: c for c in snapshot.outlooks}
         rows = []
         entity_kinds = {
             "stationary_battery": "storage",
@@ -84,11 +83,16 @@ class RuleInputs:
             "pv_monitor": "pv",
         }
         for site, row, index in zip(self.names, raw, self.rule._obs_index, strict=True):
-            price, load, pv = issued.get(site, absent)
+            price, load, pv = self.curves(issued.get(site))
             # The flattened source can also contain true-state diagnostics and
             # direct EV rows. Only repopulate columns present in the released
             # typed observations, preserving the rule's original action binding.
-            augmented = np.concatenate((np.full(len(row), np.nan), price, pv, load - pv))
+            augmented = np.empty(len(row) + 3 * len(price), dtype=float)
+            augmented[: len(row)] = np.nan
+            forecasts = augmented[len(row) :].reshape(3, -1)
+            forecasts[0] = price
+            forecasts[1] = pv
+            np.subtract(load, pv, out=forecasts[2])
             for part in snapshot.parts_for(site):
                 if (
                     not part.policy_input

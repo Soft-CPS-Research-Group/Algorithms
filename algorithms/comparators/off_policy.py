@@ -1,6 +1,5 @@
 """MADDPG and MATD3 over mixed actions with unreconciled joint replay."""
 
-import logging
 import random
 from copy import deepcopy
 
@@ -8,7 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from algorithms.comparators.hybrid_networks import action_vector, mlp
+from algorithms.comparators.hybrid_networks import SiteActorNetwork, action_vector, mlp
 
 
 def _fractions(one_hot, parameters, bounds):
@@ -39,9 +38,9 @@ class UniformJointReplay:
         return random.sample(self.entries, size)
 
 
-class OffPolicyLearner(nn.Module):
+class OffPolicyLearner(SiteActorNetwork):
     def __init__(self, family, input_size, slots, sites, settings):
-        super().__init__()
+        super().__init__(settings)
         self.settings = settings
         self.slots = slots
         self.twin = family == "ThesisMATD3"
@@ -63,30 +62,6 @@ class OffPolicyLearner(nn.Module):
         ]
         self.replay = UniformJointReplay(settings.replay_capacity)
         self.updates = 0
-        self._use_actor_cuda = getattr(settings, "actor_cuda", False)
-        self._cuda_actors = None
-
-    def _actor_outputs(self, rows, deterministic):
-        # Leave exploratory decisions, mixed precision and already resident
-        # CUDA models on their original path. Only cache frozen CPU actors.
-        if (
-            deterministic
-            and self._use_actor_cuda
-            and rows.device.type == "cpu"
-            and rows.dtype == torch.float32
-            and not torch.is_autocast_enabled("cpu")
-        ):
-            try:
-                if self._cuda_actors is None:
-                    from algorithms.comparators.off_policy_cuda import MatchedActors
-
-                    self._cuda_actors = MatchedActors()
-                return self._cuda_actors(self.actors, rows)
-            except (ImportError, OSError, RuntimeError) as error:
-                self._cuda_actors = None
-                self._use_actor_cuda = False
-                logging.getLogger(__name__).warning("Using CPU actors for this learner: %s", error)
-        return torch.stack([actor(row) for actor, row in zip(self.actors, rows, strict=True)])
 
     def _policy(self, actor, state, mask, bounds, *, draw_mode=False, noise=0.0, clip=0.0):
         logits, magnitude = actor(state).unflatten(-1, (self.slots, 6)).split(3, -1)
@@ -114,7 +89,7 @@ class OffPolicyLearner(nn.Module):
         else:
             # Keep each actor's original matrix-vector products. Only batch the
             # independent action transforms after the site-specific networks.
-            outputs = self._actor_outputs(rows, deterministic)
+            outputs = self._actor_outputs(self.actors, rows, deterministic)
             logits, magnitude = outputs.unflatten(-1, (self.slots, 6)).split(3, -1)
             parameters = magnitude.tanh()
         logits = logits.masked_fill(~masks, -torch.inf)

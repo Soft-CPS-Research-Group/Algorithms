@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from algorithms.comparators.hybrid_layout import InventoryLayout, OffPolicyInventory
+from algorithms.comparators.hybrid_layout import CachedInventory, InventoryLayout
 from algorithms.comparators.hybrid_networks import action_vector
 from algorithms.comparators.off_policy import OffPolicyLearner
 from algorithms.configuration.comparators import MADDPGSettings, MATD3Settings
@@ -25,9 +25,9 @@ def test_off_policy_rows_preserve_missing_changed_and_reordered_readings():
         agent_ids=("a",), outlooks=(), groups_for=lambda _: (), parts_for=lambda _: (first, second)
     )
     reference = InventoryLayout(snapshot)
-    trained = OffPolicyInventory(snapshot)
+    trained = CachedInventory(snapshot)
     assert trained.signature == reference.signature
-    restored = OffPolicyInventory.from_signature(trained.signature)
+    restored = CachedInventory.from_signature(trained.signature)
     history = []
     for parts in (
         (first, second),

@@ -11,8 +11,7 @@ import torch
 from algorithms.agents.baseline_policies import NormalTargetPolicy
 from algorithms.comparators.constructor import MODES
 from algorithms.comparators.hybrid_layout import (
-    InventoryLayout,
-    OffPolicyInventory,
+    CachedInventory,
     PaddedInventory,
     bundles_for,
     inventory_masks,
@@ -157,15 +156,14 @@ class HybridComparator(ComparatorInterface):
 
     def _initialise(self):
         if self.layout is None:
-            inventory = OffPolicyInventory if self.off_policy else InventoryLayout
             if self.changed_inventory:
                 if self.pending_restore is None:
                     raise ValueError(
                         "Changed-inventory evaluation needs the original fixed-layout checkpoint"
                     )
-                self.layout = inventory.from_signature(self.pending_restore["layout"])
+                self.layout = CachedInventory.from_signature(self.pending_restore["layout"])
             else:
-                self.layout = inventory(self.snapshot)
+                self.layout = CachedInventory(self.snapshot)
         if not self.layout.action_slots:
             raise ValueError("At least one action position is required")
         inputs, slots = self.layout.input_size, self.layout.action_slots
@@ -239,22 +237,21 @@ class HybridComparator(ComparatorInterface):
             modes, frac, action = self.learner.propose(*inputs, bool(deterministic), self.warmup)
             samples = {"action": action}
         elif sites:
-            modes, unit, frac, log_prob, _ = self.network.policy(*inputs, bool(deterministic))
+            collecting = self.training_episode and not self.frozen
+            modes, unit, frac, log_prob, _ = self.network.policy(
+                *inputs, bool(deterministic), score=collecting
+            )
             samples = (
                 {"unit": unit, "value": self.network.values(inputs[0]), "log_prob": log_prob}
-                if self.training_episode and not self.frozen
+                if collecting
                 else {}
             )
         else:
             modes = frac = torch.empty((0, self.layout.action_slots))
             samples = {"value": torch.empty(0)}
 
-        if self.off_policy:
-            # Materialise the two small tables once instead of extracting
-            # individual tensor scalars for every equipment slot.
-            proposals = bundles_for(sites, slots, modes.tolist(), frac.tolist())
-        else:
-            proposals = bundles_for(sites, slots, modes, frac)
+        # Materialise both small tables once, avoiding per-slot tensor scalars.
+        proposals = bundles_for(sites, slots, modes.tolist(), frac.tolist())
         proposals = tuple(b for b in proposals if b.agent_id in self.snapshot.agent_ids)
         covered = {d.group_id for b in proposals for d in b.decisions}
         uncovered = tuple(
@@ -414,18 +411,19 @@ class HybridComparator(ComparatorInterface):
         gamma = self.settings.gamma_per_hour ** (self.forecasts.step_seconds / 3600)
         boundary = terminated or truncated
         sites = self.frame["sites"]
+        prepared = None
+        if not terminated and (self.off_policy or not truncated):
+            prepared = self._decision_inputs(self.next_snapshot)
+        # Reuse the immutable projection on the next decision only when it
+        # receives this exact snapshot. Never cache a critic value or a draw.
+        self._prepared_successor = None if boundary else (self.next_snapshot, prepared)
         if self.off_policy:
             x, mask, bounds = self.frame["inputs"]
-            if terminated:
+            if prepared is None:
                 _, next_rows, _, _ = self._view(self.next_snapshot)
                 next_x, next_mask, next_bounds = torch.from_numpy(next_rows), mask, bounds
             else:
-                prepared = self._decision_inputs(self.next_snapshot)
                 next_x, next_mask, next_bounds = prepared[3]
-                if not truncated:
-                    # The next decision receives this exact compiled snapshot. Reuse its
-                    # immutable tensors across the adjacent transitions in joint replay.
-                    self._prepared_successor = self.next_snapshot, prepared
             self.learner.remember(
                 (
                     x,
@@ -446,8 +444,11 @@ class HybridComparator(ComparatorInterface):
             ):
                 self.learner.train_step(gamma)
         else:
-            next_sites, next_rows, _, _ = self._view(self.next_snapshot)
-            next_x = torch.from_numpy(next_rows)
+            if prepared is None:
+                next_sites, next_rows, _, _ = self._view(self.next_snapshot)
+                next_x = torch.from_numpy(next_rows)
+            else:
+                next_sites, next_x = prepared[0], prepared[3][0]
             with torch.no_grad():
                 future = (
                     dict(zip(next_sites, self.network.values(next_x)))

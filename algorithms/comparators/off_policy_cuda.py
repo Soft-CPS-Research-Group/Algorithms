@@ -1,4 +1,4 @@
-"""Optional CUDA evaluation of the fixed MADDPG and MATD3 actor MLPs."""
+"""CPU-compatible CUDA evaluation of fixed per-site actor MLPs."""
 
 from subprocess import CalledProcessError
 
@@ -54,7 +54,7 @@ def _forward(rows, layers, *, verify=None):
             _linear[sites, triton.cdiv(width, 4)](
                 x, weights, bias, out, inputs, width, relu, num_warps=1
             )
-        except (TritonError, CalledProcessError) as error:
+        except (TritonError, CalledProcessError, AssertionError, ValueError) as error:
             raise RuntimeError(f"Cannot build the actor kernel: {error}") from error
         if verify is not None:
             rows = torch.stack([actor[2 * i](row) for actor, row in zip(verify, rows, strict=True)])
@@ -70,22 +70,21 @@ class MatchedActors:
     """Cache only the inference copy. The CPU parameters remain authoritative."""
 
     def __init__(self):
-        if not (
-            torch.cuda.is_available()
-            and torch.backends.mkl.is_available()
-            and torch.backends.cpu.get_cpu_capability() == "AVX2"
-        ):
-            raise RuntimeError("Actor acceleration requires CUDA and AVX2 with MKL")
+        self._threads = None
         self._sources = ()
         self._layers = ()
 
     def __call__(self, actors, rows):
-        if torch.get_num_threads() != 1 or not rows.is_contiguous():
-            raise RuntimeError("Expected one CPU thread and contiguous actor inputs")
+        # A threaded BLAS can still split work by output row, preserving the
+        # exact per-row sum. Verify with the active backend and thread count.
         params = tuple(actors.parameters())
-        if len(params) != len(self._sources) or any(
-            p is not previous or p._version != version
-            for p, (previous, version) in zip(params, self._sources, strict=True)
+        if (
+            torch.get_num_threads() != self._threads
+            or len(params) != len(self._sources)
+            or any(
+                p is not previous or p._version != version
+                for p, (previous, version) in zip(params, self._sources, strict=True)
+            )
         ):
             self._prepare(actors, rows, params)
         with torch.cuda.device(self._layers[0][0].device):
@@ -113,5 +112,6 @@ class MatchedActors:
         )
         _forward(probe, layers, verify=actors)
         _forward(rows, layers, verify=actors)
+        self._threads = torch.get_num_threads()
         self._layers = layers
         self._sources = tuple((p, p._version) for p in params)

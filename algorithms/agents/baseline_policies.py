@@ -343,7 +343,8 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         # Resolve each connector once for priority and dispatch. A live
         # rating can replace charger_info during dispatch, so identity of
         # the row alone is insufficient. Never carry state across decisions.
-        self._decision_ev_readings = {} if self.prioritise_service_deadlines else None
+        reuse_readings = self.prioritise_service_deadlines or getattr(self, "_uses_user_target", False)
+        self._decision_ev_readings = {} if reuse_readings else None
         try:
             for agent_idx, raw_obs in enumerate(observations):
                 if getattr(self, "thesis_thresholds", None):

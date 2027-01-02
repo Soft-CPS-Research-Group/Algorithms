@@ -196,15 +196,17 @@ def test_registered_methods_have_an_inference_route():
     assert routes["CCLevel2"]["role"] == "pipeline_signal"
 
 
-@pytest.mark.parametrize("name", ["maddpg", "matd3"])
-def test_optional_actor_cuda_preserves_existing_recipe_identity(name):
+@pytest.mark.parametrize("name", ["maddpg", "matd3", "mappo"])
+def test_default_actor_cuda_preserves_recipe_identity_and_explicit_cpu(name):
     config = recipe(name)
     original = validate_config(config).to_dict()
     assert "actor_cuda" not in original["pipeline"][0]["hyperparameters"]
     params = config["pipeline"][0]["hyperparameters"]
-    params["actor_cuda"] = False
-    assert validate_config(config).to_dict() == original
+    assert validate_config(original).pipeline[0].hyperparameters.actor_cuda is True
     params["actor_cuda"] = True
-    enabled = validate_config(config).to_dict()
-    assert enabled["pipeline"][0]["hyperparameters"]["actor_cuda"] is True
-    assert validate_config(enabled).to_dict() == enabled
+    assert validate_config(config).to_dict() == original
+    params["actor_cuda"] = False
+    disabled = validate_config(config).to_dict()
+    assert disabled["pipeline"][0]["hyperparameters"]["actor_cuda"] is False
+    assert validate_config(disabled).pipeline[0].hyperparameters.actor_cuda is False
+    assert validate_config(disabled).to_dict() == disabled
