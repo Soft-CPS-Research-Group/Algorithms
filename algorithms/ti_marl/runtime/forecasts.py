@@ -7,6 +7,7 @@ import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field, fields
+from functools import lru_cache
 from pathlib import Path
 from typing import Mapping
 
@@ -184,11 +185,14 @@ def physical_envelope_features(snapshot, site):
 
 def forecast_source_parts(snapshot, site, *, policy_only):
     for part in snapshot.parts_for(site):
+        name = part.observation_id
+        if name not in {"electricity_pricing", "non_shiftable_load", "pv_power_kw"} and not name.startswith("forecast_"):
+            continue
         if (part.owner_agent_id != site or part.use in {"trace_only", "excluded"}
                 or (policy_only and not part.policy_input)):
             continue
-        native = _NATIVE_POINT.fullmatch(part.observation_id)
-        tariff = part.observation_id == "electricity_pricing" or (native is not None and native[1] == "price")
+        native = _NATIVE_POINT.fullmatch(name) if name.startswith("forecast_") else None
+        tariff = name == "electricity_pricing" or (native is not None and native[1] == "price")
         if part.scope == "community" and part.sensor_type == "community_aggregate_service" and tariff:
             yield part
         elif part.scope == "local" and part.sensor_type == "building_meter" and part.source_entity_id == site and (
@@ -242,7 +246,7 @@ class ForecastInputs:
     forecast_load includes deferrable programmes and is not a substitute.
     """
 
-    def _complete_window(self, window, now, observed, admitted):
+    def _complete_window(self, window, now, observed, admitted, *, site=None):
         """A specialised reader may supply a fully resolved pair of views."""
         return None
 
@@ -394,20 +398,28 @@ class ForecastInputs:
             origins, admitted_origins = {}, {}
             for part in sources:
                 if part.valid and len(part.values) == 1 and math.isfinite(part.values[0]):
-                    if part.observation_id.startswith("forecast_price_next_") and part.age_seconds == 0:
+                    name = part.observation_id
+                    value = float(part.values[0])
+                    observed[name] = value
+                    # Current readings seed persistence and histories. Only
+                    # native future slots have a delivery origin to replace.
+                    if name in {"electricity_pricing", "non_shiftable_load", "pv_power_kw"}:
+                        if part.policy_input and (not native_policy_price_only or name == "electricity_pricing"):
+                            admitted[name] = value
+                        continue
+                    tariff = name.startswith("forecast_price_next_")
+                    if tariff and part.age_seconds == 0:
                         fresh_tariff = True
                         admitted_tariff |= part.policy_input
-                    observed[part.observation_id] = float(part.values[0])
                     origin = (
                         "district" if part.scope == "community" else "building",
-                        part.source_entity_id, part.source_feature or part.observation_id,
+                        part.source_entity_id, part.source_feature or name,
                     )
-                    origins[part.observation_id] = origin
+                    origins[name] = origin
                     # Only deployed chapter7_v4 actors restrict native curves to tariff.
-                    tariff = part.observation_id == "electricity_pricing" or part.observation_id.startswith("forecast_price_next_")
                     if part.policy_input and (not native_policy_price_only or tariff):
-                        admitted[part.observation_id] = float(part.values[0])
-                        admitted_origins[part.observation_id] = origin
+                        admitted[name] = value
+                        admitted_origins[name] = origin
             board = (day_ahead_tariff or {}).get(site)
             record = issued.get(site)
             minimum = maximum = None
@@ -423,7 +435,7 @@ class ForecastInputs:
                 and not native_policy_price_only
                 and (site not in self.startup_sites or block >= HORIZON)
             ):
-                direct = self._complete_window(window, now, observed, admitted)
+                direct = self._complete_window(window, now, observed, admitted, site=site)
             if direct is not None:
                 if new_instant:
                     for history, pv, meter in (
@@ -433,9 +445,10 @@ class ForecastInputs:
                         if load_lag_steps is not None:
                             load = meter["non_shiftable_load"] * 3600 / self.step_seconds
                             self._record_reading(history, site, now, load_lag_steps, load)
-                        if pv_lag_steps is not None:
-                            self._record_reading(pv, site, now, pv_lag_steps, meter.get("pv_power_kw"))
-                values, quality, policy_values, policy_quality, source_ids = direct
+                        if pv_lag_steps is not None and "pv_power_kw" in meter:
+                            self._record_reading(pv, site, now, pv_lag_steps, meter["pv_power_kw"])
+                values, quality = window.values, direct.physical
+                issue = receipt = float(now)
                 timings = ((float(now), float(now), float(BLOCK_SECONDS)),)
             else:
                 values, quality, native = self._causal_points(
@@ -546,10 +559,10 @@ class ForecastInputs:
             measured = {
                 p.observation_id: float(p.values[0])
                 for p in base.parts_for(site)
-                if p.owner_agent_id == site
+                if p.observation_id in {"non_shiftable_load", "pv_power_kw"}
+                and p.owner_agent_id == site
                 and p.sensor_id == "self"
                 and p.use != "trace_only"
-                and p.observation_id in {"non_shiftable_load", "pv_power_kw"}
                 and p.valid
                 and not p.estimated
                 and p.age_seconds == 0
@@ -563,10 +576,13 @@ class ForecastInputs:
                     None if measured_load is None else measured_load * 3600 / self.step_seconds,
                     measured.get("pv_power_kw"),
                 )
-                upcoming = tuple(
-                    float(values[c, 1]) if quality[c, 1] in (ESTIMATED, PUBLISHED) else None
-                    for c in (1, 2)
-                )
+                if direct is not None:
+                    upcoming = float(values[1, 1]), float(values[2, 1])
+                else:
+                    upcoming = tuple(
+                        float(values[c, 1]) if quality[c, 1] in (ESTIMATED, PUBLISHED) else None
+                        for c in (1, 2)
+                    )
                 feedback.observe(
                     now,
                     self.step_seconds,
@@ -634,8 +650,16 @@ class ForecastInputs:
                         float(value + margin) if np.isfinite(value) and margin is not None else None
                         for value, margin in zip(upper, history.margins(historical_floor))
                     )
-            readings, admitted_readings = _freeze_views(values, policy_values)
-            flags, admitted_flags = _freeze_views(quality, policy_quality)
+            if direct is None:
+                readings, admitted_readings = _freeze_views(values, policy_values)
+                flags, admitted_flags = _freeze_views(quality, policy_quality)
+                frozen_sources = tuple(map(tuple, source_ids.tolist())) if source_ids is not None else ()
+            else:
+                # The aligned delivery is detached and has no overlays. Freeze its
+                # live numerical rows once, even when policy PV is withheld.
+                readings = tuple(map(tuple, values.tolist()))
+                admitted_readings = readings if direct.pv else (*readings[:2], _HIDDEN_PV)
+                flags, admitted_flags, frozen_sources = direct.flags, direct.policy, direct.sources
             outlooks.append(
                 SiteOutlook(
                     site,
@@ -657,7 +681,7 @@ class ForecastInputs:
                     physical_min_kw=tuple(map(tuple, minimum[1:].tolist())) if minimum is not None else (),
                     physical_max_kw=tuple(map(tuple, maximum[1:].tolist())) if maximum is not None else (),
                     delivery_timings=timings,
-                    delivery_source_ids=tuple(map(tuple, source_ids.tolist())) if source_ids is not None else (),
+                    delivery_source_ids=frozen_sources,
                 )
             )
         attrs = {f.name: getattr(base, f.name) for f in fields(InterfaceSnapshot)}
@@ -793,6 +817,65 @@ class ForecastInputs:
         return timings, source_ids
 
 
+_HIDDEN_PV = (0.0,) * HORIZON
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowMetadata:
+    pv: bool
+    physical: np.ndarray
+    flags: tuple
+    policy: tuple
+    sources: tuple
+
+
+@lru_cache(maxsize=128)
+def _window_metadata(published: bytes, pv: bool) -> _WindowMetadata:
+    """Share only delivery status, keyed by every publication bit and PV visibility."""
+    price = tuple(PUBLISHED if flag else ESTIMATED for flag in published)
+    estimated = (ESTIMATED,) * HORIZON
+    flags = price, estimated, estimated
+    policy = flags if pv else (price, estimated, (MISSING,) * HORIZON)
+    delivered = (1,) * HORIZON
+    sources = delivered, delivered, delivered if pv else (0,) * HORIZON
+    # Keep the physical solver's int8 layout backed by immutable bytes.
+    physical = np.frombuffer(bytes(price + estimated + estimated), dtype=np.int8).reshape(3, -1)
+    return _WindowMetadata(pv, physical, flags, policy, sources)
+
+
+class AlignedWindowInputs(ForecastInputs):
+    """Opt in to the simulator's aligned delivery matrices and keep gap handling intact."""
+
+    aligned_entity_arrays = True
+
+    def _complete_window(self, window, now, observed, admitted, *, site=None):
+        # If the actor lacks a channel, it may still have a native forecast
+        # or a historical point. Only suppress PV when neither exists.
+        if not (
+            window.now == now
+            and now % BLOCK_SECONDS == 0
+            and self.step_seconds == BLOCK_SECONDS
+            and window.values.shape == window.valid.shape == (len(CHANNELS), HORIZON)
+            and window.published.shape == (HORIZON,)
+            and window.values.dtype == np.float64
+            and window.valid.dtype == window.published.dtype == np.bool_
+            and observed.keys() == admitted.keys()
+            and "electricity_pricing" in admitted
+            and "non_shiftable_load" in admitted
+            and window.valid.all()
+        ):
+            return None
+        pv = "pv_power_kw" in admitted
+        if not pv:
+            if len(admitted) != 2:
+                return None
+            if self.policy_pv_history and (
+                site is None or any(site in bucket for bucket in self.policy_pv_history.values())
+            ):
+                return None
+        return _window_metadata(window.published.tobytes(), pv)
+
+
 class PhysicalForecastFeedback:
     """Compare an ex-ante forecast with a complete metered quarter at one site."""
 
@@ -832,23 +915,22 @@ class PhysicalForecastFeedback:
             self.completed_passive_export_kw = None
             if self.block is not None:
                 end = (self.block + 1) * BLOCK_SECONDS
-                if block == self.block + 1 and all(
-                    math.isclose(cursor, end, rel_tol=0.0, abs_tol=1e-6) for cursor in self.cursor
-                ):
+                load_ok = math.isclose(self.cursor[0], end, rel_tol=0.0, abs_tol=1e-6)
+                pv_ok = math.isclose(self.cursor[1], end, rel_tol=0.0, abs_tol=1e-6)
+                if block == self.block + 1 and load_ok and pv_ok:
                     self.completed_passive_export_kw = (self.area[1] - self.area[0]) / BLOCK_SECONDS
                 self.residual_block = self.block * BLOCK_SECONDS
                 self.residual_as_of = self.as_of
-                self.residual = tuple(
-                    area / BLOCK_SECONDS - predicted
-                    if math.isclose(cursor, end, rel_tol=0.0, abs_tol=1e-6)
-                    and predicted is not None
-                    else None
-                    for area, cursor, predicted in zip(self.area, self.cursor, self.forecast)
-                )
-                self.max_abs = tuple(
-                    max(previous, abs(error)) if error is not None else previous
-                    for previous, error in zip(self.max_abs, self.residual)
-                )
+                load, pv = self.forecast
+                load_error = self.area[0] / BLOCK_SECONDS - load if load_ok and load is not None else None
+                pv_error = self.area[1] / BLOCK_SECONDS - pv if pv_ok and pv is not None else None
+                self.residual = load_error, pv_error
+                load_max, pv_max = self.max_abs
+                if load_error is not None:
+                    load_max = max(load_max, abs(load_error))
+                if pv_error is not None:
+                    pv_max = max(pv_max, abs(pv_error))
+                self.max_abs = load_max, pv_max
             consecutive = self.block is not None and block == self.block + 1
             self.forecast = self.next_forecast if consecutive else (None, None)
             self.as_of = self.next_as_of if consecutive else None

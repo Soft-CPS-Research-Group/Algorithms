@@ -3,13 +3,17 @@
 from collections import defaultdict
 from copy import copy
 from dataclasses import dataclass, replace
-from math import isfinite
 
 import numpy as np
 
+from algorithms.comparators.meter_projection import MeterProjection, grid_pair
 from algorithms.comparators.observed_view import policy_normalisation, released_field
-from algorithms.comparators.operating_compiler import ComparatorCompiler, _by_owner
-from algorithms.ti_marl.contracts.enums import EventDomain
+from algorithms.comparators.operating_compiler import (
+    _GRID_HEADROOM_FIELDS,
+    ComparatorCompiler,
+    _by_owner,
+)
+from algorithms.ti_marl.contracts.enums import EventDomain, HealthState
 from algorithms.ti_marl.contracts.models import ObservationPart
 from algorithms.ti_marl.runtime.adapters import SimulatorAdapter
 
@@ -85,7 +89,7 @@ class TableReadings:
                 np.asarray(values, dtype=np.float64).view(np.uint64),
             )
 
-    def read(self, tables):
+    def read(self, tables, *, copy=True):
         for table, (rows, cols, positions, previous) in self.gathers.items():
             values = np.asarray(tables[table], dtype=np.float64)[rows, cols]
             bits = values.view(np.uint64)
@@ -94,7 +98,7 @@ class TableReadings:
                 self.parts[pos] = _copy_reading(self.parts[pos], {"values": (float(values[i]),)})
             previous[:] = bits
         # The next frame can replace slots. Keep earlier snapshots intact.
-        return self.parts.copy()
+        return self.parts.copy() if copy else self.parts
 
 
 @dataclass
@@ -111,10 +115,14 @@ class _TablePlan:
     def __post_init__(self):
         self.readings = TableReadings(self.columns)
         self.masked = {}
+        self.projection = None
+        self.projected = False
 
     def read(self, tables):
         # Release and the service ledger update path health in place.
-        return self.readings.read(tables), self.paths.copy(), set(), self.actuators, self.sensors
+        # Release freezes its own tuple before any subsequent read.
+        parts = self.readings.read(tables, copy=False)
+        return parts, self.paths.copy(), set(), self.actuators, self.sensors
 
 
 class _RuleAdapter(SimulatorAdapter):
@@ -126,12 +134,6 @@ class _RuleAdapter(SimulatorAdapter):
     tables = None
     full_samples = None
     _owner_registry = None
-
-    @staticmethod
-    def _finite(value):
-        # SimulatorAdapter converts each table cell to a Python float first.
-        number = float(value)
-        return number if isfinite(number) else 0.0
 
     def _owner_for_target(self, target_type, target_id):
         # A connection event can be repeated every interval. Its target is
@@ -340,6 +342,25 @@ class DirectComparatorCompiler(ComparatorCompiler):
             )
         return inputs
 
+    def _release_observations(self, frame, inputs):
+        parts, paths = inputs[:2]
+        plan = self.adapter.plan
+        if plan is None or parts is not plan.readings.parts or self.native_policy_price_only:
+            return super()._release_observations(frame, inputs)
+        if not plan.projected:
+            released, paths = super()._release_observations(frame, inputs)
+            plan.projection = MeterProjection.bind(
+                parts, released, self.interface_registry, plan.actuators, self.seconds_per_time_step
+            )
+            plan.projected = True
+            return released, paths
+        if plan.projection is not None:
+            result = plan.projection.release(parts, self._operating_declarations, _copy_reading)
+            if result is not None:
+                paths.update(plan.projection.health)
+                return result, paths
+        return super()._release_observations(frame, inputs)
+
     def _refresh_sites(self, plan, sites, connections, frame, targets, links, assessments):
         # Restrict only the reference reader's iteration. Keep the full
         # inventory, evidence and health history. Never narrow the compiler
@@ -446,8 +467,9 @@ class DirectComparatorCompiler(ComparatorCompiler):
         # The default closure reads grid paths, connection and service fields.
         # Storage and community checks retain their sensor readings. All
         # explicit actuator dependencies have already run on the full schema.
-        original, reduced = self._safety_inputs.get(interface.agent_id, (None, None))
-        if original is not interface:
+        site = interface.agent_id
+        binding = self._safety_inputs.get(site)
+        if binding is None or binding[0] is not interface:
             sensors = tuple(
                 sensor
                 if sensor.sensor_type == "building_meter"
@@ -465,8 +487,48 @@ class DirectComparatorCompiler(ComparatorCompiler):
                 for sensor in interface.sensors
             )
             reduced = replace(interface, sensors=sensors)
-            self._safety_inputs[interface.agent_id] = interface, reduced
+            grid = tuple(
+                (site, obs.path)
+                for sensor in sensors
+                if sensor.sensor_type == "building_meter"
+                for obs in sensor.observations
+                if obs.observation_id in _GRID_HEADROOM_FIELDS
+            )
+            storage = frozenset(
+                s.sensor_id for s in sensors if s.sensor_type == "stationary_battery"
+            )
+            binding = self._safety_inputs[site] = interface, reduced, grid, storage
+        _, reduced, grid, storage = binding
+        # All explicit dependencies, feedback and fault handling ran above.
+        # The remaining storage defaults depend only on current grid and SOC
+        # health and the validity of community readings, including prices.
+        if (
+            actuator.source_entity_type == "storage"
+            and grid
+            and storage
+            and group.owner_agent_id == site
+            and self._healthy_storage_inputs(site, grid, storage, parts, health)
+        ):
+            return group, []
         return super()._default_fail_safe(group, actuator, reduced, parts, health)
+
+    @staticmethod
+    def _healthy_storage_inputs(site, grid, storage, parts, health):
+        healthy = HealthState.HEALTHY
+        for key in grid:
+            if health.get(key) is not healthy:
+                return False
+        found = False
+        for key, part in parts.items():
+            if key[0] != site:
+                return False
+            if part.scope == "community" and not part.valid:
+                return False
+            if part.sensor_id in storage and "soc" in part.observation_id:
+                if not part.valid or health.get(key) is not healthy:
+                    return False
+                found = True
+        return found
 
     def _apply_safety(self, frame, groups, parts, path_health, evidence, assessments):
         # The comparator's grid closure uses the directional paths in path_health.
@@ -493,10 +555,28 @@ class DirectComparatorCompiler(ComparatorCompiler):
         return self._safety_by_site(frame, groups, readings, path_health, evidence, assessments)
 
     def _constraints(self, frame, samples, groups, parts):
-        readings = _by_owner(parts)
+        # The limit reader uses headroom, phase wiring and applied power.
+        # The service ledger and safety already received the complete view.
+        readings = _by_owner(
+            part
+            for part in parts
+            if "headroom" in part.observation_id
+            or part.observation_id.startswith("phase_connection_")
+            or part.observation_id in {"applied_power_kw", "last_applied_power_kw"}
+        )
         actuators = _by_owner(groups)
         limits = []
         for site in frame.active_agent_ids:
+            pair = grid_pair(
+                site,
+                actuators[site],
+                readings[site],
+                self._operating_declarations[site],
+                self._rating_sources[site],
+            )
+            if pair is not None:
+                limits.extend(pair)
+                continue
             # Only the list of sites being checked changes. Shared readings
             # have already been released to each eligible owner.
             limits.extend(

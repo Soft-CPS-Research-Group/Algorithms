@@ -2,11 +2,16 @@
 
 import numpy as np
 
-from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED, ForecastInputs
+from algorithms.ti_marl.runtime.forecasts import (
+    ESTIMATED,
+    PUBLISHED,
+    AlignedWindowInputs,
+    ForecastInputs,
+)
 from algorithms.ti_marl.runtime.issued_forecasts import BLOCK_SECONDS, CHANNELS
 
 
-class AlignedForecastInputs(ForecastInputs):
+class AlignedForecastInputs(AlignedWindowInputs):
     """Keep the original histories, provenance and calibration for each consumer."""
 
     @staticmethod

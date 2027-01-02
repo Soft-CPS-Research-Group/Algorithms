@@ -18,6 +18,15 @@ from algorithms.ti_marl.contracts.enums import EventDomain
 from algorithms.ti_marl.contracts.models import LocalConstraint
 from algorithms.ti_marl.runtime.reservation_inputs import physical_reading
 
+_GRID_HEADROOM_FIELDS = frozenset(
+    {
+        "building_import_headroom_kw",
+        "building_export_headroom_kw",
+        "charging_building_headroom_kw",
+        "charging_building_export_headroom_kw",
+    }
+)
+
 
 def _by_owner(items):
     sites = defaultdict(list)
@@ -147,10 +156,12 @@ class ComparatorCompiler(TypedInterfaceCompiler):
         return allowed, paths, received_notices, active_actuators, active_sensors
 
     def _observation_parts(self, frame, samples, *args):
-        allowed, paths, received_notices, active_actuators, active_sensors = self._operating_inputs(
-            frame, samples, *args
-        )
-        self._resolve_grid_contracts(frame.active_agent_ids, allowed)
+        inputs = self._operating_inputs(frame, samples, *args)
+        self._resolve_grid_contracts(frame.active_agent_ids, inputs[0])
+        return self._release_observations(frame, inputs)
+
+    def _release_observations(self, frame, inputs):
+        allowed, paths, received_notices, active_actuators, active_sensors = inputs
         released = release_parts(
             allowed,
             self.interface_registry,
@@ -223,15 +234,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
                 replace(
                     sensor,
                     observations=tuple(
-                        p
-                        for p in sensor.observations
-                        if p.observation_id
-                        in {
-                            "building_import_headroom_kw",
-                            "building_export_headroom_kw",
-                            "charging_building_headroom_kw",
-                            "charging_building_export_headroom_kw",
-                        }
+                        p for p in sensor.observations if p.observation_id in _GRID_HEADROOM_FIELDS
                     ),
                 )
                 if sensor.sensor_type == "building_meter"
@@ -326,18 +329,18 @@ class ComparatorCompiler(TypedInterfaceCompiler):
                 source_key = ("phase_" if "_phase_" in key else "grid_") + (
                     "export" if limit.constraint_type.startswith("export") else "import"
                 )
-                limit = replace(
-                    limit,
-                    rating_source=self._rating_sources[site].get(source_key, "typed_interface"),
-                )
+                changes = {
+                    "rating_source": self._rating_sources[site].get(source_key, "typed_interface")
+                }
                 part = meters.get((site, key))
                 if part is None or not physical_reading(part):
-                    limit = replace(limit, upper_bound=None)
+                    changes["upper_bound"] = None
                 elif limit.nameplate_kw is not None:
                     net = limit.nameplate_kw - part.values[0]
                     if limit.constraint_type.startswith("export"):
                         net = -net
-                    limit = replace(limit, directional_meter_kw=net)
+                    changes["directional_meter_kw"] = net
+                limit = replace(limit, **changes)
             output.append(limit)
         existing = {limit.constraint_id for limit in output}
         # The generic compiler emits only phases with valid headroom. Keep a

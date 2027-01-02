@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 import hashlib
 import re
+from copy import deepcopy
 from typing import Any, Collection, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -20,6 +20,7 @@ from algorithms.ti_marl.contracts.interface_definition import (
     SensorDefinition,
 )
 from algorithms.ti_marl.contracts.profile_registry import SENSOR_ENTITY_TYPES
+from algorithms.ti_marl.runtime.bindings import SimulatorBindingMap
 from algorithms.ti_marl.runtime.contracts import (
     RUNTIME_CONTRACT_VERSION,
     TypedExecutionFeedback,
@@ -28,9 +29,7 @@ from algorithms.ti_marl.runtime.contracts import (
     TypedRuntimeEntity,
     TypedRuntimeFrame,
 )
-from algorithms.ti_marl.runtime.bindings import SimulatorBindingMap
 from algorithms.ti_marl.runtime.forecasts import causal_native_forecast
-
 
 _NATIVE_DERIVED_FORECAST = re.compile(
     r"forecast_(price|(?:community_)?(?:load|pv|net))_next_\d+[mh](?:_kw)?"
@@ -271,18 +270,27 @@ class SimulatorAdapter:
             matrix = np.asarray(tables.get(entity_type, []), dtype=np.float64)
             if matrix.ndim == 1 and matrix.size:
                 matrix = matrix.reshape(1, -1)
-            for row, entity_id in enumerate(ids):
-                if matrix.ndim != 2 or row >= matrix.shape[0]:
-                    continue
+            if matrix.ndim != 2 or not ids or not matrix.shape[0]:
+                continue
+            # Select the visible columns once, before converting to Python.
+            # Leave the source untouched for sample validity and fault checks.
+            features = features[:matrix.shape[1]]
+            matrix = matrix[:len(ids), :len(features)]
+            if withheld_forecasts:
+                keep = [i for i, name in enumerate(features) if name not in withheld_forecasts]
+                if len(keep) != len(features):
+                    matrix = matrix[:, keep]
+                    features = [features[i] for i in keep]
+            finite = np.isfinite(matrix)
+            if not finite.all():
+                matrix = np.where(finite, matrix, 0.0)
+            for row, cells in enumerate(matrix.tolist()):
+                entity_id = ids[row]
                 lookup[(str(entity_type), entity_id)] = row
                 owner = owners.get((str(entity_type), row))
                 if entity_type == "building":
                     owner = entity_id
-                values = {
-                    feature: self._finite(matrix[row, index])
-                    for index, feature in enumerate(features)
-                    if index < matrix.shape[1] and feature not in withheld_forecasts
-                }
+                values = dict(zip(features, cells, strict=True))
                 result.append(
                     TypedRuntimeEntity(
                         entity_id=entity_id,
@@ -799,11 +807,6 @@ class SimulatorAdapter:
             return enum_type(str(value))
         except (TypeError, ValueError):
             return default
-
-    @staticmethod
-    def _finite(value: Any) -> float:
-        result = float(value)
-        return result if np.isfinite(result) else 0.0
 
     @staticmethod
     def _optional_float(value: Any) -> Optional[float]:

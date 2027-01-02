@@ -7,9 +7,7 @@ import numpy as np
 
 from algorithms.runtime.entity_forecasts import AlignedDelivery
 from algorithms.ti_marl.runtime.forecasts import (
-    ESTIMATED,
-    MISSING,
-    PUBLISHED,
+    AlignedWindowInputs,
     ForecastInputs,
     SiteOutlook,
     policy_forecast_series,
@@ -40,41 +38,8 @@ def policy_arrays(curve):
     return np.asarray(values), np.asarray(quality)
 
 
-class ComparatorForecastInputs(ForecastInputs):
+class ComparatorForecastInputs(AlignedWindowInputs):
     """Keep the original histories, provenance and calibration for each consumer."""
-
-    aligned_entity_arrays = True
-
-    def _complete_window(self, window, now, observed, admitted):
-        # If the actor lacks a channel, it may still have a native forecast
-        # or a historical point. Only suppress PV when neither exists.
-        if not (
-            window.now == now
-            and now % BLOCK_SECONDS == 0
-            and self.step_seconds == BLOCK_SECONDS
-            and window.values.shape == window.valid.shape == (len(CHANNELS), HORIZON)
-            and window.published.shape == (HORIZON,)
-            and window.values.dtype == np.float64
-            and window.valid.dtype == window.published.dtype == np.bool_
-            and observed.keys() == admitted.keys()
-            and "electricity_pricing" in admitted
-            and "non_shiftable_load" in admitted
-            and ("pv_power_kw" in admitted or (len(admitted) == 2 and not self.policy_pv_history))
-            and window.valid.all()
-        ):
-            return None
-        values = window.values
-        quality = np.full(values.shape, ESTIMATED, dtype=np.int8)
-        quality[0, window.published] = PUBLISHED
-        sources = window.valid.astype(np.int32)
-        if "pv_power_kw" in admitted:
-            return values, quality, values, quality, sources
-        visible = values.copy()
-        flags = quality.copy()
-        visible[2] = 0.0
-        flags[2] = MISSING
-        sources[2] = 0
-        return values, quality, visible, flags, sources
 
     @staticmethod
     def _overlay(record, now, block, physical, policy, *, visible=None, restricted=(), startup=0):
