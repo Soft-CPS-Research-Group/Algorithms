@@ -8,9 +8,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from algorithms.ti_marl.experiments.critic_fit import fixed_prefix_credit
 from algorithms.ti_marl.experiments.critic_groups import CriticGroupGraphs
 from algorithms.ti_marl.experiments.critic_inputs import CriticSiteInputs
 from algorithms.ti_marl.experiments.prefix_sequences import _capture_stream
+from algorithms.ti_marl.experiments.rollout_session import release_idle_segments
+from algorithms.ti_marl.learning.prefix_ppo import credit_for_stages
 from algorithms.ti_marl.policy.joint import PrefixCritic
 from tests.test_ti_marl_actor_inputs import _assert_same_bits
 from tests.test_ti_marl_critic_inputs import _snapshots
@@ -98,6 +101,13 @@ def test_variable_groups_repeat_live_weights_and_split_gradients(cuda):
 
             _assert_same_bits(gradients(eager), gradients(captured))
         assert cache.hits == 3 and len(cache.plans) == 1
+        with torch.no_grad():
+            weight.add_(0.25)
+            x.neg_()
+            fixed = cache.prepare(critic, x.detach(), lengths, groups, fixed=True)
+            _assert_same_bits(reference(), fixed)
+            assert cache.fixed_hits == 1
+            assert cache.prepare(critic, x.detach(), lengths, groups[::-1], fixed=True) is None
         assert cache.prepare(critic, x, lengths, groups[::-1]) is None
         assert cache.prepare(critic, x, lengths[::-1], groups) is None
         with patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)) as available:
@@ -173,6 +183,75 @@ def test_group_replay_exact_ppo_and_gradient_order(cuda):
     assert trial["replay_critic_groups_hits"] > 0
     assert trial["replay_critic_groups_plans"] == 1
     assert trial["critic_adam"] == 4
+
+
+def test_fixed_prefixes_follow_recorded_sites_including_skips(cuda):
+    rows = {
+        f"site-{12 - i}": torch.tensor(
+            [-0.0, 0.0, -0.0, -1.25, 0.375, 0.375][: i % 6 + 1], device=cuda
+        )
+        for i in range(12)
+    }
+    assert fixed_prefix_credit(rows, 1.0) is None
+    with torch.no_grad():
+        scale = 1.117
+        actual = fixed_prefix_credit(rows, scale)
+        expected = {
+            k: credit_for_stages("V5-Choice-Critic", row, 0.0) / scale for k, row in rows.items()
+        }
+        assert tuple(actual) == tuple(expected)
+        _assert_same_bits(actual, expected)
+        assert fixed_prefix_credit(dict(rows, extra=rows["site-1"].double()), scale) is None
+
+
+def test_fixed_groups_replay_current_weights_in_repeated_ppo(cuda):
+    reports = profile_many(
+        sites=12,
+        frames=4,
+        size=9,
+        width=32,
+        layers=1,
+        varied=True,
+        arms=("solvercuda", "typedcuda"),
+        repeats=2,
+    )
+    assert "replay_critic_fixed_hits" not in reports["solvercuda"]
+    row = reports["typedcuda"]
+    assert row["replay_critic_fixed_hits"] == row["steps"]
+    assert row["repetitions"][0]["replay_critic_fixed_hits"] == row["steps"]
+
+
+def test_release_only_growing_idle_segments_of_one_native_device():
+    mib = 2**20
+    stats = {
+        "reserved_bytes.all.current": 600 * mib,
+        "active_bytes.all.current": 300 * mib,
+        "inactive_split_bytes.all.current": 45 * mib,
+    }
+    with (
+        patch.object(torch.cuda, "get_allocator_backend", return_value="native") as backend,
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False) as capture,
+        patch.object(torch.cuda, "device_count", return_value=1) as count,
+        patch.object(torch.cuda, "memory_stats", return_value=stats),
+        patch.object(torch.cuda, "empty_cache") as release,
+    ):
+        device = torch.device("cuda")
+        release_idle_segments(device, 0)
+        stats["inactive_split_bytes.all.current"] = 44 * mib
+        release_idle_segments(device, 600 * mib)
+        release_idle_segments(torch.device("cpu"), 0)
+        count.return_value = 2
+        release_idle_segments(device, 0)
+        count.return_value = 1
+        backend.return_value = "cudaMallocAsync"
+        release_idle_segments(device, 0)
+        backend.return_value = "native"
+        capture.return_value = True
+        release_idle_segments(device, 0)
+        release.assert_not_called()
+        capture.return_value = False
+        release_idle_segments(device, 0)
+        release.assert_called_once_with()
 
 
 def test_interrupted_group_replay_releases_graphs(cuda):

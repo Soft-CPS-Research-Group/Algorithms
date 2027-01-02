@@ -8,10 +8,11 @@ import numpy as np
 
 from algorithms.agents.baseline_policies import RBCCommunityPolicy, RBCSmartLocalPolicy
 from algorithms.agents.rbc_agent import ElectricalServiceInfo
+from algorithms.comparators.forecast_inputs import policy_arrays
 from algorithms.comparators.interface import ComparatorInterface, ComparatorView
 from algorithms.comparators.rule_compiler import RuleCompiler
 from algorithms.configuration.comparators import ConstructorPriceSettings
-from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED, policy_forecast_series
+from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED
 
 
 class ChargerRule(RBCSmartLocalPolicy):
@@ -61,20 +62,22 @@ class RuleInputs:
 
     @staticmethod
     def curves(curve):
-        values = np.full((3, 95), np.nan)
         if curve is None:
-            return values
-        series, quality = policy_forecast_series(curve)
-        array = np.asarray(series)[:, 1:96]
-        quality = np.asarray(quality)[:, 1:96]
-        values[:, : array.shape[1]] = np.where(
-            (quality == ESTIMATED) | (quality == PUBLISHED), array, np.nan
-        )
+            return np.full((3, 95), np.nan)
+        series, quality = policy_arrays(curve)
+        quality = quality[:, 1:96]
+        usable = (quality == ESTIMATED) | (quality == PUBLISHED)
+        points = np.where(usable, series[:, 1:96], np.nan)
+        if points.shape == (3, 95) and points.dtype == np.float64:
+            return points
+        values = np.full((3, 95), np.nan)
+        values[:, : points.shape[1]] = points
         return values
 
     def observations(self, snapshot, raw):
         issued = {c.site: c for c in snapshot.outlooks}
         rows = []
+        local = isinstance(self.rule, RBCSmartLocalPolicy)
         entity_kinds = {
             "stationary_battery": "storage",
             "bidirectional_ev_charger": "charger",
@@ -87,8 +90,7 @@ class RuleInputs:
             # The flattened source can also contain true-state diagnostics and
             # direct EV rows. Only repopulate columns present in the released
             # typed observations, preserving the rule's original action binding.
-            augmented = np.empty(len(row) + 3 * len(price), dtype=float)
-            augmented[: len(row)] = np.nan
+            augmented = np.full(len(row) + 3 * len(price), np.nan)
             forecasts = augmented[len(row) :].reshape(3, -1)
             forecasts[0] = price
             forecasts[1] = pv
@@ -103,21 +105,20 @@ class RuleInputs:
                     continue
                 field = part.observation_id
                 if part.sensor_type == "community_aggregate_service":
-                    if field.startswith("community_") and isinstance(
-                        self.rule, RBCSmartLocalPolicy
-                    ):
+                    if local and field.startswith("community_"):
                         continue
-                    keys = ("district__" + field, field)
+                    district = index.get("district__" + field)
+                    if district is not None:
+                        augmented[district] = part.values[0]
+                    column = index.get(field)
                 elif part.sensor_type == "building_meter":
-                    keys = (field,)
-                elif part.sensor_type in entity_kinds:
-                    kind = entity_kinds[part.sensor_type]
-                    keys = (f"{kind}::{part.source_entity_id}::{field}",)
+                    column = index.get(field)
+                elif (kind := entity_kinds.get(part.sensor_type)) is not None:
+                    column = index.get(f"{kind}::{part.source_entity_id}::{field}")
                 else:
                     continue
-                for key in keys:
-                    if key in index:
-                        augmented[index[key]] = part.values[0]
+                if column is not None:
+                    augmented[column] = part.values[0]
             rows.append(augmented)
         return rows
 

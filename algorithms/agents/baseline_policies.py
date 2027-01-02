@@ -89,6 +89,28 @@ class RandomPolicy(RulePolicyBase):
         return "random_policy"
 
 
+class _ObservationMatches(list):
+    """Keep ordered name/index pairs and recognise contiguous forecast columns."""
+
+    def __init__(self, matches):
+        super().__init__(matches)
+        self.span = None
+        if len(matches) >= 8:
+            start = matches[0][1]
+            if start >= 0 and all(index == start + i for i, (_, index) in enumerate(matches)):
+                self.span = slice(start, start + len(matches))
+
+    def view(self, row):
+        if (
+            self.span is not None
+            and type(row) is np.ndarray
+            and row.ndim == 1
+            and row.dtype == np.float64
+        ):
+            return row[self.span]
+        return None
+
+
 class _OperationalBaselinePolicy(RulePolicyBase):
     """Shared helpers for deterministic non-learning baselines."""
 
@@ -246,7 +268,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             hyper.get("community_grid_export_price", 0.0)
         )
         self.community_market_enabled = bool(hyper.get("community_market_enabled", False))
-        self._obs_match_cache: Dict[int, Dict[tuple, List[tuple[str, int]]]] = {}
+        self._obs_match_cache: Dict[int, Dict[tuple, _ObservationMatches]] = {}
         self._dispatch_budgets: Dict[int, Dict[str, float]] = {}
         self._shared_community_budget: Optional[Dict[str, float]] = None
         self._observed_storage_info: Dict[int, StorageInfo] = {}
@@ -838,7 +860,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         include_tokens: Sequence[str] = (),
         exclude_tokens: Sequence[str] = (),
         prefix: str = "",
-    ) -> List[tuple[str, int]]:
+    ) -> _ObservationMatches:
         """Return stable observation name/index matches for a static layout."""
         include = tuple(str(token).lower() for token in include_tokens)
         exclude = tuple(str(token).lower() for token in exclude_tokens)
@@ -863,8 +885,9 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                 continue
             matches.append((name, int(index)))
 
-        map_cache[cache_key] = matches
-        return matches
+        result = _ObservationMatches(matches)
+        map_cache[cache_key] = result
+        return result
 
     def _get_first_value(
         self,
@@ -921,16 +944,6 @@ class _OperationalBaselinePolicy(RulePolicyBase):
             )
             for idx in (1, 2, 3)
         ]
-        for _name, index in self._cached_observation_matches(
-            obs_map, include_tokens=("forecast_price",)
-        ):
-            if index >= len(obs):
-                continue
-            value = obs[index]
-            if not math.isnan(value):
-                forecasts.append(float(value))
-        valid = [value for value in forecasts if not math.isnan(value)]
-
         if math.isnan(price):
             hour = self._get_hour(obs, obs_map)
             cheap = hour <= 7.0 or hour >= 22.0
@@ -942,15 +955,28 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                 "near_forecast_peak": expensive,
             }
 
-        if not valid:
+        matches = self._cached_observation_matches(obs_map, include_tokens=("forecast_price",))
+        span = matches.view(obs)
+        valid = [value for value in forecasts if not math.isnan(value)]
+        if span is None:
+            valid.extend(
+                float(obs[i]) for _, i in matches if i < len(obs) and not math.isnan(obs[i])
+            )
+            curve = np.asarray(valid)
+        else:
+            # Keep float64 reduction order, including the three optional
+            # legacy quotes. Only NaN is absent in this classifier.
+            curve = span[~np.isnan(span)]
+            if valid:
+                curve = np.concatenate((valid, curve))
+        if not len(curve):
             return {"price": price, "cheap": False, "expensive": False, "near_forecast_peak": False}
 
-        # Keep the original reduction order and dtype for all three statistics.
-        curve = np.asarray(valid)
         forecast_mean = float(curve.mean())
         forecast_min = float(curve.min())
         forecast_max = float(curve.max())
-        if max(abs(price - value) for value in valid) <= 1.0e-9:
+        # On a line the most distant price is always at an endpoint.
+        if max(abs(price - forecast_min), abs(price - forecast_max)) <= 1.0e-9:
             return {"price": price, "cheap": False, "expensive": False, "near_forecast_peak": False}
         spread = max(forecast_max - forecast_min, abs(forecast_mean) * 0.05, 1.0e-9)
         cheap = price <= forecast_mean - 0.20 * spread or price <= forecast_min + 0.10 * spread
@@ -973,12 +999,14 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         *,
         exclude_tokens: Sequence[str] = (),
     ) -> List[float]:
+        matches = self._cached_observation_matches(
+            obs_map, include_tokens=include_tokens, exclude_tokens=exclude_tokens
+        )
+        span = matches.view(obs)
+        if span is not None:
+            return span[np.isfinite(span)].tolist()
         values: List[float] = []
-        for _name, index in self._cached_observation_matches(
-            obs_map,
-            include_tokens=include_tokens,
-            exclude_tokens=exclude_tokens,
-        ):
+        for _name, index in matches:
             if index >= len(obs):
                 continue
             value = obs[index]

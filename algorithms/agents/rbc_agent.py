@@ -52,6 +52,14 @@ class ElectricalServiceInfo:
             self.phase_export_kw = {}
 
 
+def _soc_fraction(value: float) -> float:
+    """Clip a scalar without a NumPy round trip for ordinary meter readings."""
+    if value == 0.0 and math.copysign(1.0, value) < 0.0:
+        # Preserve the installed NumPy's treatment of a negative zero.
+        return float(np.clip(value, 0.0, 1.0))
+    return float(min(max(value, 0.0), 1.0))
+
+
 class RulePolicyBase(BaseAgent):
     """Shared equipment, observation, safety and serialization helpers for rule policies."""
 
@@ -561,7 +569,7 @@ class RulePolicyBase(BaseAgent):
         )
         if not math.isnan(value) and abs(value) > 1.5:
             value /= 100.0
-        return float(np.clip(value, 0.0, 1.0)) if not math.isnan(value) else float("nan")
+        return _soc_fraction(value) if not math.isnan(value) else float("nan")
 
     @staticmethod
     @lru_cache(maxsize=256)
@@ -605,8 +613,8 @@ class RulePolicyBase(BaseAgent):
             min_soc /= 100.0
         if abs(max_soc) > 1.5:
             max_soc /= 100.0
-        min_soc = float(np.clip(min_soc, 0.0, 1.0))
-        max_soc = float(np.clip(max_soc, 0.0, 1.0))
+        min_soc = _soc_fraction(min_soc)
+        max_soc = _soc_fraction(max_soc)
         if min_soc > max_soc:
             return max_soc, min_soc
         return min_soc, max_soc

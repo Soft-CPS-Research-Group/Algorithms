@@ -7,6 +7,7 @@ from itertools import chain
 import numpy as np
 
 from algorithms.comparators.constructor import MODES
+from algorithms.comparators.forecast_inputs import policy_arrays
 from algorithms.comparators.observation_features import (
     EMPTY_READING,
     FORECAST_WIDTH,
@@ -19,7 +20,6 @@ from algorithms.ti_marl.runtime.forecasts import (
     ELECTRICAL_BOUNDARIES,
     PUBLISHED_FAULTS,
     physical_envelope_features,
-    policy_forecast_series,
     site_fault_indicators,
 )
 
@@ -291,9 +291,9 @@ def outlook_vector(curve, clock_seconds):
     if curve is None:
         return result
     readings = result[:-8].reshape(3, 96, FORECAST_WIDTH)
-    admitted_values, admitted_quality = policy_forecast_series(curve)
+    admitted_values, admitted_quality = policy_arrays(curve)
     values = np.asarray(admitted_values, dtype=float)[:, :96]
-    quality = np.asarray(admitted_quality)[:, :96]
+    quality = admitted_quality[:, :96]
     valid = (quality > 0) & np.isfinite(values)
     readings[:, : values.shape[1], 0] = np.where(valid, np.arcsinh(values), 0.0)
     readings[:, : values.shape[1], 1] = np.where(valid, quality, 0)

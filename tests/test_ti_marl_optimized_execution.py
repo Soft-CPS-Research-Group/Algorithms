@@ -63,6 +63,7 @@ def _exercise(tmp_path, fast):
     assert model.actor.assemble_actions == fast
     assert model.actor.direct_mode_proofs == fast
     assert model.actor.calendar_checks == model.learner.typed_prefixes == fast
+    assert model.actor.bounded_inference == fast
     evidence = EpisodeEvidence()
     _prepare(ctrl, 0)
     for i in range(2):

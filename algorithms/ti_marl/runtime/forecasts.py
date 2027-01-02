@@ -226,7 +226,7 @@ def _freeze_views(physical, policy):
         return readings, tuple(map(tuple, policy.tolist()))
     # Preserve the sign of zero, unlike numeric equality. No mutable array
     # or unfiltered value crosses the policy boundary.
-    if physical.tobytes() == policy.tobytes():
+    if physical is policy or physical.tobytes() == policy.tobytes():
         return readings, readings
     visible = tuple(
         frozen if raw.tobytes() == allowed.tobytes() else tuple(allowed.tolist())
@@ -241,6 +241,10 @@ class ForecastInputs:
     The load channel is strictly non-shiftable. The simulator's aggregate
     forecast_load includes deferrable programmes and is not a substitute.
     """
+
+    def _complete_window(self, window, now, observed, admitted):
+        """A specialised reader may supply a fully resolved pair of views."""
+        return None
 
     def __init__(
         self, step_seconds: float, *, metered_export_reserve=False, adaptive_reservation_error=None,
@@ -290,6 +294,13 @@ class ForecastInputs:
         self.disturbances = ForecastDisturbances()
         self.live = LiveForecasts()
 
+    def _record_reading(self, history, site, now, lag, reading):
+        measured_at = now - lag * self.step_seconds
+        if reading is not None and measured_at >= 0:
+            current_bin = history.setdefault(math.floor(measured_at / BLOCK_SECONDS), {})
+            total, count = current_bin.get(site, (0.0, 0))
+            current_bin[site] = (total + reading, count + 1)
+
     def _causal_points(
         self, site, obs, origins, load_history, pv_history, block, now, new_instant,
         load_lag_steps, pv_lag_steps, *, history_slots=None,
@@ -313,11 +324,8 @@ class ForecastInputs:
         ):
             if history is None or lag is None:
                 continue
-            measured_at = now - lag * self.step_seconds
-            if new_instant and reading is not None and measured_at >= 0:
-                current_bin = history.setdefault(math.floor(measured_at / BLOCK_SECONDS), {})
-                total, count = current_bin.get(site, (0.0, 0))
-                current_bin[site] = (total + reading, count + 1)
+            if new_instant:
+                self._record_reading(history, site, now, lag, reading)
             # Within this snapshot each channel only grows by setdefault
             # above. The first valid reading can arrive from a later site.
             # Keep live buckets, never a site's values, and refresh on growth.
@@ -400,31 +408,53 @@ class ForecastInputs:
                     if part.policy_input and (not native_policy_price_only or tariff):
                         admitted[part.observation_id] = float(part.values[0])
                         admitted_origins[part.observation_id] = origin
-            values, quality, native = self._causal_points(
-                site, observed, origins, self.history, None if native_policy_price_only else self.pv_history,
-                block, now, new_instant, load_lag_steps, pv_lag_steps,
-                history_slots=physical_slots,
-            )
-            policy_values, policy_quality, policy_native = self._causal_points(
-                site, admitted, admitted_origins, self.policy_history,
-                None if native_policy_price_only else self.policy_pv_history,
-                block, now, new_instant, load_lag_steps, pv_lag_steps,
-                history_slots=policy_slots,
-            )
             board = (day_ahead_tariff or {}).get(site)
-            if board is not None:
-                if fresh_tariff:
-                    self._apply_day_ahead_tariff(board, values, quality, native)
-                if admitted_tariff:
-                    self._apply_day_ahead_tariff(board, policy_values, policy_quality, policy_native)
             record = issued.get(site)
             minimum = maximum = None
             issue = receipt = error = prepared_margin = None
             timings, source_ids = (), None
-            # Reuse the delivery clock and policy encoder for native series. Keep
-            # external calibration and receipt-only certificates separate.
             window = (entity_windows or {}).get(site)
-            if window is not None and record is None:
+            # A fully covered aligned window replaces every native point.
+            # Keep both histories live for the next partial or missing delivery.
+            direct = None
+            if (
+                isinstance(window, AlignedDelivery)
+                and record is None and board is None and not disturbances
+                and not native_policy_price_only
+                and (site not in self.startup_sites or block >= HORIZON)
+            ):
+                direct = self._complete_window(window, now, observed, admitted)
+            if direct is not None:
+                if new_instant:
+                    for history, pv, meter in (
+                        (self.history, self.pv_history, observed),
+                        (self.policy_history, self.policy_pv_history, admitted),
+                    ):
+                        if load_lag_steps is not None:
+                            load = meter["non_shiftable_load"] * 3600 / self.step_seconds
+                            self._record_reading(history, site, now, load_lag_steps, load)
+                        if pv_lag_steps is not None:
+                            self._record_reading(pv, site, now, pv_lag_steps, meter.get("pv_power_kw"))
+                values, quality, policy_values, policy_quality, source_ids = direct
+                timings = ((float(now), float(now), float(BLOCK_SECONDS)),)
+            else:
+                values, quality, native = self._causal_points(
+                    site, observed, origins, self.history, None if native_policy_price_only else self.pv_history,
+                    block, now, new_instant, load_lag_steps, pv_lag_steps,
+                    history_slots=physical_slots,
+                )
+                policy_values, policy_quality, policy_native = self._causal_points(
+                    site, admitted, admitted_origins, self.policy_history,
+                    None if native_policy_price_only else self.policy_pv_history,
+                    block, now, new_instant, load_lag_steps, pv_lag_steps,
+                    history_slots=policy_slots,
+                )
+                if board is not None:
+                    if fresh_tariff:
+                        self._apply_day_ahead_tariff(board, values, quality, native)
+                    if admitted_tariff:
+                        self._apply_day_ahead_tariff(board, policy_values, policy_quality, policy_native)
+            if direct is None and window is not None and record is None:
                 if isinstance(window, AlignedDelivery):
                     overlay = self._apply_delivery
                 else:

@@ -224,8 +224,20 @@ class _Plan:
                 self.fit_grads = flat.split(self.segments[2 + n :])
         caller.wait_stream(stream)
 
-    def load(self, route, features, groups, query):
-        for dst, src in zip(self.route, route, strict=True):
+    def load(self, route, features, groups, query, *, previous=None):
+        # Scoped to one synchronous fit. Other forward/backward paths always
+        # reload the entire route, including the first use of each plan.
+        if (
+            previous is not None
+            and route[1] is previous[1]
+            and route[2] is previous[2]
+            and route[3] is previous[3]
+        ):
+            self.route[0].copy_(route[0])
+            start = 4
+        else:
+            start = 0
+        for dst, src in zip(self.route[start:], route[start:], strict=True):
             dst.copy_(src)
         self.features.copy_(features)
         self.groups.copy_(groups)
@@ -348,6 +360,37 @@ class CriticSiteGraphs:
             self.orders[order] = indices.to(self.stream.device, non_blocking=True)
         return (*route, self.orders[order])
 
+    def _layouts(self, critic, sites, groups, routes, traces):
+        layouts = []
+        for site, row, route in zip(sites, groups, routes, strict=True):
+            ids = tuple(g.group_id for g in row)
+            layout = self._layout(critic, ids, route, traces[site])
+            if layout is None or layout.key not in self.plans or len(set(ids)) != len(ids):
+                return None
+            layouts.append(layout)
+        return layouts
+
+    def fixed_values(
+        self, critic, sites, groups, routes, traces, queries, group_graphs, rows, counts
+    ):
+        """Replay the same group means after the last critic update, without autograd."""
+        if not self.typed or not self.plans or torch.is_grad_enabled():
+            return None
+        layouts = self._layouts(critic, sites, groups, routes, traces)
+        if layouts is None:
+            return None
+        tokens = group_graphs.prepare(critic, rows, counts, groups, fixed=True)
+        if tokens is None:
+            return None
+        values = {}
+        for i, site in enumerate(sites):
+            layout = layouts[i]
+            plan = self.plans[layout.key]
+            route = self.inputs(routes[i], layout)
+            values[site] = plan.forward(route, layout.features, tokens[i], queries[i])
+        self.hits += len(sites)
+        return values
+
     def packed_step(self, critic, sites, groups, routes, traces, queries):
         """Fuse parallel parameter edges only if every site uses a captured plan.
 
@@ -357,13 +400,9 @@ class CriticSiteGraphs:
         """
         if not self.pack or not self.plans or not torch.is_grad_enabled():
             return None
-        layouts = []
-        for site, row, route in zip(sites, groups, routes, strict=True):
-            ids = tuple(g.group_id for g in row)
-            layout = self._layout(critic, ids, route, traces[site])
-            if layout is None or layout.key not in self.plans or len(set(ids)) != len(ids):
-                return None
-            layouts.append(layout)
+        layouts = self._layouts(critic, sites, groups, routes, traces)
+        if layouts is None:
+            return None
 
         def pack(*layers):
             return torch.cat([p.reshape(-1) for layer in layers for p in layer.parameters()])

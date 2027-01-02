@@ -78,13 +78,15 @@ class CriticGroupGraphs:
         self.counts = Counter()
         self.plans = {}
         self.hits = 0
+        self.fixed_hits = 0
         self.memory_limited = False
 
-    def prepare(self, critic, selected, lengths, groups):
+    def prepare(self, critic, selected, lengths, groups, *, fixed=False):
         weight = critic.group_type.weight
+        training = not fixed
         if (
             self.stream is None
-            or not torch.is_grad_enabled()
+            or torch.is_grad_enabled() != training
             or torch.is_autocast_enabled()
             or torch.is_inference_mode_enabled()
             or weight is not self.weight
@@ -96,7 +98,7 @@ class CriticGroupGraphs:
             or selected.ndim != 2
             or selected.shape[1] != weight.shape[1]
             or selected.dtype != weight.dtype
-            or not selected.requires_grad
+            or selected.requires_grad != training
             or not selected.is_contiguous()
             or not 8 <= len(lengths) <= 192
             or selected.numel() > 2**20
@@ -106,6 +108,15 @@ class CriticGroupGraphs:
         indices = tuple(critic.group_index[g.group_type] for row in groups for g in row)
         key = indices, lengths
         plan = self.plans.get(key)
+        if fixed:
+            # Only reuse a plan already validated during fitting. The live
+            # embedding and current observations include the final Adam step.
+            if plan is None:
+                return None
+            plan.selected.copy_(selected)
+            plan.forward_graph.replay()
+            self.fixed_hits += 1
+            return plan.output.clone().split(tuple(map(len, groups)))
         if plan is None:
             if self.memory_limited or len(self.plans) >= 3:
                 return None

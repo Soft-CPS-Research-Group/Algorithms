@@ -1074,12 +1074,9 @@ class SiteReservation:
             if u.programme_kw:
                 costs = {bit: float(t) for (g, t), bit in self.starts.items() if g == key}
                 self.witness = self.model.solve(costs)
+                self.model.fix_calendar(costs, self.witness)
                 for (group, t), bit in self.starts.items():
-                    if group != key:
-                        continue
-                    value = round(self.witness[bit])
-                    self.model.bound(bit, value, value)
-                    if value:
+                    if group == key and self.model.bounds[bit][0]:
                         self.early[key] = (
                             self.edges[t] + len(u.programme_kw) * u.programme_step_seconds
                         )
@@ -1118,9 +1115,7 @@ class SiteReservation:
                 weight *= 1 + max(ranks.values())
             if not self.model.verify(self.witness) or any(self.witness[j] > 0.5 for j in costs):
                 self.witness = self.model.solve(costs, known_feasible=self.witness)
-            for bit in costs:
-                value = round(self.witness[bit])
-                self.model.bound(bit, value, value)
+            self.model.fix_calendar(costs, self.witness)
             start = end
         if not self.model.verify(self.witness):
             self.witness = self.model.solve()
