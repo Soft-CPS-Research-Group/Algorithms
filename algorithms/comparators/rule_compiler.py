@@ -13,6 +13,22 @@ from algorithms.ti_marl.contracts.enums import EventDomain
 from algorithms.ti_marl.contracts.models import ObservationPart
 from algorithms.ti_marl.runtime.adapters import SimulatorAdapter
 
+# Inputs read by the storage/charger bound projection and rating check.
+# Include START inputs as well for non-standard mixed-mode declarations.
+_RATING_FIELDS = (
+    "max_charge_power_kw",
+    "max_discharge_power_kw",
+    "max_charging_power_kw",
+    "max_discharging_power_kw",
+    "min_charging_power_kw",
+    "min_discharging_power_kw",
+    "available_start_action_normalized",
+    "can_start",
+    "start_power_kw",
+    "cycle_peak_power_kw",
+    "cycle_average_power_kw",
+)
+
 _PLAIN_READING = "__dict__" in vars(ObservationPart) and not hasattr(
     ObservationPart, "__post_init__"
 )
@@ -201,6 +217,7 @@ class DirectComparatorCompiler(ComparatorCompiler):
         super().__init__(**kwargs)
         self.adapter = _RuleAdapter(self.interface_registry, bindings=self.simulator_bindings)
         self._safety_inputs = {}
+        self._port_plan = None
         self._inventory_layout = None
         self._module_layout = None
         self._dependency_registry = None
@@ -373,6 +390,57 @@ class DirectComparatorCompiler(ComparatorCompiler):
                 part = policy_normalisation(part, self.update_reading)
             columns.append((part, source))
         return columns
+
+    def _action_groups(self, frame, samples):
+        """Reuse only the immutable, pre-safety action ports of unchanged devices."""
+        if self.adapter.layout is None or not self._action_plan:
+            return super()._action_groups(frame, samples)
+
+        # The structural plan owns the commissioned ratings, modes and site
+        # bindings. Keep the last live capabilities per target, never its SOC,
+        # safety state, outstanding commitments or selected command.
+        if self._port_plan is not self._action_plan:
+            self._port_plan = self._action_plan
+            self._ports = {}
+        active = {e.entity_id: e for e in frame.entities if e.active}
+        dirty = []
+        current = {}
+        for binding in self._action_plan:
+            target = binding[2]
+            entity = active.get(target)
+            if entity is None or target in current:
+                return super()._action_groups(frame, samples)
+            # Simulator-projected charge fractions for storage and chargers
+            # are replaced by the live equipment ratings in ComparatorCompiler.
+            # START also reads the cycle power and command availability.
+            kind = entity.entity_type
+            values = entity.values
+            fields = _RATING_FIELDS if kind in {"storage", "charger"} else values
+            observed = tuple((k, values[k].hex()) for k in fields if k in values)
+            key = kind, entity.related_entity_ids, observed
+            previous = self._ports.get(target)
+            if previous is not None and previous[0] == key:
+                current[target] = previous
+            else:
+                current[target] = (key, None)
+                dirty.append(binding)
+        if not dirty:
+            return self._port_groups
+
+        if len(dirty) == len(current):
+            updated = super()._action_groups(frame, samples)
+        else:
+            reader = copy(self)
+            reader._action_plan = tuple(dirty)
+            updated = ComparatorCompiler._action_groups(reader, frame, samples)
+        for group in updated:
+            target = group.adapter_target_entity_id
+            current[target] = current[target][0], group
+        self._ports = current
+        self._port_groups = tuple(
+            sorted((g for _, g in current.values()), key=lambda g: g.group_id)
+        )
+        return self._port_groups
 
     def _default_fail_safe(self, group, actuator, interface, parts, health):
         # The default closure reads grid paths, connection and service fields.
