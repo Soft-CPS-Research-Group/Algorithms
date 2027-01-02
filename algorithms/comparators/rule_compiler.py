@@ -56,6 +56,17 @@ def _copy_reading(part, changes):
     return result
 
 
+def _scalar_reading(part, value):
+    """Replace only the known values field of a bound observation."""
+    if not _PLAIN_READING or type(part) is not ObservationPart:
+        return replace(part, values=(value,))
+    state = part.__dict__.copy()
+    state["values"] = (value,)
+    result = object.__new__(ObservationPart)
+    object.__setattr__(result, "__dict__", state)
+    return result
+
+
 @dataclass(frozen=True)
 class _Layout:
     registry: str
@@ -93,9 +104,10 @@ class TableReadings:
         for table, (rows, cols, positions, previous) in self.gathers.items():
             values = np.asarray(tables[table], dtype=np.float64)[rows, cols]
             bits = values.view(np.uint64)
-            for i in np.flatnonzero(bits != previous).tolist():
+            changed = np.flatnonzero(bits != previous)
+            for i, value in zip(changed.tolist(), values[changed].tolist(), strict=True):
                 pos = positions[i]
-                self.parts[pos] = _copy_reading(self.parts[pos], {"values": (float(values[i]),)})
+                self.parts[pos] = _scalar_reading(self.parts[pos], value)
             previous[:] = bits
         # The next frame can replace slots. Keep earlier snapshots intact.
         return self.parts.copy() if copy else self.parts
@@ -117,6 +129,8 @@ class _TablePlan:
         self.masked = {}
         self.projection = None
         self.projected = False
+        self.storage_check = None
+        self.limit_columns = None
 
     def read(self, tables):
         # Release and the service ledger update path health in place.
@@ -134,6 +148,23 @@ class _RuleAdapter(SimulatorAdapter):
     tables = None
     full_samples = None
     _owner_registry = None
+    _implicit_targets = None
+
+    def _validate_runtime_bindings(self, sites, entities):
+        # A purely positional catalogue declares no target ownership to
+        # validate. Explicit bindings always check the current entity rows.
+        if not self.bindings.agents:
+            key = self.registry.registry_hash, sites
+            if self._implicit_targets == key:
+                return
+            if all(
+                not any(sensor.source_entity_id for sensor in spec.sensors)
+                and not any(actuator.target_entity_id is not None for actuator in spec.actuators)
+                for spec in (self.registry.for_agent(site) for site in sites)
+            ):
+                self._implicit_targets = key
+                return
+        super()._validate_runtime_bindings(sites, entities)
 
     def _owner_for_target(self, target_type, target_id):
         # A connection event can be repeated every interval. Its target is
@@ -195,6 +226,7 @@ class _RuleAdapter(SimulatorAdapter):
     def attach_entity_specs(self, *args, **kwargs):
         self.plan = None
         self._owner_registry = None
+        self._implicit_targets = None
         super().attach_entity_specs(*args, **kwargs)
 
 
@@ -223,6 +255,7 @@ class DirectComparatorCompiler(ComparatorCompiler):
         self._inventory_layout = None
         self._module_layout = None
         self._dependency_registry = None
+        self._projected_parts = None
 
     def _dependencies(self):
         # Dependency descriptions contain only commissioned interface data.
@@ -270,6 +303,7 @@ class DirectComparatorCompiler(ComparatorCompiler):
         try:
             return super().compile(payload)
         finally:
+            self._projected_parts = None
             self.adapter.tables = None
             self.adapter.full_samples = None
             self.adapter.direct = False
@@ -355,9 +389,10 @@ class DirectComparatorCompiler(ComparatorCompiler):
             plan.projected = True
             return released, paths
         if plan.projection is not None:
-            result = plan.projection.release(parts, self._operating_declarations, _copy_reading)
+            result = plan.projection.release(parts, self._operating_declarations, _scalar_reading)
             if result is not None:
                 paths.update(plan.projection.health)
+                self._projected_parts = result
                 return result, paths
         return super()._release_observations(frame, inputs)
 
@@ -531,6 +566,21 @@ class DirectComparatorCompiler(ComparatorCompiler):
         return found
 
     def _apply_safety(self, frame, groups, parts, path_health, evidence, assessments):
+        # A successful meter projection fixes validity, source and age. The
+        # storage defaults and explicit dependencies then read only path
+        # health, except during faults, mismatches and output recovery.
+        # Never reuse a closure that changed a port or recorded an event.
+        plan = self.adapter.plan
+        storage_only = (
+            plan is not None
+            and parts is self._projected_parts
+            and not evidence
+            and not self._unconfirmed_outputs
+            and not any(self._mismatch_counts.values())
+            and all(group.group_type == "stationary_storage" for group in groups)
+        )
+        if storage_only and plan.storage_check == (groups, path_health):
+            return groups, ()
         # The comparator's grid closure uses the directional paths in path_health.
         # Keep the actual readings used by the remaining defaults and by recovery
         # of an unconfirmed output. Explicit dependencies still see every path.
@@ -552,18 +602,34 @@ class DirectComparatorCompiler(ComparatorCompiler):
             ):
                 readings[part.owner_agent_id].append(part)
 
-        return self._safety_by_site(frame, groups, readings, path_health, evidence, assessments)
+        checked, log = self._safety_by_site(
+            frame, groups, readings, path_health, evidence, assessments
+        )
+        if storage_only and not log and checked == groups:
+            plan.storage_check = groups, path_health.copy()
+        return checked, log
+
+    @staticmethod
+    def _limit_reading(part):
+        name = part.observation_id
+        return (
+            "headroom" in name
+            or name.startswith("phase_connection_")
+            or name in {"applied_power_kw", "last_applied_power_kw"}
+        )
 
     def _constraints(self, frame, samples, groups, parts):
         # The limit reader uses headroom, phase wiring and applied power.
         # The service ledger and safety already received the complete view.
-        readings = _by_owner(
-            part
-            for part in parts
-            if "headroom" in part.observation_id
-            or part.observation_id.startswith("phase_connection_")
-            or part.observation_id in {"applied_power_kw", "last_applied_power_kw"}
-        )
+        plan = self.adapter.plan
+        if plan is not None and parts is self._projected_parts:
+            if plan.limit_columns is None:
+                plan.limit_columns = tuple(
+                    i for i, part in enumerate(parts) if self._limit_reading(part)
+                )
+            readings = _by_owner(parts[i] for i in plan.limit_columns)
+        else:
+            readings = _by_owner(part for part in parts if self._limit_reading(part))
         actuators = _by_owner(groups)
         limits = []
         for site in frame.active_agent_ids:

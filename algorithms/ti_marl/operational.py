@@ -20,6 +20,8 @@ from algorithms.ti_marl.learning.community_signal import CommunitySignal, Coordi
 from algorithms.ti_marl.runtime.forecasts import (
     BLOCK_SECONDS,
     HORIZON,
+    AlignedBounds,
+    AlignedWindowInputs,
     ForecastInputs,
     IssuedForecastArchive,
     OperatingSnapshot,
@@ -235,6 +237,11 @@ class OperatingControl:
                 payload, self.codec.building_names, now, self.forecasts.step_seconds,
                 aligned=getattr(self.forecasts, "aligned_entity_arrays", False) is True,
             )
+        # A workspace belongs to just this decision. Unaligned and incomplete
+        # deliveries keep their scalar fallback, even in a mixed community.
+        workspace = {}
+        if windows and snapshot.constraints and isinstance(self.forecasts, AlignedWindowInputs):
+            workspace["aligned_bounds"] = AlignedBounds()
         enriched = self.forecasts.snapshot(
             snapshot, records, now, error_kw=self.reservation_error, entity_windows=windows,
             load_lag_steps=int(settled_meters), pv_lag_steps=1 if settled_meters else pv_lag_steps,
@@ -242,10 +249,12 @@ class OperatingControl:
             native_margins=getattr(self, "native_margins", None),
             day_ahead_tariff=None if archive_only else meta.get("algorithms_day_ahead_tariff"),
             native_policy_price_only=getattr(self.compiler, "native_policy_price_only", False),
+            **workspace,
         )
         bounds = reservation_envelopes(
             enriched, self.compiler.interface_registry, self.reservation_error,
             frozen_calibration=self.forecasts.frozen_calibration,
+            **workspace,
         )
         decision_background = None
         if (metered_step is not None and not settled_meters

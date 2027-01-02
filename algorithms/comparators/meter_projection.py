@@ -146,7 +146,7 @@ class MeterProjection:
             meters.append((site, demand, solar, tuple(powers), tuple(targets)))
         return cls(seconds / 3600.0, itemgetter(*columns), tuple(fractions), tuple(meters), health)
 
-    def release(self, parts, declarations, copy):
+    def release(self, parts, declarations, scalar):
         # A range failure must go through the full masking and safety path.
         for i in self.fractions:
             if not 0 <= parts[i].values[0] <= 1:
@@ -182,5 +182,5 @@ class MeterProjection:
                     value = net
                 if not isfinite(value):
                     return None
-                result[pos] = copy(template, {"values": (float(value),)})
+                result[pos] = scalar(template, float(value))
         return tuple(result)

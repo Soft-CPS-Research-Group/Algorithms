@@ -52,6 +52,19 @@ class ComparatorCompiler(TypedInterfaceCompiler):
         # The typed inventory is the commissioned fallback. The mounted
         # service declaration supersedes it, including earlier lower ratings.
         contracts = self.entity_specs.get("published_service_contracts", {})
+        if not contracts:
+            # With only fixed commissioned ratings there is no live import
+            # meter to look up. Still return fresh mappings for this frame.
+            fixed = {}
+            for site in sites:
+                spec = super()._constraint_declaration(site)
+                if "variable_import" in spec:
+                    break
+                fixed[site] = dict(spec)
+            else:
+                self._operating_declarations = fixed
+                self._rating_sources = {site: {} for site in sites}
+                return
         rates = {
             p.owner_agent_id: p.values[0]
             for p in parts
