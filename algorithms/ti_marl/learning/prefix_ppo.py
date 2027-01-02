@@ -134,11 +134,21 @@ class PrefixPPO:
 
     def update(self, *, progress_callback=None):
         timer = getattr(self, "phase_timer", None)
-        if timer is None or not len(self.rollout):
+        if not len(self.rollout):
             return self._update(progress_callback=progress_callback)
-        count, marks = len(self.rollout), timer.start()
+        count = len(self.rollout)
+        compact = self.typed_prefixes and self.rollout_cuda
+        marks = timer.start() if timer is not None else ({} if compact else None)
+        if compact:
+            device = next(self.critic.parameters()).device
+            reserved = torch.cuda.memory_reserved(device) if device.type == "cuda" else 0
         metrics = self._update(progress_callback=progress_callback, timer=timer, marks=marks)
-        timer.finish(count, marks)
+        if compact and marks.get("replay_critic_site_plans"):
+            from algorithms.ti_marl.experiments.rollout_session import release_idle_segments
+
+            release_idle_segments(device, reserved)
+        if timer is not None:
+            timer.finish(count, marks)
         return metrics
 
     def _update(self, *, progress_callback=None, timer=None, marks=None):
@@ -196,8 +206,12 @@ class PrefixPPO:
                         step, target = steps[index], targets[index]
                         fit = None
                         if session is not None and session.fitting is not None:
-                            fit = session.fitting.begin(step, target, len(batch))
-                        options = {} if fit is None else {"_fit":fit}
+                            # The fitted graph already produces the exact loss and
+                            # gradients. Only fallback and fixed credit need values.
+                            fit = session.fitting.begin(
+                                step, target, len(batch), return_values=not self.typed_prefixes
+                            )
+                        options = {} if fit is None else {"_fit": fit}
                         if not step.fits_community:
                             values = self.critic.prefix_values(step.snapshot, step.traces, **options)
                             base_loss = None
@@ -247,6 +261,18 @@ class PrefixPPO:
                 fixed = []
                 for step, target in zip(steps, targets):
                     values = self.critic.prefix_values(step.snapshot, step.traces)
+                    if (
+                        self.typed_prefixes
+                        and self.variant == "V5-Choice-Critic"
+                        and session is not None
+                        and session.fitting is not None
+                    ):
+                        from algorithms.ti_marl.experiments.critic_fit import fixed_prefix_credit
+
+                        packed = fixed_prefix_credit(values, scale)
+                        if packed is not None:
+                            fixed.append(packed)
+                            continue
                     fixed.append(
                         {
                             site: credit_for_stages(self.variant, v, target[site]) / scale

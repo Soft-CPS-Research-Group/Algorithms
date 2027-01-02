@@ -1,10 +1,11 @@
-"""Time a single synthetic V5 PPO update after independently audited decisions.
+"""Time a synthetic V5 PPO update after independently audited decisions.
 
 The battery frames are repeated with distinct clocks and recorded choices.
 This measures update cost at scale, without environment steps or a training run.
 """
 
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import fields, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +15,7 @@ import pytest
 import torch
 
 from algorithms.runtime import action_audit
-from algorithms.runtime.randomness import capture_rng, seeded
+from algorithms.runtime.randomness import capture_rng, restore_rng, seeded
 from algorithms.runtime.step_evidence import EpisodeEvidence
 from algorithms.ti_marl.learning.prefix_ppo import return_targets
 from tests.test_ti_marl_audit_preparation import _observer, _prepare, _ratings
@@ -304,6 +305,10 @@ def _update(model, size, pause, reference):
         return replay
 
     cuda = model.device.type == "cuda"
+    previous_calls = len(timer.rollouts)
+    if cuda:
+        torch.cuda.synchronize(model.device)
+        retries = torch.cuda.memory_stats(model.device).get("num_alloc_retries", 0)
     initial = torch.cuda.memory_allocated(model.device) if cuda else 0
     if cuda:
         torch.cuda.reset_peak_memory_stats(model.device)
@@ -317,7 +322,7 @@ def _update(model, size, pause, reference):
         ppo.critic_optimizer.register_step_pre_hook(capture),
     ):
         stats = ppo.update()
-    (record,) = timer.rollouts
+    (record,) = timer.rollouts[previous_calls:]
     assert not ppo.rollout.steps and stats["rollout_steps"] == record["steps"] == size
     assert len(calls) == len(gradients if reference is None else reference)
     batches = (size + ppo.minibatch_steps - 1) // ppo.minibatch_steps
@@ -334,6 +339,7 @@ def _update(model, size, pause, reference):
         assert not network.encoder._replay_preparation_cache
         assert getattr(network.encoder, "_rollout_graphs", None) is None
     peak = torch.cuda.max_memory_allocated(model.device) if cuda else 0
+    memory = torch.cuda.memory_stats(model.device) if cuda else {}
     report = {
         **{
             k.removesuffix("_seconds") if k != "seconds" else "total": 1000 * v
@@ -356,6 +362,10 @@ def _update(model, size, pause, reference):
         "peak_mib": peak / 2**20,
         "increment_mib": (peak - initial) / 2**20,
         "reserved_peak_mib": torch.cuda.max_memory_reserved(model.device) / 2**20 if cuda else 0,
+        "end_mib": memory.get("allocated_bytes.all.current", 0) / 2**20,
+        "reserved_end_mib": memory.get("reserved_bytes.all.current", 0) / 2**20,
+        "inactive_split_mib": memory.get("inactive_split_bytes.all.current", 0) / 2**20,
+        "allocation_retries": memory.get("num_alloc_retries", 0) - retries if cuda else 0,
     }
     proof = {
         "orders": orders,
@@ -367,6 +377,41 @@ def _update(model, size, pause, reference):
         "rng": _bits(capture_rng()),
         "manager": _bits(model.manager.rng.bit_generator.state),
     }
+    return report, proof, gradients
+
+
+def _repeat_update(model, size, pause, reference, repeats):
+    """Replay the same update on the same modules, never advance their training."""
+    if repeats == 1:
+        return _update(model, size, pause, reference)
+    ppo = model.learner
+    networks = model.actor, model.critic
+    optimizers = ppo.actor_optimizer, ppo.critic_optimizer
+    assert all(not opt.state for opt in optimizers)
+    assert all(p.grad is None for net in networks for p in net.parameters())
+    weights = [
+        {k: v.detach().to("cpu", copy=True) for k, v in net.state_dict().items()}
+        for net in networks
+    ]
+    initial = [deepcopy(opt.state_dict()) for opt in optimizers]
+    steps = tuple(ppo.rollout.steps)
+    rng = capture_rng()
+    report, proof, gradients = _update(model, size, pause, reference)
+    expected = gradients if reference is None else reference
+    report["repetitions"] = []
+    for _ in range(1, repeats):
+        for network, state in zip(networks, weights, strict=True):
+            network.zero_grad(set_to_none=True)
+            network.load_state_dict(state)
+        for opt, state in zip(optimizers, initial, strict=True):
+            opt.load_state_dict(deepcopy(state))
+        ppo.rollout.steps.extend(steps)
+        restore_rng(rng)
+        trial, result, _ = _update(model, size, pause, expected)
+        for key in proof:
+            if result[key] != proof[key]:
+                raise AssertionError(f"V5 repeated PPO parity failed for {key}")
+        report["repetitions"].append(trial)
     return report, proof, gradients
 
 
@@ -385,6 +430,7 @@ def profile_many(
     before_arm=None,
     pause=None,
     varied=False,
+    repeats=1,
 ):
     """Report PPO and collection times. Optionally compare across source trees.
 
@@ -393,6 +439,8 @@ def profile_many(
     """
     if size < 1 or sites < 1 or not 2 <= frames <= 30:
         raise ValueError("Expected 2–30 source frames, at least one transition and one site")
+    if repeats < 1:
+        raise ValueError("At least one PPO invocation required")
     previous = torch.get_deterministic_debug_mode()
     prepare = _prepare
 
@@ -449,7 +497,9 @@ def profile_many(
                         for k in proof:
                             if first[k] != proof[k]:
                                 raise AssertionError(f"V5 collection parity failed for {k}")
-                    report, result, gradients = _update(model, size, pause, reference)
+                    report, result, gradients = _repeat_update(
+                        model, size, pause, reference, repeats
+                    )
                     del model, source
                 reports[arm] = {**report, **collection, "sites": sites, "choices": choices}
                 if evidence_out is not None:
@@ -467,6 +517,15 @@ def profile_many(
             return reports
     finally:
         torch.set_deterministic_debug_mode(previous)
+
+
+def test_repeated_ppo_restores_the_original_inputs_and_adam_state():
+    (row,) = profile_many(
+        sites=2, size=3, frames=2, width=32, layers=1, device="cpu", arms=("typedcuda",), repeats=2
+    ).values()
+    (again,) = row["repetitions"]
+    assert row["adam"] == again["adam"] > 0
+    assert row["critic_adam"] == again["critic_adam"] == 4
 
 
 def test_two_audited_frames_feed_one_synthetic_ppo():

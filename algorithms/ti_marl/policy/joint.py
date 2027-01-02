@@ -1122,6 +1122,26 @@ class PrefixCritic(nn.Module):
                 if captured is not None:
                     fit_groups = captured
                     remaining_sites = ()
+            elif (
+                not torch.is_grad_enabled()
+                and traces is not None
+                and self._site_graphs is not None
+                and self._site_inputs.group_graphs is not None
+            ):
+                fixed = self._site_graphs.fixed_values(
+                    self,
+                    sites,
+                    groups_by_site,
+                    prepared.connections,
+                    traces,
+                    queries,
+                    self._site_inputs.group_graphs,
+                    rows,
+                    counts,
+                )
+                if fixed is not None:
+                    values = fixed
+                    remaining_sites = ()
             if remaining_sites:
                 selected = iter(rows.split(counts))
         for i, site in enumerate(remaining_sites):

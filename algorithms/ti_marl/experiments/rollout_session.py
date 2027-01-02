@@ -1,9 +1,32 @@
 """Own constant buffers and encoder graph plans for just one V5 update."""
 
+import torch
+
 from algorithms.ti_marl.experiments.constraint_graphs import ConstraintGraphs
 from algorithms.ti_marl.experiments.critic_inputs import CriticSiteInputs
 from algorithms.ti_marl.experiments.rollout_encoder import RolloutEncoderGraphs
 from algorithms.ti_marl.policy.joint import JointActor, PrefixCritic, PrefixMemory
+
+
+def release_idle_segments(device, previous_reserved):
+    """Return idle CUDA segments only between complete V5 updates.
+
+    Graph captures use private pools that can accumulate across rollouts.
+    Wait until the update frame and its temporary tensors are gone. Keep
+    small caches and avoid a process-wide allocator call inside a minibatch.
+    """
+    if (
+        device.type != "cuda"
+        or torch.cuda.device_count() != 1
+        or torch.cuda.get_allocator_backend() != "native"
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    stats = torch.cuda.memory_stats(device)
+    reserved = stats["reserved_bytes.all.current"]
+    occupied = stats["active_bytes.all.current"] + stats["inactive_split_bytes.all.current"]
+    if reserved > previous_reserved and reserved - occupied >= 256 * 2**20:
+        torch.cuda.empty_cache()
 
 
 class RolloutSession:
@@ -108,6 +131,8 @@ class RolloutSession:
                     self.marks[f"replay_{key}_hits"] = plans.hits
                     if key == "critic_site" and self.critic_cuda:
                         self.marks["replay_critic_packed_hits"] = plans.packed_hits
+                    if key == "critic_groups" and self.typed_prefixes:
+                        self.marks["replay_critic_fixed_hits"] = plans.fixed_hits
                     if key == "actor_site":
                         self.marks["replay_actor_packed_hits"] = plans.packed_hits
                 else:

@@ -3,6 +3,25 @@
 import torch
 
 
+def fixed_prefix_credit(values, scale):
+    """Pack only adjacent differences within each V5 site's recorded prefixes."""
+    if len(values) < 8 or torch.is_grad_enabled() or torch.is_autocast_enabled():
+        return None
+    rows = tuple(values.values())
+    device = rows[0].device
+    if device.type != "cuda" or any(
+        v.ndim != 1 or not v.numel() or v.device != device or v.dtype != torch.float32 for v in rows
+    ):
+        return None
+    lengths = tuple(v.numel() - 1 for v in rows)
+    if not any(lengths):
+        return None
+    after = torch.cat([v[1:] for v in rows])
+    before = torch.cat([v[:-1] for v in rows])
+    advantages = (after - before) / scale
+    return dict(zip(values, advantages.split(lengths), strict=True))
+
+
 class CriticFit:
     """Own only constant targets for the critic phase of one PPO update."""
 
@@ -14,7 +33,7 @@ class CriticFit:
         self.totals = ()
         self.hits = 0
 
-    def begin(self, step, target, batch):
+    def begin(self, step, target, batch, *, return_values=True):
         if (
             not self.graphs.plans
             or not torch.is_grad_enabled()
@@ -37,6 +56,14 @@ class CriticFit:
                 )
             ):
                 self.entries[key] = None
+            elif self.graphs.typed:
+                host = torch.tensor(
+                    [target[s] for s in sites],
+                    device="cpu",
+                    pin_memory=True,
+                    dtype=torch.float32,
+                )
+                self.entries[key] = host.to(self.graphs.stream.device, non_blocking=True).unbind()
             else:
                 self.entries[key] = torch.tensor(
                     [target[s] for s in sites],
@@ -48,7 +75,7 @@ class CriticFit:
             return None
         if batch not in self.scales:
             self.scales[batch] = targets[0].new_ones(()) / batch
-        return _Transition(self, targets, self.scales[batch])
+        return _Transition(self, targets, self.scales[batch], return_values)
 
     def accumulate(self, plan, first):
         # Joint constraints/GRU, token, head, read. There is at least one
@@ -96,10 +123,11 @@ class CriticFit:
 class _Transition:
     """Apply one VJP to the same external graph as the ordinary packed sites."""
 
-    def __init__(self, owner, targets, scale):
+    def __init__(self, owner, targets, scale, return_values):
         self.owner = owner
         self.targets = targets
         self.scale = scale
+        self.return_values = return_values
         self.ready = False
 
     @torch.no_grad()
@@ -107,6 +135,7 @@ class _Transition:
         graphs = self.owner.graphs
         terms = self.scale.new_empty(len(sites))
         outputs = {}
+        loaded = {} if graphs.typed else None
         self.inputs = []
         self.grads = []
         # Match the reverse creation order of the packed site autograd nodes.
@@ -115,11 +144,19 @@ class _Transition:
         for i in reversed(range(len(sites))):
             layout = step.layouts[i]
             plan = graphs.plans[layout.key]
-            plan.load(graphs.inputs(routes[i], layout), layout.features, groups[i], step.initial[i])
+            # Only prepare_routes can share these three immutable matrices.
+            # Never assume two sites have the same limits, picks or query.
+            previous = loaded.get(plan) if loaded is not None else None
+            route = graphs.inputs(routes[i], layout)
+            plan.load(route, layout.features, groups[i], step.initial[i], previous=previous)
+            if previous is None:
+                plan.scale.copy_(self.scale)
+            if loaded is not None:
+                loaded[plan] = route
             plan.target.copy_(self.targets[i])
-            plan.scale.copy_(self.scale)
             plan.fit_graph.replay()
-            outputs[sites[i]] = plan.fit_values.clone()
+            if self.return_values:
+                outputs[sites[i]] = plan.fit_values.clone()
             terms[i].copy_(plan.term)
             n = plan.n
             local = plan.local.clone().split(plan.segments[:3])
@@ -135,7 +172,7 @@ class _Transition:
         graphs.hits += len(sites)
         graphs.packed_hits += len(sites)
         self.owner.hits += 1
-        return {s: outputs[s] for s in sites}
+        return {s: outputs[s] for s in sites} if self.return_values else {}
 
     def backward(self, base_loss):
         terms = self.terms
