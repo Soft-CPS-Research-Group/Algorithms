@@ -4,7 +4,8 @@ import re
 
 from algorithms.runtime.randomness import training_job_seed
 
-PREFIX_ARMS = ("prefixcuda", "actorfitcuda")
+ACTOR_FIT_ARMS = ("actorfitcuda", "groupcuda")
+PREFIX_ARMS = ("prefixcuda", *ACTOR_FIT_ARMS)
 CRITIC_ARMS = ("criticcuda", *PREFIX_ARMS)
 ACTION_ARMS = ("actioncuda", *CRITIC_ARMS)
 REGISTRY_ARMS = ("registrycuda", *ACTION_ARMS)
@@ -77,7 +78,8 @@ def configure(model):
     model.actor.action_cuda = model.learner.action_cuda = model._integrated_arm in ACTION_ARMS
     model.learner.critic_cuda = model._integrated_arm in CRITIC_ARMS
     model.actor.prefix_cuda = model.learner.prefix_cuda = model._integrated_arm in PREFIX_ARMS
-    model.learner.actor_fit_cuda = model._integrated_arm == "actorfitcuda"
+    model.learner.actor_fit_cuda = model._integrated_arm in ACTOR_FIT_ARMS
+    model.learner.critic_group_cuda = model._integrated_arm == "groupcuda"
     model.actor.pack_action_draws = actor_cuda
     model.learner.actor_read_graphs = actor_cuda
     model.aligned_forecast_grid = fast
@@ -110,7 +112,8 @@ def check_identity(model, arm):
         or model.learner.critic_cuda != (arm in CRITIC_ARMS)
         or model.learner.prefix_cuda != (arm in PREFIX_ARMS)
         or model.actor.prefix_cuda != (arm in PREFIX_ARMS)
-        or model.learner.actor_fit_cuda != (arm == "actorfitcuda")
+        or model.learner.actor_fit_cuda != (arm in ACTOR_FIT_ARMS)
+        or model.learner.critic_group_cuda != (arm == "groupcuda")
         or model.actor.pack_action_draws != actor_cuda
         or model.learner.actor_read_graphs != actor_cuda
         or type(model.compiler) is not (DirectFieldCompiler if fast else ComparatorCompiler)

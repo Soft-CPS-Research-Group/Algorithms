@@ -1059,12 +1059,22 @@ class PrefixCritic(nn.Module):
             )
         selected = None
         fitting = _fit is not None and packed_step is not None
+        remaining_sites = sites
         if fitting:
             fit_groups = []
         if prepared is not None and prepared.disjoint is not None:
             picks, counts = prepared.disjoint
-            selected = iter(encoded[picks].split(counts))
-        for i, site in enumerate(sites):
+            rows = encoded[picks]
+            if fitting and self._site_inputs.group_graphs is not None:
+                captured = self._site_inputs.group_graphs.prepare(
+                    self, rows, counts, groups_by_site
+                )
+                if captured is not None:
+                    fit_groups = captured
+                    remaining_sites = ()
+            if remaining_sites:
+                selected = iter(rows.split(counts))
+        for i, site in enumerate(remaining_sites):
             groups = groups_by_site[i]
             context = {}
             for k, g in enumerate(groups):

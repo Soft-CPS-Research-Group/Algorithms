@@ -1,5 +1,6 @@
 """Prepare immutable V5 site inputs once, preserving each local computation."""
 
+import struct
 from dataclasses import dataclass
 from itertools import chain
 
@@ -23,6 +24,7 @@ class CriticSiteInputs:
 
     def __init__(self, critic, *, compact=False):
         self.owner = id(critic)
+        self.group_graphs = None
         self.compact = compact
         self.entries = {}
 
@@ -49,12 +51,20 @@ class CriticSiteInputs:
         # here too, so a temporary snapshot cannot alias another cache entry.
         key = id(snapshot)
         if key not in self.entries:
-            data = self._pack(critic, snapshot, groups_by_site, parts, local, compact=self.compact)
+            data = self._pack(
+                critic,
+                snapshot,
+                groups_by_site,
+                parts,
+                local,
+                compact=self.compact,
+                reuse_routes=self.group_graphs is not None,
+            )
             self.entries[key] = (snapshot, data)
         return self.entries[key][1]
 
     @staticmethod
-    def _pack(critic, snapshot, groups_by_site, parts, local, *, compact=False):
+    def _pack(critic, snapshot, groups_by_site, parts, local, *, compact=False, reuse_routes=False):
         limits = {}
         for limit in snapshot.constraints:
             limits.setdefault(limit.owner_agent_id, []).append(limit)
@@ -101,10 +111,23 @@ class CriticSiteInputs:
             section, rows = span
             return packed[section].view(rows, -1)
 
+        # Within this snapshot the device, dtype and routing function are
+        # fixed. Compare the CPU coefficients in order, including signed
+        # zeros. Bounds and all other limit fields remain local to each site.
+        normalized = {}
+
         def prepare_route(route):
             if route is None:
                 return None
             edges, fields = route
+            if reuse_routes:
+                section, rows = edges
+                coefficients = numbers[section]
+                if len(coefficients) <= 512 and all(type(x) is float for x in coefficients):
+                    key = rows, struct.pack(f"={len(coefficients)}d", *coefficients)
+                    if key not in normalized:
+                        normalized[key] = critic.connections._routing(matrix(edges))
+                    return matrix(fields), *normalized[key]
             return matrix(fields), *critic.connections._routing(matrix(edges))
 
         return _Prepared(

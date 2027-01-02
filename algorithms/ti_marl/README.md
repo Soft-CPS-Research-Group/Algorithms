@@ -31,6 +31,8 @@ Thesis variants start checkpoint initialisation with an empty on-policy rollout.
 
 For local `learned_per_site` training with the standard V5 actor, MAPPO and the set critic, set `pipeline.0.hyperparameters.optimized_execution=true`. Keep `training.steps_between_training_updates=1`. The option enables batched inputs, prefix replay and CUDA graph reuse where supported. The independent auditor checks proposed witnesses against its own observations and falls back to the full solver. Ordinary jobs retain their checkpoint format and do not collect experiment timings. Evaluation jobs and frozen stages use the ordinary path.
 
+During a CUDA critic update, repeated action-group layouts with disjoint observation rows can reuse the same forward and backward operations. Each pass reads the current observations and weights. Within a single snapshot, identical ordered connection coefficients can share normalized matrices. Each site's limit values stay separate. The critic releases its graphs and prepared inputs before the actor update.
+
 Set `simulator.entity_encoding.batch_transfer=true` separately to group wrapper transfers. Both options default to false. Keep `require_cuda=true` when the job must fail if CUDA is unavailable.
 
 The site encoder uses the typed links from chargers to vehicle sessions and includes equipment counts and rated powers by type. When a scenario exposes the SoftCPS demand-response bundle, regenerate its interfaces to include the active request in the authorised community view. The simulator's monetary settlement for the request enters the interval reward.

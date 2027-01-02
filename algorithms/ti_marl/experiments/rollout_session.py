@@ -16,6 +16,9 @@ class RolloutSession:
         self.constraints = None
         self.action_cuda = learner.action_cuda
         self.critic_cuda = learner.critic_cuda
+        self.critic_group_cuda = (
+            learner.critic_group_cuda and len(learner.rollout.steps) * learner.ppo_epochs >= 16
+        )
         self.prefix_cuda = learner.prefix_cuda
         # A tiny rollout cannot amortize a pair of graphs for each layout.
         self.actor_fit_cuda = (
@@ -66,6 +69,17 @@ class RolloutSession:
                         from algorithms.ti_marl.experiments.critic_fit import CriticFit
 
                         self._install(self, "fitting", "critic_fit", CriticFit(c._site_graphs))
+                        if self.critic_group_cuda:
+                            from algorithms.ti_marl.experiments.critic_groups import (
+                                CriticGroupGraphs,
+                            )
+
+                            self._install(
+                                c._site_inputs,
+                                "group_graphs",
+                                "critic_groups",
+                                CriticGroupGraphs(c, c._site_graphs.stream),
+                            )
 
                     self._install(
                         self, "losses", "critic_loss", CriticLossGraphs(c.encoder.pool_query.device)
