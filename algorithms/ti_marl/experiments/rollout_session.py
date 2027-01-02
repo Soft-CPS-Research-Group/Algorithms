@@ -20,6 +20,7 @@ class RolloutSession:
             learner.critic_group_cuda and len(learner.rollout.steps) * learner.ppo_epochs >= 16
         )
         self.prefix_cuda = learner.prefix_cuda
+        self.typed_prefixes = learner.typed_prefixes
         # A tiny rollout cannot amortize a pair of graphs for each layout.
         self.actor_fit_cuda = (
             learner.actor_fit_cuda and sum(len(step.traces) for step in learner.rollout.steps) >= 16
@@ -60,7 +61,9 @@ class RolloutSession:
                     c,
                     "_site_graphs",
                     "critic_site",
-                    CriticSiteGraphs(c, pack=self.critic_cuda, fit=self.prefix_cuda),
+                    CriticSiteGraphs(
+                        c, pack=self.critic_cuda, fit=self.prefix_cuda, typed=self.typed_prefixes
+                    ),
                 )
                 if self.critic_cuda and c._site_graphs.stream is not None:
                     from algorithms.ti_marl.experiments.critic_loss import CriticLossGraphs

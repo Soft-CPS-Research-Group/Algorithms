@@ -113,9 +113,9 @@ class _Transition:
         # Keep each use of token and attention weights in the original order.
         last = len(sites) - 1
         for i in reversed(range(len(sites))):
-            key, features, picks = step.layouts[i]
-            plan = graphs.plans[key]
-            plan.load((*routes[i], picks), features, groups[i], step.initial[i])
+            layout = step.layouts[i]
+            plan = graphs.plans[layout.key]
+            plan.load(graphs.inputs(routes[i], layout), layout.features, groups[i], step.initial[i])
             plan.target.copy_(self.targets[i])
             plan.scale.copy_(self.scale)
             plan.fit_graph.replay()

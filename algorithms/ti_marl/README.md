@@ -33,9 +33,13 @@ For local `learned_per_site` training with the standard V5 actor, MAPPO and the 
 
 During a CUDA critic update, repeated action-group layouts with disjoint observation rows can reuse the same forward and backward operations. Each pass reads the current observations and weights. Within a single snapshot, identical ordered connection coefficients can share normalized matrices. Each site's limit values stay separate. The critic releases its graphs and prepared inputs before the actor update.
 
+The critic can replay different permutations of the same prefix layout in one CUDA graph. The mapping comes from the current site's group IDs and the recorded decision order. Electrical messages use the original incidence order. The critic then gathers the rows in decision order and applies the inverse permutation to their gradients. Partial orders and duplicate IDs retain the original path. No site count or equipment list is required in the configuration.
+
 During collection, the actor also reuses matching connection matrices within each snapshot. CUDA inference can retain the constraint graphs and site workers between decisions. Each site keeps its own random draw sequence, solver and time budget. The worker pool retains capacity for all active sites so a slow solver cannot delay the start of another site.
 
 For a single stationary battery with no future service, the actor may prove each available mode by changing just the switch bits of an initial zero-power solution. All candidates must pass strict checks against the complete model. Any failure returns the whole mask to the ordinary solver. The initial solution, idle verification, continuous power extrema, final setpoint and independent audit keep their original checks. Fewer solver calls change the diagnostic count of solves.
+
+For longer vehicle and appliance calendars the actor retains the checker when fixing binary switches. It reuses a successful row and integrality check only for a byte-identical solution of the same private problem. Column bounds are checked every time. Changing the equations or the solution requires a fresh proof. No such proof crosses sites, decisions or the audit boundary.
 
 The actor and auditor gather validated table columns separately. Each keeps its own readings, permissions, history and calibration. The auditor groups safety events once and checks the actual command against its own reservation. Its contract checks can invalidate the evidence needed to calculate the reward, so training retains the full audit.
 

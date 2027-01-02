@@ -108,3 +108,46 @@ class DecisionReservation(SiteReservation):
         )
         self.mode_cache[key] = tuple(name for _, name in candidates)
         return self.mode_cache[key]
+
+
+class CalendarLinearModel(ActorLinearModel):
+    """Keep the live checker across binary fixes in a single actor calendar."""
+
+    _proved_problem = None
+    _proved_vector = None
+
+    def bound(self, col, lo, hi):
+        # Programme starts and future modes are rounded to Python ints.
+        # Fixing a float column at exactly 0 or 1 need not change its dtype
+        # or rebuild all the other columns and row bounds.
+        if type(lo) is type(hi) is int and lo == hi and lo in (0, 1):
+            lo = hi = float(lo)
+        super().bound(col, lo, hi)
+
+    def verify(self, x):
+        if (
+            type(x) is not np.ndarray
+            or x.dtype != np.float64
+            or x.ndim != 1
+            or not x.flags.c_contiguous
+            or len(x) <= 24
+            or len(x) != len(self.bounds)
+        ):
+            return super().verify(x)
+        problem = self._current_problem()
+        # The private problem owns immutable rows and integer indices.
+        # Only the column bounds can change in place. Check them on every
+        # call, even when an identical vector already proved the other rows.
+        vector = x.tobytes()
+        if self._proved_problem is problem and self._proved_vector == vector:
+            lower, upper = problem.bounds.T
+            return not ((x < lower - 1e-6).any() or (x > upper + 1e-6).any())
+        if not problem.verify(x):
+            return False
+        self._proved_problem = problem
+        self._proved_vector = vector
+        return True
+
+
+class CalendarReservation(DecisionReservation):
+    model_type = CalendarLinearModel

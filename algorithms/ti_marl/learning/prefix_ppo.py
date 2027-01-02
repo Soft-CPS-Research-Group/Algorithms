@@ -89,6 +89,7 @@ class PrefixPPO:
         self.prefix_cuda = False
         self.actor_fit_cuda = False
         self.critic_group_cuda = False
+        self.typed_prefixes = False
         self.critic_sequence_graphs = False
         self.pack_critic_inputs = False
         self.reuse_replay_inputs = False

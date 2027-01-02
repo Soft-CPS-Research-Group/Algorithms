@@ -22,6 +22,28 @@ class _Step(NamedTuple):
     queries: tuple
 
 
+class _Layout(NamedTuple):
+    key: tuple
+    features: torch.Tensor
+    picks: torch.Tensor
+    permutation: tuple
+
+
+class _RecordedOrder(torch.autograd.Function):
+    """Reindex only after electrical propagation, never reduce across groups."""
+
+    @staticmethod
+    def forward(ctx, rows, indices):
+        order, inverse = indices.unbind()
+        ctx.save_for_backward(inverse)
+        return rows.index_select(0, order)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (inverse,) = ctx.saved_tensors
+        return grad.index_select(0, inverse), None
+
+
 class _Site(torch.autograd.Function):
     @staticmethod
     def forward(ctx, plan, packed, route, features, groups, initial, *edges):
@@ -122,8 +144,14 @@ class _Plan:
             )
 
             def forward():
-                contexts = messages.run(x, self.route[:4]).unbind()
-                ordered = torch.stack([contexts[i] for i in order])
+                rows = messages.run(x, self.route[:4])
+                if order is None:
+                    rows = _RecordedOrder.apply(rows, self.route[5])
+                    contexts = rows.unbind()
+                    ordered = torch.stack(contexts)
+                else:
+                    contexts = rows.unbind()
+                    ordered = torch.stack([contexts[i] for i in order])
                 _, hidden = torch._VF.gru(
                     ordered.unsqueeze(0),
                     initial[None, None],
@@ -212,10 +240,12 @@ class _Plan:
 class CriticSiteGraphs:
     """Keep a bounded set of common local layouts for one critic phase."""
 
-    def __init__(self, critic, *, pack=False, fit=False):
+    def __init__(self, critic, *, pack=False, fit=False, typed=False):
         self.plans = {}
         self.pack = pack
         self.fit = fit and pack
+        self.typed = typed and self.fit
+        self.orders = {}
         self.packed_hits = 0
         self.counts = Counter()
         self.hits = 0
@@ -282,6 +312,17 @@ class CriticSiteGraphs:
             return None
         indices = {k: j for j, k in enumerate(context)}
         order = tuple(indices[k] for k in trace.order)
+        permutation = ()
+        if (
+            self.typed
+            and 1 < len(order) == len(context) == len(indices)
+            and len(set(order)) == len(order)
+        ):
+            # Only a complete bijection has a gather-only inverse. Partial
+            # orders and repeated IDs retain the original graph signature.
+            permutation = order
+            order = None
+            indices = {k: j for j, k in enumerate(trace.order)}
         extensions = tuple(indices[c.group_id] for c in trace.choices if c.stage != "inapplicable")
         key = (
             tuple((r.shape, r.stride()) for r in route),
@@ -290,7 +331,22 @@ class CriticSiteGraphs:
             extensions,
             len(picks) if self.pack else None,
         )
-        return key, features, picks
+        return _Layout(key, features, picks, permutation)
+
+    def inputs(self, route, layout):
+        if not self.pack:
+            return route
+        route = (*route, layout.picks)
+        order = layout.permutation
+        if not order:
+            return route
+        if order not in self.orders:
+            # At most six groups. Transfers happen only once per distinct
+            # permutation, outside capture and on the replay stream.
+            inverse = tuple(order.index(i) for i in range(len(order)))
+            indices = torch.tensor((order, inverse), dtype=torch.long, device="cpu", pin_memory=True)
+            self.orders[order] = indices.to(self.stream.device, non_blocking=True)
+        return (*route, self.orders[order])
 
     def packed_step(self, critic, sites, groups, routes, traces, queries):
         """Fuse parallel parameter edges only if every site uses a captured plan.
@@ -305,7 +361,7 @@ class CriticSiteGraphs:
         for site, row, route in zip(sites, groups, routes, strict=True):
             ids = tuple(g.group_id for g in row)
             layout = self._layout(critic, ids, route, traces[site])
-            if layout is None or layout[0] not in self.plans or len(set(ids)) != len(ids):
+            if layout is None or layout.key not in self.plans or len(set(ids)) != len(ids):
                 return None
             layouts.append(layout)
 
@@ -319,7 +375,7 @@ class CriticSiteGraphs:
         read = pack(memory.key, memory.query, memory.value, memory.norm)
         edges = {
             n: (joint, *((token,) * (n - 1)), head, *((read,) * n))
-            for n in {self.plans[key].n for key, _, _ in layouts}
+            for n in {self.plans[row.key].n for row in layouts}
         }
         # Two banks preserve the distinction between the initial state and
         # the repeated query. Each bank has just one backward to the matrix.
@@ -331,9 +387,7 @@ class CriticSiteGraphs:
         )
         if layout is None:
             return None
-        key, features, picks = layout
-        if self.pack:
-            route = (*route, picks)
+        key, features, picks, _ = layout
         plan = self.plans.get(key)
         if plan is None:
             if self.memory_limited or len(self.plans) >= 5:
@@ -341,6 +395,7 @@ class CriticSiteGraphs:
             self.counts[key] += 1
             if self.counts[key] < 6 or not torch.is_grad_enabled():
                 return None
+        route = self.inputs(route, layout)
         groups = torch.stack(tuple(context.values()))
         initial = queries[i] if step is None else step.initial[i]
         if plan is None:
@@ -376,5 +431,6 @@ class CriticSiteGraphs:
         if self.stream is not None:
             self.stream.wait_stream(torch.cuda.current_stream(self.stream.device))
         self.plans.clear()
+        self.orders.clear()
         self.counts.clear()
         self.stream = None

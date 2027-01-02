@@ -4,7 +4,8 @@ import re
 
 from algorithms.runtime.randomness import training_job_seed
 
-ASSEMBLY_ARMS = ("assemblycuda", "solvercuda")
+SOLVER_ARMS = ("solvercuda", "typedcuda")
+ASSEMBLY_ARMS = ("assemblycuda", *SOLVER_ARMS)
 GROUP_ARMS = ("groupcuda", *ASSEMBLY_ARMS)
 ACTOR_FIT_ARMS = ("actorfitcuda", *GROUP_ARMS)
 PREFIX_ARMS = ("prefixcuda", *ACTOR_FIT_ARMS)
@@ -84,7 +85,8 @@ def configure(model):
     model.learner.actor_fit_cuda = model._integrated_arm in ACTOR_FIT_ARMS
     model.learner.critic_group_cuda = model._integrated_arm in GROUP_ARMS
     model.actor.assemble_actions = model._integrated_arm in ASSEMBLY_ARMS
-    model.actor.direct_mode_proofs = model._integrated_arm == "solvercuda"
+    model.actor.direct_mode_proofs = model._integrated_arm in SOLVER_ARMS
+    model.actor.calendar_checks = model.learner.typed_prefixes = model._integrated_arm == "typedcuda"
     model.actor.pack_action_draws = actor_cuda
     model.learner.actor_read_graphs = actor_cuda
     model.aligned_forecast_grid = fast
@@ -120,7 +122,9 @@ def check_identity(model, arm):
         or model.learner.actor_fit_cuda != (arm in ACTOR_FIT_ARMS)
         or model.learner.critic_group_cuda != (arm in GROUP_ARMS)
         or model.actor.assemble_actions != (arm in ASSEMBLY_ARMS)
-        or model.actor.direct_mode_proofs != (arm == "solvercuda")
+        or model.actor.direct_mode_proofs != (arm in SOLVER_ARMS)
+        or model.actor.calendar_checks != (arm == "typedcuda")
+        or model.learner.typed_prefixes != (arm == "typedcuda")
         or getattr(model.compiler, "gather_readings", False) != (arm in ASSEMBLY_ARMS)
         or model.actor.pack_action_draws != actor_cuda
         or model.learner.actor_read_graphs != actor_cuda

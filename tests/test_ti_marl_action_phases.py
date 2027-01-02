@@ -14,7 +14,12 @@ from algorithms.runtime import action_audit
 from algorithms.runtime.randomness import seeded
 from algorithms.ti_marl.agent import TIMARL
 from algorithms.ti_marl.experiments import snapshot_json
-from algorithms.ti_marl.experiments.actor_reservation import ActorLinearModel, DecisionReservation
+from algorithms.ti_marl.experiments.actor_reservation import (
+    ActorLinearModel,
+    CalendarLinearModel,
+    CalendarReservation,
+    DecisionReservation,
+)
 from algorithms.ti_marl.experiments.decision_graphs import DecisionGraphs
 from algorithms.ti_marl.experiments.reservation_checks import CheckedLinearModel
 from algorithms.ti_marl.policy import joint
@@ -104,10 +109,14 @@ def action_phases(arm, sites=40, frames=8, device="cuda", pause=None, *, batch=N
         )
         stack.enter_context(patch.object(TIMARL, "predict", decision))
         stack.enter_context(patch.object(probe, "_prepare", prepare(probe._prepare)))
-        solver = {"assemblycuda": LinearModel, "solvercuda": ActorLinearModel}.get(
-            arm, CheckedLinearModel
+        solver = {
+            "assemblycuda": LinearModel,
+            "solvercuda": ActorLinearModel,
+            "typedcuda": CalendarLinearModel,
+        }.get(arm, CheckedLinearModel)
+        domain = {"solvercuda": DecisionReservation, "typedcuda": CalendarReservation}.get(
+            arm, SiteReservation
         )
-        domain = DecisionReservation if arm == "solvercuda" else SiteReservation
         for owner, method, name, clock in (
             (joint.JointActor, "_contexts", "contexts", perf_counter_ns),
             (DecisionGraphs, "prepare", "plans", perf_counter_ns),

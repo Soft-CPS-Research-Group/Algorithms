@@ -1,6 +1,7 @@
 """V5 site preparation must preserve group relations, local routing and gradients."""
 
 from dataclasses import replace
+from itertools import permutations
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -174,8 +175,11 @@ def test_compact_gather_requires_disjoint_observation_rows(tmp_path, device):
     cache.close()
 
 
-@pytest.mark.parametrize("pack,fit", [(False, False), (True, False), (True, True)])
-def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, device, pack, fit):
+@pytest.mark.parametrize(
+    "pack,fit,typed",
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+)
+def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, device, pack, fit, typed):
     if device != "cuda":
         pytest.skip("CUDA graph capture")
     compiler, first, second = _snapshots(tmp_path)
@@ -197,8 +201,16 @@ def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, devic
             )
             for frame in (first, second)
         )
+    if typed:
+        # Six recorded orders exceed the five-plan budget even before the
+        # other site. Incidence and typed observation order must not move.
+        extra = replace(first.groups_for(a)[0], group_id="third", module_id="absent-third")
+        first, second = (
+            replace(frame, action_groups=(*frame.action_groups, extra))
+            for frame in (first, second)
+        )
     steps = []
-    for i, frame in enumerate((first, second) * 7):
+    for i, frame in enumerate((first, second) * (12 if typed else 7)):
         traces = {}
         for site in frame.agent_ids:
             groups = frame.groups_for(site)
@@ -209,7 +221,10 @@ def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, devic
             if site == a:
                 # Same layout and extensions, but different skip positions,
                 # changing limits, both group orders and repeated group IDs.
-                if frame is first:
+                if typed:
+                    choices = tuple(permutations(choices))[(i // 2) % 6]
+                    order = tuple(c.group_id for c in choices)
+                elif frame is first:
                     order = order[::-1]
                 power = replace(
                     choices[0],
@@ -262,11 +277,17 @@ def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, devic
 
     cache = CriticSiteInputs(critic, compact=True)
     sequences = CriticSequenceGraphs(critic.group_type.weight.device)
-    sites = CriticSiteGraphs(critic, pack=pack, fit=fit)
+    sites = CriticSiteGraphs(critic, pack=pack, fit=fit, typed=typed)
     fitting = CriticFit(sites) if fit else None
     try:
         sequences.prepare(critic, steps)
         _assert_same_bits(evaluate(), evaluate(cache, sequences, sites, fitting))
+        if typed:
+            # Two sites and two distinct electrical layouts per site. Each
+            # captures on its sixth occurrence and replays all six orders.
+            assert len(sites.plans) == 4
+            assert len(sites.orders) == 6
+            assert fitting.hits == len(steps) - 12
         if fit:
             assert fitting.hits
             for flag in ("unresolved", "supervised"):
@@ -297,7 +318,7 @@ def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, devic
         sites.close()
         sequences.close()
         cache.close()
-    assert sites.stream is None and not sites.plans
+    assert sites.stream is None and not sites.plans and not sites.orders
 
 
 def test_site_capture_is_disabled_for_custom_memory_or_hooks(tmp_path, device):
