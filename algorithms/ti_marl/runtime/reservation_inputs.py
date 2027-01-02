@@ -202,7 +202,8 @@ def _pending_programme_bounds(upper, first, peak, values, dt):
     upper = tuple(power if i in (0, index) else remaining for i, power in enumerate(upper))
     # A consuming slot guarantees absorption only to the extent that the
     # cycle's declared energy cannot fit into the other occupied slots.
-    lower = [max(0.0, total - (sum(upper) - hi) - slack) for hi in upper]
+    total_upper = sum(upper)
+    lower = [max(0.0, total - (total_upper - hi) - slack) for hi in upper]
     lower[0] = first
     if index:
         lower[index] = max(0.0, peak - slack)
@@ -488,6 +489,14 @@ def decision_background(snapshot, agent):
     return rows.get(agent, {})
 
 
+def site_constraints(snapshot, site):
+    """Use the per-frame index when available, including for independent audits."""
+    indexed = getattr(snapshot, "constraints_for", None)
+    if indexed is not None:
+        return indexed(site)
+    return tuple(c for c in snapshot.constraints if c.owner_agent_id == site)
+
+
 def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
     by_sensor = _parts_by_sensor(snapshot, agent)
     background = decision_background(snapshot, agent)
@@ -497,18 +506,19 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
         _profiles(g, by_sensor.get(g.module_id, {}), dt, tolerance, diagnostics) for g in groups
     )
     unit_by_key = {u.key: u for u in units}
+    # Explicit envelopes override the frame. Otherwise a local live reading
+    # wins over its forecast, without copying every site's forecast dictionary.
+    local = {}
     if envelopes is None:
-        envelopes = dict(getattr(snapshot, "reservation_envelopes", {}) or {})
-        envelopes.update(
-            {
-                p.observation_id: p.values
-                for p in snapshot.parts_for(agent)
-                if p.valid and p.semantic_type == "reservation_headroom" and p.unit == "kW"
-            }
-        )
+        envelopes = getattr(snapshot, "reservation_envelopes", {}) or {}
+        local = {
+            p.observation_id: p.values
+            for p in snapshot.parts_for(agent)
+            if p.valid and p.semantic_type == "reservation_headroom" and p.unit == "kW"
+        }
     limits = []
-    for limit in snapshot.constraints:
-        if not limit.active or limit.owner_agent_id != agent:
+    for limit in site_constraints(snapshot, agent):
+        if not limit.active:
             continue
         if limit.upper_bound is None or not math.isfinite(limit.upper_bound):
             raise ReservationUnavailable(f"{limit.constraint_id}: unavailable upper bound")
@@ -524,8 +534,8 @@ def read_site_inputs(snapshot, agent, dt, tolerance, envelopes=None):
             members = tuple(unit.key for unit in units)
         coeff = dict(limit.member_group_coefficients) or dict.fromkeys(members, 1.0)
         constant = kind == "group_import_limit_kw"
-        future = tuple(envelopes.get(limit.constraint_id, ()))
-        if any(not math.isfinite(v) for v in future):
+        future = tuple(local.get(limit.constraint_id, envelopes.get(limit.constraint_id, ())))
+        if not all(map(math.isfinite, future)):
             raise ReservationUnavailable(f"{limit.constraint_id}: nonfinite capacity forecast")
         if not future and not constant:
             diagnostics.append(f"{limit.constraint_id}:future_flexible_headroom_reserved_at_zero")

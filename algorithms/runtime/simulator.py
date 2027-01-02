@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -39,6 +40,8 @@ class SimulatorAdapter:
         self.env = env
         self._forecast_causes = None
         self._day_ahead_tariff = None
+        self.profile_env_step = False
+        self.last_env_step_seconds = None
 
     def reset(self, **kwargs: Any) -> tuple[Any, Mapping[str, Any]]:
         value = self.env.reset(**kwargs)
@@ -47,7 +50,10 @@ class SimulatorAdapter:
         return self._with_decision_evidence(value), {}
 
     def step(self, actions: Any) -> SimulatorStep:
+        # Keep elapsed execution time out of the simulated interval and info.
+        started = time.perf_counter() if self.profile_env_step else None
         value = self.env.step(actions)
+        self.last_env_step_seconds = time.perf_counter() - started if started is not None else None
         if not isinstance(value, tuple) or len(value) not in (4, 5):
             raise ValueError(
                 "Simulator step must return observations, rewards, termination flags and info"

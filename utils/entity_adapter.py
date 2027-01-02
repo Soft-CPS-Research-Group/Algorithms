@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
 from gymnasium import spaces
 from loguru import logger
-import numpy as np
 
 
 class _ObservationValueLookup:
@@ -31,6 +32,8 @@ class _ObservationValueLookup:
 
 class EntityContractAdapter:
     """Convert entity observations/actions to algorithm-friendly per-building structures."""
+
+    batch_entity_transfer = False
 
     _SUPPORTED_ENCODING_PROFILES = {
         "minmax_space",
@@ -135,6 +138,7 @@ class EntityContractAdapter:
         self._cached_alias_sources: List[List[Tuple[str, int]]] = []
         self._cached_observation_sources: List[List[Tuple[Any, ...]]] = []
         self._cached_observation_source_groups: List[Dict[str, Any]] = []
+        self._transfer_plan = None
         self._warned_invalid_bounds: set[str] = set()
 
     @staticmethod
@@ -264,6 +268,25 @@ class EntityContractAdapter:
             "alias_source_indices": alias_source_indices,
         }
 
+    def _compile_transfer_plan(self):
+        """Flatten only the existing per-building routes, never the live readings."""
+        flat, slices = [], []
+        for sources, aliases in zip(
+            self._cached_observation_sources, self._cached_alias_sources, strict=True
+        ):
+            start = len(flat)
+            flat.extend(sources)
+            # Aliases refer to base features of this building. Repeat their
+            # source so they occupy exactly the same trailing positions.
+            flat.extend(sources[index] for _, index in aliases)
+            slices.append(slice(start, len(flat)))
+        plan = self._compile_observation_source_group(flat, ())
+        for group in plan["ev_groups"].values():
+            chargers, inverse = np.unique(group.pop("charger_rows"), return_inverse=True)
+            group["chargers"] = chargers.tolist()
+            group["inverse"] = inverse.reshape(-1)
+        return plan, slices
+
     @staticmethod
     def _observation_values_from_source_group(
         source_group: Mapping[str, Any],
@@ -310,6 +333,24 @@ class EntityContractAdapter:
                     if str(context_label) == "connected_ev"
                     else charger_incoming_ev
                 )
+                if "chargers" in group:
+                    # The vehicle can move between chargers without a topology
+                    # change. Resolve the current masked edge once per charger.
+                    rows = np.fromiter(
+                        (ev_row_map.get(charger, -1) for charger in group["chargers"]),
+                        dtype=np.int64,
+                        count=len(group["chargers"]),
+                    )[group["inverse"]]
+                    cols = group["cols"]
+                    valid = (
+                        (rows >= 0)
+                        & (rows < ev_table.shape[0])
+                        & (cols >= 0)
+                        & (cols < ev_table.shape[1])
+                    )
+                    readings = ev_table[rows[valid], cols[valid]]
+                    values[group["positions"][valid]] = np.where(np.isfinite(readings), readings, 0.0)
+                    continue
                 for position, charger_row, col in zip(
                     group["positions"],
                     group["charger_rows"],
@@ -442,6 +483,7 @@ class EntityContractAdapter:
         self._cached_alias_sources = []
         self._cached_observation_sources = []
         self._cached_observation_source_groups = []
+        self._transfer_plan = None
         self._entity_action_layout_cache_key = None
         self._entity_action_routes = []
 
@@ -487,9 +529,34 @@ class EntityContractAdapter:
         collect_layout = (
             len(self._cached_observation_names) != len(self._building_ids)
             or len(self._cached_observation_sources) != len(self._building_ids)
-            or len(self._cached_observation_source_groups) != len(self._building_ids)
         )
+        if self.batch_entity_transfer and not collect_layout:
+            if self._transfer_plan is None:
+                self._transfer_plan = self._compile_transfer_plan()
+                self._cached_observation_source_groups = []
+            plan, slices = self._transfer_plan
+            values = self._observation_values_from_source_group(
+                plan,
+                table_lookup=table_lookup,
+                charger_connected_ev=charger_connected_ev,
+                charger_incoming_ev=charger_incoming_ev,
+            )
+            # Each consumer retains an independent array for its site.
+            observations = [values[section].copy() for section in slices]
+            self._latest_observation_origins = self._cached_observation_origins
+            return observations, self._cached_observation_names, self._cached_observation_spaces
+        if not collect_layout and len(self._cached_observation_source_groups) != len(self._building_ids):
+            # Switching the option off restores the original per-building
+            # plans without rebuilding the topology from a later observation.
+            self._cached_observation_source_groups = [
+                self._compile_observation_source_group(sources, aliases)
+                for sources, aliases in zip(
+                    self._cached_observation_sources, self._cached_alias_sources, strict=True
+                )
+            ]
+            self._transfer_plan = None
         if collect_layout:
+            self._transfer_plan = None
             district_low = self._table_lows.get("district", np.zeros_like(district_table))
             district_high = self._table_highs.get("district", np.zeros_like(district_table))
             building_low = self._table_lows.get("building", np.zeros_like(building_table))
@@ -771,7 +838,10 @@ class EntityContractAdapter:
                     self._cached_alias_sources.append(alias_sources)
                 if len(self._cached_observation_sources) < len(self._building_ids):
                     self._cached_observation_sources.append(feature_sources)
-                if len(self._cached_observation_source_groups) < len(self._building_ids):
+                if (
+                    not self.batch_entity_transfer
+                    and len(self._cached_observation_source_groups) < len(self._building_ids)
+                ):
                     self._cached_observation_source_groups.append(
                         self._compile_observation_source_group(
                             feature_sources,
@@ -794,6 +864,9 @@ class EntityContractAdapter:
         observations, observation_names, observation_spaces = self.to_agent_observations(
             observation_payload
         )
+        packed = self.normalize_batch(observations, observation_spaces)
+        if packed is not None:
+            return packed, observation_names, observation_spaces
         encoded_observations = [
             self.normalize_observation(
                 agent_index=agent_index,
@@ -812,6 +885,52 @@ class EntityContractAdapter:
             for agent_index, observation in enumerate(observations)
         ]
         return encoded_observations, observation_names, observation_spaces
+
+    def normalize_batch(
+        self, observations: Sequence[np.ndarray], observation_spaces: Sequence[spaces.Box]
+    ) -> Optional[List[np.ndarray]]:
+        """Normalize independent, possibly unequal entity rows in one NumPy pass.
+
+        Leave specialised encoders, unusual shapes and invalid-bound warnings
+        to the row implementation. Never retain a view of a simulator buffer.
+        """
+        if (
+            len(observations) < 2
+            or len(observations) != len(observation_spaces)
+            or (self.normalization_enabled and self.encoding_profile != "minmax_space")
+            or any(
+                type(row) is not np.ndarray or row.ndim != 1 or row.dtype.kind != "f"
+                for row in observations
+            )
+        ):
+            return None
+        values = np.concatenate(observations, dtype=np.float64)
+        if self.normalization_enabled:
+            if any(
+                not isinstance(space, spaces.Box)
+                or row.shape != space.low.shape
+                or row.shape != space.high.shape
+                for row, space in zip(observations, observation_spaces, strict=True)
+            ):
+                return None
+            low = np.concatenate([space.low for space in observation_spaces], dtype=np.float64)
+            high = np.concatenate([space.high for space in observation_spaces], dtype=np.float64)
+            with np.errstate(over="ignore", invalid="ignore"):
+                width = high - low
+            if not np.all(np.isfinite(width) & (width > 0.0)):
+                return None
+            values -= low
+            values /= width
+            if self.clip:
+                np.clip(values, 0.0, 1.0, out=values)
+        np.nan_to_num(values, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        rows = []
+        start = 0
+        for row in observations:
+            end = start + len(row)
+            rows.append(values[start:end].copy())
+            start = end
+        return rows
 
     def normalize_observation(
         self,
@@ -3063,12 +3182,20 @@ class EntityContractAdapter:
             if building_index >= len(self._entity_action_routes):
                 continue
 
-            action_values = np.asarray(building_actions, dtype=np.float64).reshape(-1)
-            if action_values.size > 0:
-                action_values = np.nan_to_num(action_values, nan=0.0, posinf=0.0, neginf=0.0)
+            if (
+                self.batch_entity_transfer
+                and type(building_actions) is list
+                and all(type(v) is float and math.isfinite(v) for v in building_actions)
+            ):
+                # The wrapper already produced finite Python floats after clipping.
+                action_values = building_actions
+            else:
+                action_values = np.asarray(building_actions, dtype=np.float64).reshape(-1)
+                if action_values.size > 0:
+                    action_values = np.nan_to_num(action_values, nan=0.0, posinf=0.0, neginf=0.0)
 
             for position, table_name, row, col in self._entity_action_routes[building_index]:
-                value = float(action_values[position]) if position < action_values.shape[0] else 0.0
+                value = float(action_values[position]) if position < len(action_values) else 0.0
                 if table_name == "building":
                     building_table[row, col] = value
                 elif table_name == "charger":

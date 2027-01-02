@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from functools import lru_cache
 import hashlib
 import re
+from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Dict, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -22,7 +22,6 @@ from algorithms.ti_marl.contracts.models import (
     LocalActionBundle,
     ObservationPart,
 )
-
 
 HEALTH_INDEX = {state: index for index, state in enumerate(HealthState)}
 
@@ -201,6 +200,7 @@ class TypedSnapshotEncoder(nn.Module):
         self.pool_query = nn.Parameter(torch.zeros(d_model))
         nn.init.normal_(self.pool_query, std=0.02)
         self.pool_projection = nn.Sequential(nn.Linear(d_model, d_model), nn.Tanh())
+        self.batch_scalar_features = False
         self._replay_preparation_cache_enabled = False
         self._replay_preparation_cache: dict[
             tuple[tuple[int, str], ...], _PreparedSnapshotRequests
@@ -256,6 +256,16 @@ class TypedSnapshotEncoder(nn.Module):
                 torch.empty((0, self.d_model), dtype=torch.float32, device=device),
             )
 
+        replay = getattr(self, "_rollout_graphs", None)
+        if replay is not None:
+            encoded = replay.encode(self, prepared)
+            if encoded is not None:
+                return encoded[0], prepared.parts_by_request, encoded[1]
+        local, tokens = self._encode_prepared_batch(prepared, device)
+        return local, prepared.parts_by_request, tokens
+
+    def _encode_prepared_batch(self, prepared, device):
+        request_count = prepared.request_count
         encoded_batch = self._encode_prepared_observations(prepared, device)
         observation_channels = prepared.tensor(
             "observation_channels",
@@ -367,10 +377,13 @@ class TypedSnapshotEncoder(nn.Module):
         active = torch.zeros(
             request_count, dtype=torch.bool, device=device
         )
-        active[sensor_requests] = True
+        # Avoid materializing a Python scalar on CUDA during graph capture.
+        if getattr(self, "_rollout_graphs", None) is not None:
+            active.index_fill_(0, sensor_requests, True)
+        else:
+            active[sensor_requests] = True
         return (
             torch.where(active.unsqueeze(-1), encoded, torch.zeros_like(encoded)),
-            prepared.parts_by_request,
             encoded_batch,
         )
 
@@ -389,7 +402,13 @@ class TypedSnapshotEncoder(nn.Module):
             for snapshot, agent_id in requests
         )
         all_parts = tuple(part for parts in parts_by_request for part in parts)
-        if all_parts:
+        if all_parts and self.batch_scalar_features:
+            from algorithms.ti_marl.experiments.scalar_features import scalar_feature_batch
+
+            feature_batch = scalar_feature_batch(
+                all_parts, self.observation_encoder[0].in_features, self._feature_array
+            )
+        elif all_parts:
             feature_batch = np.stack(
                 [self._feature_array(part) for part in all_parts]
             ).astype(np.float32, copy=False)
@@ -1196,6 +1215,15 @@ class TypedActor(nn.Module):
         ] | None = None,
     ) -> Tensor:
         """Build action-conditioned contexts without using concrete asset IDs."""
+
+        if getattr(self, "action_cuda", False) and preencoded_parts is not None:
+            from algorithms.ti_marl.experiments.actor_routes import actor_group_inputs
+
+            prepared = actor_group_inputs(
+                self, requests, groups_by_request, local_latents, preencoded_parts
+            )
+            if prepared is not None:
+                return prepared.contexts(self, local_latents, preencoded_parts[1])
 
         flat_groups = [group for groups in groups_by_request for group in groups]
         if not flat_groups:

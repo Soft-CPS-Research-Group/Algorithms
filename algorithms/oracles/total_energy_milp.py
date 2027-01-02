@@ -417,6 +417,25 @@ class ElectricalService:
         selected = self.default_split.upper()
         return {phase: 1.0 if phase == selected else 0.0 for phase in _PHASES}
 
+    def _bounded_phases(self):
+        """Compile the phase limits and shares once per service, in row order."""
+        phases = [
+            phase for phase in _PHASES
+            if self.phase_import_kw[phase] is not None or self.phase_export_kw[phase] is not None
+        ]
+        if not phases:
+            return ()
+        # None is the site's default split, including native programme starts.
+        splits = {key: self.fractions(key) for key in (None, *_PHASES, "all_phases")}
+        return tuple(
+            (
+                self.phase_import_kw[phase],
+                self.phase_export_kw[phase],
+                {key: split[phase] for key, split in splits.items()},
+            )
+            for phase in phases
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "building_id": self.building_id,
@@ -930,11 +949,10 @@ def _solve(
 
     # Per-building/time signed control-energy coefficients.  These are reused
     # by settlement and physical service constraints.
-    controls: dict[tuple[int, int], list[tuple[int, float, Optional[str]]]] = {
-        (building, time_step): []
-        for building in range(len(problem.building_ids))
-        for time_step in range(horizon)
-    }
+    # Every site/interval pair is visited, including intervals with no assets.
+    controls: list[list[list[tuple[int, float, Optional[str]]]]] = [
+        [[] for _ in range(horizon)] for _ in problem.building_ids
+    ]
 
     # Extra command energy required to cross an EV charger's deadband when
     # battery capacity or taper clips the delivered power. Never bill this energy.
@@ -1027,7 +1045,7 @@ def _solve(
                 -np.inf,
                 discharge_limit,
             )
-            controls[(building, time_step)].extend(
+            controls[building][time_step].extend(
                 [
                     (variables.charge[time_step], 1.0, asset.phase_connection),
                     (variables.discharge[time_step], -1.0, asset.phase_connection),
@@ -1212,7 +1230,7 @@ def _solve(
                 -np.inf,
                 1.0,
             )
-            controls[(building, time_step)].extend(
+            controls[building][time_step].extend(
                 [
                     (variables.charge[offset], 1.0, session.phase_connection),
                     (variables.discharge[offset], -1.0, session.phase_connection),
@@ -1261,7 +1279,7 @@ def _solve(
                 deferrable_occupancy.setdefault(
                     (cycle.building_id, cycle.action_name, start + offset), []
                 ).append(int(variable))
-                controls[(building, start + offset)].append(
+                controls[building][start + offset].append(
                     (variable, energy, connection)
                 )
     for variables in deferrable_occupancy.values():
@@ -1282,7 +1300,7 @@ def _solve(
                 entries = [(layout.grid[building, time_step], 1.0)]
                 entries.extend(
                     (column, -coefficient)
-                    for column, coefficient, _ in controls[(building, time_step)]
+                    for column, coefficient, _ in controls[building][time_step]
                 )
                 add_row(
                     entries,
@@ -1295,7 +1313,7 @@ def _solve(
             for building in range(len(problem.building_ids)):
                 entries.extend(
                     (column, -coefficient)
-                    for column, coefficient, _ in controls[(building, time_step)]
+                    for column, coefficient, _ in controls[building][time_step]
                 )
             add_row(entries, float(np.sum(problem.base_net_load_kwh[:, time_step])), np.inf)
 
@@ -1324,11 +1342,9 @@ def _solve(
     # Physical signed service envelopes, including base load and phase split.
     for building_id, service in service_by_building.items():
         building = building_index[building_id]
-        base_fractions = service.fractions(None)
-        for time_step in range(horizon):
-            entries = [
-                (column, coefficient) for column, coefficient, _ in controls[(building, time_step)]
-            ]
+        bounded_phases = service._bounded_phases()
+        for time_step, site_controls in enumerate(controls[building]):
+            entries = [(column, coefficient) for column, coefficient, _ in site_controls]
             base = float(problem.base_net_load_kwh[building, time_step])
             reserve = problem.future_passive_error_kw * problem.timestep_hours if time_step else 0.0
             import_reserve = (problem.import_reserve_kw[time_step] * problem.timestep_hours
@@ -1351,32 +1367,31 @@ def _solve(
             extra = command_excess.get((building, time_step), ())
             add_service_envelope(entries, [(column, 1.0) for column, _ in extra], lower, upper, time_step)
 
-            for phase in _PHASES:
+            for phase_import, phase_export, shares in bounded_phases:
                 phase_entries = []
-                for column, coefficient, connection in controls[(building, time_step)]:
-                    fraction = service.fractions(connection)[phase]
+                for column, coefficient, connection in site_controls:
+                    fraction = shares[connection]
                     if fraction:
                         phase_entries.append((column, coefficient * fraction))
-                phase_base = base * base_fractions[phase]
-                phase_export = service.phase_export_kw.get(phase)
-                phase_import = service.phase_import_kw.get(phase)
+                base_fraction = shares[None]
+                phase_base = base * base_fraction
                 phase_lower = (
                     -np.inf
                     if phase_export is None
-                    else -phase_export * problem.timestep_hours - phase_base + export_reserve * base_fractions[phase]
+                    else -phase_export * problem.timestep_hours - phase_base + export_reserve * base_fraction
                 )
                 phase_upper = (
                     np.inf
                     if phase_import is None
-                    else phase_import * problem.timestep_hours - phase_base - import_reserve * base_fractions[phase]
+                    else phase_import * problem.timestep_hours - phase_base - import_reserve * base_fraction
                 )
                 phase_excess = [
                     (column, share) for column, connection in extra
-                    if (share := service.fractions(connection)[phase]) > 0
+                    if (share := shares[connection]) > 0
                 ]
                 add_service_envelope(
                     phase_entries, phase_excess, phase_lower, phase_upper, time_step,
-                    base_fractions[phase],
+                    base_fraction,
                 )
 
     matrix = coo_array(
@@ -1638,10 +1653,11 @@ def _solve(
         for building_id, variables in ev_shortfall_variables_by_building.items()
     }
     building_net = np.asarray(problem.base_net_load_kwh, dtype=np.float64).copy()
-    for (building, time_step), entries in controls.items():
-        building_net[building, time_step] += sum(
-            solution[column] * coefficient for column, coefficient, _ in entries
-        )
+    for building, site_controls in enumerate(controls):
+        for time_step, entries in enumerate(site_controls):
+            building_net[building, time_step] += sum(
+                solution[column] * coefficient for column, coefficient, _ in entries
+            )
 
     settled = building_net if problem.settlement == "individual" else building_net.sum(axis=0, keepdims=True)
     grid = np.maximum(0.0, settled)

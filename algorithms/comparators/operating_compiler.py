@@ -1,7 +1,10 @@
 """Chapter 7 operating boundary for mixed-action and typed policies."""
 
 import math
+from collections import defaultdict
 from dataclasses import replace
+from itertools import groupby
+from operator import attrgetter
 
 from algorithms.comparators.observed_view import (
     ARRIVAL_NOTICE_FIELDS,
@@ -11,8 +14,16 @@ from algorithms.comparators.observed_view import (
     resolve_service_contract,
 )
 from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
+from algorithms.ti_marl.contracts.enums import EventDomain
 from algorithms.ti_marl.contracts.models import LocalConstraint
 from algorithms.ti_marl.runtime.reservation_inputs import physical_reading
+
+
+def _by_owner(items):
+    sites = defaultdict(list)
+    for item in items:
+        sites[item.owner_agent_id].append(item)
+    return sites
 
 
 class ComparatorCompiler(TypedInterfaceCompiler):
@@ -23,6 +34,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
     observed_view = "chapter7_v5"
     native_policy_price_only = False
     episode_start_time_step = 0
+    update_reading = staticmethod(replace)
 
     def _constraint_declaration(self, agent_id):
         return self._operating_declarations[agent_id]
@@ -50,7 +62,21 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             self._operating_declarations[site] = declaration
             self._rating_sources[site] = sources
 
-    def _observation_parts(self, frame, samples, *args):
+    def _sample_validation(self, definition, sample):
+        # A vehicle connection can invalidate the layout. Validate scalar
+        # telemetry without a NumPy reduction for every field on that step.
+        if (
+            sample is not None
+            and sample.shape == (1,)
+            and len(sample.value) == 1
+            and not definition.dimensions
+            and sample.unit == definition.unit
+            and math.isfinite(float(sample.value[0]))
+        ):
+            return ()
+        return super()._sample_validation(definition, sample)
+
+    def _operating_inputs(self, frame, samples, *args):
         parts, paths = super()._observation_parts(frame, samples, *args)
         active_actuators = {(site, act.actuator_id) for site, act, _ in self._action_plan}
         active_sensors = set(active_actuators)
@@ -62,12 +88,12 @@ class ComparatorCompiler(TypedInterfaceCompiler):
                 active_sensors.add((sample.agent_id, sample.sensor_id))
         # A mounted PV panel remains present if its entire telemetry table is
         # unavailable. Its unknown production must still enter the export bound.
+        panels_by_site = defaultdict(list)
+        for entity in frame.entities:
+            if entity.entity_type == "pv":
+                panels_by_site[entity.owner_agent_id].append(entity.entity_id)
         for site in frame.active_agent_ids:
-            panels = sorted(
-                entity.entity_id
-                for entity in frame.entities
-                if entity.entity_type == "pv" and entity.owner_agent_id == site
-            )
+            panels = sorted(panels_by_site[site])
             pv_sensors = (
                 s
                 for s in self.interface_registry.for_agent(site).sensors
@@ -118,6 +144,12 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             ):
                 continue
             allowed.append(part)
+        return allowed, paths, received_notices, active_actuators, active_sensors
+
+    def _observation_parts(self, frame, samples, *args):
+        allowed, paths, received_notices, active_actuators, active_sensors = self._operating_inputs(
+            frame, samples, *args
+        )
         self._resolve_grid_contracts(frame.active_agent_ids, allowed)
         released = release_parts(
             allowed,
@@ -127,6 +159,7 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             declarations=self._operating_declarations,
             received_notices=received_notices,
             native_policy_price_only=self.native_policy_price_only,
+            update=self.update_reading,
             active_actuators=active_actuators,
             active_sensors=active_sensors,
         )
@@ -209,8 +242,62 @@ class ComparatorCompiler(TypedInterfaceCompiler):
             cache[interface.agent_id] = (interface, safety)
         return super()._default_fail_safe(group, actuator, safety, parts, health)
 
+    def _apply_safety(self, frame, groups, parts, path_health, evidence, assessments):
+        return self._safety_by_site(
+            frame, groups, _by_owner(parts), path_health, evidence, assessments
+        )
+
+    def _safety_by_site(self, frame, groups, readings, path_health, evidence, assessments):
+        # Consecutive batches preserve the original closure order even when
+        # pending equipment adds a second batch for the same owner.
+        # The outage rule is global, even for an item with an owner. Only
+        # partition ordinary owner-specific connection reports. Otherwise
+        # let the reference checks inspect the complete sequence in order.
+        local_evidence = defaultdict(list)
+        for item in evidence:
+            if (
+                item.agent_id is None
+                or item.fault_mode
+                or item.event_domain != EventDomain.ASSET_CONNECTION
+            ):
+                local_evidence = None
+                break
+            local_evidence[item.agent_id].append(item)
+
+        checked, log = [], []
+        for site, batch in groupby(groups, attrgetter("owner_agent_id")):
+            local, events = super()._apply_safety(
+                frame,
+                tuple(batch),
+                readings[site],
+                path_health,
+                evidence if local_evidence is None else local_evidence[site],
+                assessments,
+            )
+            checked.extend(local)
+            log.extend(events)
+        return tuple(checked), tuple(log)
+
+    def _base_limits(self, frame, samples, groups, parts):
+        if len(frame.active_agent_ids) <= 1:
+            return super()._constraints(frame, samples, groups, parts)
+        readings, actuators = _by_owner(parts), _by_owner(groups)
+        limits = []
+        for site in frame.active_agent_ids:
+            limits.extend(
+                super()._constraints(
+                    replace(frame, active_agent_ids=(site,)),
+                    samples,
+                    actuators[site],
+                    readings[site],
+                )
+            )
+        return tuple(limits)
+
     def _constraints(self, frame, samples, groups, parts):
-        limits = super()._constraints(frame, samples, groups, parts)
+        # Keep all ordinary limits before appending missing commissioned
+        # phases. Interleaving the two changes the order of solver rows.
+        limits = self._base_limits(frame, samples, groups, parts)
         meters = {
             (p.owner_agent_id, p.observation_id): p
             for p in parts
@@ -256,22 +343,26 @@ class ComparatorCompiler(TypedInterfaceCompiler):
         # The generic compiler emits only phases with valid headroom. Keep a
         # commissioned limit in the reservation even if its meter went missing.
         for site in frame.active_agent_ids:
-            spec = self.interface_registry.for_agent(site)
-            weights = self._group_phase_weights(
-                parts, site, groups, spec.constraints.get("background_phase_weights")
-            )
+            weights = None
             for direction, prefix in (("import", "charging"), ("export", "export")):
                 ratings = (
                     self._constraint_declaration(site).get("phase_" + direction, {}).get("max", {})
                 )
                 for phase, rating in ratings.items():
                     key = f"{site}:{prefix}_phase_{phase}_headroom_kw"
+                    if key in existing:
+                        continue
+                    if weights is None:
+                        spec = self.interface_registry.for_agent(site)
+                        weights = self._group_phase_weights(
+                            parts, site, groups, spec.constraints.get("background_phase_weights")
+                        )
                     members = tuple(
                         (group, shares[phase])
                         for group, shares in weights.items()
                         if shares.get(phase, 0) > 0
                     )
-                    if key not in existing and members:
+                    if members:
                         output.append(
                             LocalConstraint(
                                 key,
@@ -293,21 +384,20 @@ class ComparatorCompiler(TypedInterfaceCompiler):
         filtered = announced_runtime_status(meta.get("runtime_status") or {})
         return super().compile({**payload, "meta": {**meta, "runtime_status": filtered}})
 
+    def _entities(self, items):
+        # Expose only physical inventory. Removing EV rows before the
+        # per-type numbering cannot change the row of any other type.
+        return tuple(
+            replace(e, feature_names=(), values=())
+            for e in super()._entities(item for item in items if item.entity_type != "ev")
+        )
+
+    def _modules(self, items):
+        return super()._modules(item for item in items if item.entity_type != "ev")
+
     def compile_frame(self, frame):
         snapshot = super().compile_frame(frame)
-        # Preserve the physical equipment inventory. Direct EV rows and the raw
-        # simulator tables must never be available to a central critic.
-        entities = tuple(
-            replace(e, feature_names=(), values=())
-            for e in snapshot.entities
-            if e.entity_type != "ev"
-        )
-        return replace(
-            snapshot,
-            entities=entities,
-            electrical_declarations=self._operating_declarations,
-            modules=tuple(m for m in snapshot.modules if m.module_type != "ev"),
-        )
+        return replace(snapshot, electrical_declarations=self._operating_declarations)
 
 
 class TariffOnlyComparatorCompiler(ComparatorCompiler):

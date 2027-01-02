@@ -571,6 +571,17 @@ class SiteMPC(MILPPolicy):
             ):
                 raise ValueError("LocalMPC requires forecasts on the 15-minute grid")
             values = [] if current is None else [current]
+            # A regular delivery is a contiguous slice on the same UTC grid.
+            # Keep the per-interval path for holes and source-specific EV arrivals.
+            if not (channel == "expected_arrivals_kw" and isinstance(forecast, JoinedForecast)):
+                first = now + len(values) - int(forecast["valid_from_seconds"] // 900)
+                stop = first + end - now - len(values)
+                samples = forecast.get(channel, ())
+                if 0 <= first < stop <= len(samples):
+                    window = np.asarray(samples[first:stop], dtype=float)
+                    if np.isfinite(window).all() and not (window == live.missing).any():
+                        values.extend((window * scale).tolist())
+                        return values
             for t in range(now + len(values), end):
                 source = forecast
                 if channel == "expected_arrivals_kw" and isinstance(forecast, JoinedForecast):
@@ -671,14 +682,16 @@ class SiteMPC(MILPPolicy):
                 def meter(field: str) -> float:
                     return self._value(observations, self.site, "charger", identifier, field)
 
-                data = pd.DataFrame(
-                    {
-                        "electric_vehicle_charger_state": np.zeros(size, dtype=int),
-                        "electric_vehicle_id": [""] * size,
-                        "electric_vehicle_current_soc": np.full(size, np.nan),
-                        "electric_vehicle_required_soc_departure": np.full(size, np.nan),
-                    }
-                )
+                states = np.zeros(size, dtype=int)
+                ids = [""] * size
+                soc = np.full(size, np.nan)
+                targets = np.full(size, np.nan)
+                columns = {
+                    "electric_vehicle_charger_state": states,
+                    "electric_vehicle_id": ids,
+                    "electric_vehicle_current_soc": soc,
+                    "electric_vehicle_required_soc_departure": targets,
+                }
                 connected = meter("connected_state") > 0.5
                 if connected != (f"{self.site}/{identifier}" in live.connections):
                     raise SiteUnavailable(f"inconsistent connection for {identifier}")
@@ -694,20 +707,19 @@ class SiteMPC(MILPPolicy):
                     if until < 0:
                         # A connected vehicle can have a departure outside the visible
                         # schedule. Keep this port idle and optimise the other assets.
-                        return data
+                        return pd.DataFrame(columns)
                     remaining_steps = int(math.ceil(until))
-                    final = min(size - 1, remaining_steps - 1)
-                    final = max(0, final)
-                    data.loc[:final, "electric_vehicle_charger_state"] = 1
-                    data.loc[:final, "electric_vehicle_id"] = current_id
-                    data.loc[:final, "electric_vehicle_current_soc"] = meter("connected_ev_soc")
+                    stop = min(size, max(1, remaining_steps))
+                    states[:stop] = 1
+                    ids[:stop] = [current_id] * stop
+                    soc[:stop] = meter("connected_ev_soc")
                     target = self._soc(meter("connected_ev_required_soc_departure"))
-                    data.loc[:final, "electric_vehicle_required_soc_departure"] = target
+                    targets[:stop] = target
                     active_targets[f"electric_vehicle_storage_{identifier}"] = (
                         target,
                         max(0, remaining_steps - size),
                     )
-                return data
+                return pd.DataFrame(columns)
             if name in appliance:
                 aid, declaration = appliance[name]
                 return self._request_frame(

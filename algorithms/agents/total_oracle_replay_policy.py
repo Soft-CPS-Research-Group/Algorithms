@@ -523,6 +523,10 @@ class TotalOracleReplayPolicy(BaseAgent):
             raise ValueError(
                 f"Oracle action {value} for {key!r} exceeds attached bounds [{low}, {high}]."
             )
+        # Skip NumPy dispatch for interior commands. At endpoints retain
+        # np.clip's signed-zero behaviour, including exact idle targets.
+        if low < value < high:
+            return value
         return float(np.clip(value, low, high))
 
     def predict(

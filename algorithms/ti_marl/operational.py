@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
@@ -35,6 +36,10 @@ class OperatingControl:
     def __init__(self, config):
         super().__init__(config)
         hyper = config["algorithm"]["hyperparameters"]
+        run_name = str((config.get("metadata") or {}).get("run_name", ""))
+        self._reuse_signal_snapshot = self._integrated_fast or bool(
+            re.fullmatch(r"tm312-lab-gpu-reuse-7220[34](?:-e[345])?", run_name)
+        )
         self.manager = None
         self._site_policy_prepared = False
         self._coordinator_policy_ready = False
@@ -161,7 +166,12 @@ class OperatingControl:
     def _new_forecasts(self, seconds):
         # A calibration-only controller can bind before it has an actor.
         actor = getattr(self, "actor", None)
-        return ForecastInputs(
+        inputs = ForecastInputs
+        if getattr(self, "aligned_forecast_grid", False):
+            from algorithms.ti_marl.experiments.forecast_grid import AlignedForecastInputs
+
+            inputs = AlignedForecastInputs
+        return inputs(
             seconds, metered_export_reserve=self.metered_export_reserve,
             adaptive_reservation_error=self.adaptive_reservation_error,
             frozen_calibration=not (self.adaptive_reservation_error or self.metered_export_reserve),
@@ -223,6 +233,7 @@ class OperatingControl:
         if not archive_only and "forecasts" in payload:
             windows = entity_deliveries(
                 payload, self.codec.building_names, now, self.forecasts.step_seconds,
+                aligned=getattr(self.forecasts, "aligned_entity_arrays", False) is True,
             )
         enriched = self.forecasts.snapshot(
             snapshot, records, now, error_kw=self.reservation_error, entity_windows=windows,
@@ -259,10 +270,25 @@ class OperatingControl:
             return snapshot
         peak = self.manager.peak
         day = self._market_day(snapshot.clock_seconds)
-        snapshot = replace(snapshot, measured_peak_kw=peak.peak if day == peak.day else 0.0)
-        visible = self._coordinator_snapshot(snapshot)
+        measured = peak.peak if day == peak.day else 0.0
+        # The successor already carries the next decision's signal. Always
+        # refresh visibility and call the manager, even during a held block.
+        # Require identical immutable values (including the sign of zero)
+        # and site order before retaining the snapshot and its cached hash.
+        reuse = getattr(self, "_reuse_signal_snapshot", False)
+        same_peak = reuse and snapshot.measured_peak_kw is measured
+        current = snapshot if same_peak else replace(snapshot, measured_peak_kw=measured)
+        visible = self._coordinator_snapshot(current)
         curves = self.manager.curves_for(visible, training)
-        return replace(snapshot, incentive=(), incentives_by_site=curves)
+        if same_peak and snapshot.incentive == ():
+            prior = snapshot.incentives_by_site
+            if type(prior) is dict and tuple(prior) == tuple(curves) and all(
+                prior[site] is curve and isinstance(curve, tuple)
+                for site, curve in curves.items()
+            ):
+                return snapshot
+        # Do not alias the manager's mutable per-block dictionary.
+        return replace(current, incentive=(), incentives_by_site=dict(curves) if reuse else curves)
 
     def _coordinator_snapshot(self, snapshot):
         sharing = self.forecast_sharing_sites

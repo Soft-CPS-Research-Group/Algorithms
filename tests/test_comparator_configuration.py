@@ -16,6 +16,42 @@ def recipe(name):
     return yaml.safe_load((RECIPES / f"{name}.yaml").read_text())
 
 
+@pytest.mark.parametrize("name", ["local-rbc", "community-rbc"])
+def test_rbc_electrical_default_and_full_override_survive_round_trip(name):
+    config = recipe(name)
+    assert config["tracking"].pop("action_audit_scope") == "electrical"
+    default = validate_config(config)
+    assert default.tracking.action_audit_scope == "electrical"
+    tracking = default.to_dict()["tracking"]
+    assert tracking["action_audit_scope"] == "electrical"
+    assert tracking["action_audit_step_export"] == "summary"
+    assert "action_audit_decision_timing" not in tracking
+    assert "action_audit_scope" not in config["tracking"]
+    for scope in ("full", "electrical"):
+        config["tracking"]["action_audit_scope"] = scope
+        config["tracking"]["action_audit_step_export"] = "corrections"
+        resolved = validate_config(config).to_dict()
+        assert resolved["tracking"]["action_audit_scope"] == scope
+        assert resolved["tracking"]["action_audit_step_export"] == "corrections"
+        assert validate_config(resolved).to_dict() == resolved
+    del config["tracking"]["action_audit"]
+    with pytest.raises(ValueError, match="requires action_audit"):
+        validate_config(config)
+    del config["tracking"]["action_audit_scope"]
+    disabled = validate_config(config)
+    assert disabled.tracking.action_audit is None
+    assert "action_audit_scope" not in disabled.to_dict()["tracking"]
+
+
+def test_electrical_audit_stays_exclusive_to_the_two_thesis_rbcs():
+    other = recipe("bau")
+    assert validate_config(other).tracking.action_audit_scope == "full"
+    assert "action_audit_scope" not in validate_config(other).to_dict()["tracking"]
+    other["tracking"]["action_audit_scope"] = "electrical"
+    with pytest.raises(ValueError, match="thesis RBC"):
+        validate_config(other)
+
+
 @pytest.mark.parametrize("path", sorted(RECIPES.glob("*.yaml")), ids=lambda path: path.stem)
 def test_recipe_round_trip_and_output_contract(path):
     config = validate_config(recipe(path.stem))
@@ -158,3 +194,19 @@ def test_registered_methods_have_an_inference_route():
     assert routes["LocalMPC"]["demand_and_solar"]["issued"] == "algorithms_entity_policy"
     assert routes["TotalOracleReplayPolicy"]["role"] == "historical_reference"
     assert routes["CCLevel2"]["role"] == "pipeline_signal"
+
+
+@pytest.mark.parametrize("name", ["maddpg", "matd3", "mappo"])
+def test_default_actor_cuda_preserves_recipe_identity_and_explicit_cpu(name):
+    config = recipe(name)
+    original = validate_config(config).to_dict()
+    assert "actor_cuda" not in original["pipeline"][0]["hyperparameters"]
+    params = config["pipeline"][0]["hyperparameters"]
+    assert validate_config(original).pipeline[0].hyperparameters.actor_cuda is True
+    params["actor_cuda"] = True
+    assert validate_config(config).to_dict() == original
+    params["actor_cuda"] = False
+    disabled = validate_config(config).to_dict()
+    assert disabled["pipeline"][0]["hyperparameters"]["actor_cuda"] is False
+    assert validate_config(disabled).pipeline[0].hyperparameters.actor_cuda is False
+    assert validate_config(disabled).to_dict() == disabled

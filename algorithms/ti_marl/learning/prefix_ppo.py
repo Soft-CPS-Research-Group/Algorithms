@@ -33,11 +33,19 @@ class PrefixStep:
     traces: Mapping
     community_reward: float
     local_adjustments: Mapping[str, float]
-    next_values: Mapping[str, float]
+    next_values: Mapping[str, float] | None
     terminated: bool
     truncated: bool
     seconds: float
     next_community_value: float | None = None
+
+    @property
+    def fits_community(self):
+        # A skipped next-state forward (None) does not remove this step's
+        # community objective. Keep the original marker for existing rollouts.
+        if self.next_values is None:
+            return bool(self.local_adjustments)
+        return self.next_community_value is not None
 
 
 def return_targets(steps, gamma_per_hour, timebase_seconds, *, include_community=False):
@@ -50,6 +58,8 @@ def return_targets(steps, gamma_per_hour, timebase_seconds, *, include_community
         step = steps[index]
         if index == len(steps) - 1 or step.terminated or step.truncated:
             bootstrap = {} if step.terminated else step.next_values
+            if bootstrap is None:
+                raise RuntimeError("Missing bootstrap at a nonterminal rollout boundary")
             if not step.terminated and step.next_community_value is not None:
                 community_tail = step.next_community_value
             else:
@@ -71,6 +81,21 @@ class PrefixPPO:
         self.actor = actor
         self.critic = critic
         self.variant = actor.variant
+        self.pack_actor_inputs = False
+        self.actor_read_graphs = False
+        self.rollout_cuda = False
+        self.action_cuda = False
+        self.critic_cuda = False
+        self.prefix_cuda = False
+        self.actor_fit_cuda = False
+        self.critic_group_cuda = False
+        self.typed_prefixes = False
+        self.critic_sequence_graphs = False
+        self.pack_critic_inputs = False
+        self.reuse_replay_inputs = False
+        self.vector_actor_loss = False
+        self.defer_reports = False
+        self._actor_inputs = None
         self.gamma_reference = float(hyper.get("gamma", 0.99))
         self.timebase = float(hyper.get("discount_timebase_seconds") or 3600.0)
         self.ppo_epochs = int(hyper.get("ppo_epochs", 4))
@@ -98,10 +123,27 @@ class PrefixPPO:
     def ready(self):
         return len(self.rollout) >= self.rollout_steps
 
+    def needs_bootstrap(self, *, terminated, truncated, update_step):
+        """Called before appending. A truncation bootstraps even on a partial rollout."""
+        if not update_step:
+            raise ValueError("Boundary bootstrap requires updates scheduled every step")
+        return not terminated and (truncated or len(self.rollout) + 1 >= self.rollout_steps)
+
     def _minibatches(self, size):
         return torch.randperm(size).split(self.minibatch_steps)
 
     def update(self, *, progress_callback=None):
+        timer = getattr(self, "phase_timer", None)
+        if timer is None or not len(self.rollout):
+            return self._update(progress_callback=progress_callback)
+        count, marks = len(self.rollout), timer.start()
+        metrics = self._update(progress_callback=progress_callback, timer=timer, marks=marks)
+        timer.finish(count, marks)
+        return metrics
+
+    def _update(self, *, progress_callback=None, timer=None, marks=None):
+        if self.action_cuda:
+            self.actor.release_decision_graphs()
         steps = self.rollout.steps
         if not steps:
             return {}
@@ -116,7 +158,7 @@ class PrefixPPO:
             else self.scale_floor
         )
         if not any(
-            step.next_community_value is not None
+            step.fits_community
             or any(trace.has_policy_decision for trace in step.traces.values())
             for step in steps
         ):
@@ -127,40 +169,80 @@ class PrefixPPO:
         if not (self.actor.fixed_allocation_modes is not None or self.actor.charger_only):
             self.actor.encoder.begin_replay_preparation_cache()
             self.critic.encoder.begin_replay_preparation_cache()
+        use_graphs = self.critic_sequence_graphs and reference.is_cuda
+        actor_graphs = None
+        session = None
         try:
+            if timer is not None:
+                marks["critic"] = timer.now()
+            if self.rollout_cuda:
+                from algorithms.ti_marl.experiments.rollout_session import RolloutSession
+
+                session = RolloutSession(self, marks)
+                session.begin()
+            if use_graphs:
+                from algorithms.ti_marl.experiments.prefix_sequences import CriticSequenceGraphs
+
+                graphs = self.critic._sequence_graphs = CriticSequenceGraphs(reference.device)
+                if self.pack_critic_inputs:
+                    graphs.prepare(self.critic, steps)
             for _ in range(self.ppo_epochs):
                 value_loss = 0.0
                 for batch in self._minibatches(len(steps)):
                     self.critic_optimizer.zero_grad(set_to_none=True)
                     has_loss = False
+                    reports = [] if self.defer_reports and reference.is_cuda else None
                     for index in batch.tolist():
                         step, target = steps[index], targets[index]
-                        if step.next_community_value is None:
-                            values = self.critic.prefix_values(step.snapshot, step.traces)
+                        fit = None
+                        if session is not None and session.fitting is not None:
+                            fit = session.fitting.begin(step, target, len(batch))
+                        options = {} if fit is None else {"_fit":fit}
+                        if not step.fits_community:
+                            values = self.critic.prefix_values(step.snapshot, step.traces, **options)
                             base_loss = None
                         else:
                             values, base = self.critic.prefix_values(
-                                step.snapshot, step.traces, include_community=True
+                                step.snapshot, step.traces, include_community=True, **options
                             )
                             base_loss = (base - community_targets[index]).square()
-                        terms = [
-                            (value - target[site]).square().mean()
-                            for site, value in values.items()
-                            if step.traces[site].has_policy_decision
-                        ]
-                        if base_loss is not None and step.snapshot.agent_ids:
-                            terms.append(base_loss)
-                        if terms:
-                            loss = torch.stack(terms).sum()
-                            (loss / len(batch)).backward()
-                            value_loss += float(loss.detach()) / len(steps)
+                        loss = None
+                        if fit is not None and fit.ready:
+                            loss = fit.backward(base_loss)
+                        elif session is not None and session.losses is not None:
+                            loss = session.losses.loss(values, step.traces, target, base_loss)
+                        if loss is None:
+                            terms = [
+                                (value - target[site]).square().mean()
+                                for site, value in values.items()
+                                if step.traces[site].has_policy_decision
+                            ]
+                            if base_loss is not None and step.snapshot.agent_ids:
+                                terms.append(base_loss)
+                            if terms:
+                                loss = torch.stack(terms).sum()
+                        if loss is not None:
+                            if fit is None or not fit.ready:
+                                (loss / len(batch)).backward()
+                            if reports is None:
+                                value_loss += float(loss.detach()) / len(steps)
+                            else:
+                                reports.append(loss.detach())
                             has_loss = True
+                        elif session is not None and session.graphs is not None:
+                            session.graphs.discard_unused()
                     if has_loss:
+                        if reports:
+                            # Preserve scalar Python addition and division order.
+                            for scalar in torch.stack(reports).tolist():
+                                value_loss += scalar / len(steps)
                         torch.nn.utils.clip_grad_norm_(
                             self.critic.parameters(), self.max_grad_norm, error_if_nonfinite=True
                         )
                         self.critic_optimizer.step()
 
+            if timer is not None:
+                marks["credit"] = timer.now()
             with torch.no_grad():
                 fixed = []
                 for step, target in zip(steps, targets):
@@ -171,6 +253,26 @@ class PrefixPPO:
                             for site, v in values.items()
                         }
                     )
+            if use_graphs:
+                if timer is not None:
+                    marks["graphs"] = len(graphs.plans)
+                self._release_critic_graphs()
+            if session is not None:
+                session.actor_phase()
+            if timer is not None:
+                marks["actor"] = timer.now()
+            if self.reuse_replay_inputs:
+                from algorithms.ti_marl.experiments.input_buffer import transfer_replay_inputs
+
+                transfer_replay_inputs(self.critic, self.actor)
+            if self.pack_actor_inputs:
+                from algorithms.ti_marl.experiments.actor_inputs import ActorInputCache
+
+                self._actor_inputs = ActorInputCache.for_actor(self.actor)
+                if self.actor_read_graphs and reference.is_cuda and self._actor_inputs is not None:
+                    from algorithms.ti_marl.experiments.actor_graph import ActorReadGraphs
+
+                    actor_graphs = self.actor._read_graphs = ActorReadGraphs(self.actor)
             policy_loss, sampled, conditional_kl = 0.0, 0, 0.0
             incentivised_updates = 0
             stopped = False
@@ -211,18 +313,53 @@ class PrefixPPO:
             self.rollout.clear()
             return metrics
         finally:
+            self._actor_inputs = None
             self.actor.encoder.end_replay_preparation_cache()
             self.critic.encoder.end_replay_preparation_cache()
+            try:
+                if actor_graphs is not None:
+                    self.actor._read_graphs = None
+                    if timer is not None:
+                        marks["actor_graphs"] = len(actor_graphs.plans)
+                        if actor_graphs.density is not None:
+                            marks["density_graphs"] = len(actor_graphs.density.plans)
+                    actor_graphs.close()
+                if use_graphs:
+                    self._release_critic_graphs()
+            finally:
+                if session is not None:
+                    session.close()
+
+    def _release_critic_graphs(self):
+        graphs = self.critic._sequence_graphs
+        if graphs is not None:
+            self.critic._sequence_graphs = None
+            graphs.close()
 
     def _actor_minibatch(self, steps, fixed, batch):
+        if self.vector_actor_loss:
+            from algorithms.ti_marl.experiments.actor_loss import vector_terms
+
         policy_loss, sampled, kl = 0.0, 0, 0.0
+        reports = []
         incentivised = False
         for index in batch.tolist():
             step, credits = steps[index], fixed[index]
             terms, divergences = [], []
             curves = getattr(step.snapshot, "incentives_by_site", {})
-            for site, choices in self.actor.replay(step.snapshot, step.traces, include_kl=True).items():
+            prepared = self._actor_inputs.get(step) if self._actor_inputs is not None else None
+            if prepared is None:
+                replay = self.actor.replay(step.snapshot, step.traces, include_kl=True)
+            else:
+                replay = self.actor.replay(step.snapshot, step.traces, include_kl=True, prepared=prepared)
+            packed = None
+            if self.vector_actor_loss:
+                packed = vector_terms(replay, step.traces, credits, self.clip_eps, self.entropy_coeff)
+            for site, choices in replay.items():
                 incentivised |= bool(choices) and any(curves.get(site, ()))
+                if packed is not None:
+                    divergences.extend(row[3] for row in choices)
+                    continue
                 for k, log_prob, entropy, divergence in choices:
                     old = step.traces[site].choices[k].old_log_prob
                     log_ratio = log_prob - old
@@ -234,12 +371,25 @@ class PrefixPPO:
                         - self.entropy_coeff * entropy
                     )
                     divergences.append(divergence)
-            if terms:
-                loss = torch.stack(terms).sum()
+            del replay, prepared
+            if divergences:
+                loss = (torch.stack(terms) if packed is None else packed).sum()
                 (loss / len(batch)).backward()
-                policy_loss += float(loss.detach())
-                sampled += len(terms)
-                kl += float(torch.stack(divergences).sum())
+                sampled += len(divergences)
+                if self.defer_reports and loss.is_cuda:
+                    reports.extend((loss.detach(), torch.stack(divergences).sum().detach()))
+                else:
+                    policy_loss += float(loss.detach())
+                    kl += float(torch.stack(divergences).sum())
+            elif self.rollout_cuda:
+                graphs = getattr(self.actor.encoder, "_rollout_graphs", None)
+                if graphs is not None:
+                    graphs.discard_unused()
+        if reports:
+            # Keep both the KL stopping boundary and the original two running sums.
+            for scalar, divergence in torch.stack(reports).view(-1, 2).tolist():
+                policy_loss += scalar
+                kl += divergence
         return policy_loss, sampled, kl / sampled if sampled else 0.0, incentivised
 
     def state_dict(self):

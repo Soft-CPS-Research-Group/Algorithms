@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from time import perf_counter
 
+from algorithms.configuration.common import default_action_audit_scope
 from algorithms.runtime.atomic import atomic_json
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
 from algorithms.ti_marl.runtime.reservation_solver import (
@@ -375,10 +376,46 @@ def _action_change(building, groups, first, second, hours):
     )
 
 
+def _decision_timing(durations_ns, intervals):
+    import numpy as np
+
+    if not durations_ns or len(durations_ns) != intervals or min(durations_ns) < 0:
+        raise ValueError("Expected one nonnegative decision duration per audited interval")
+    deadline_ns = 10_000_000_000
+    late = sum(duration > deadline_ns for duration in durations_ns)
+    median, p95, p99 = np.percentile(durations_ns, [50, 95, 99], method="linear")
+    return {
+        "boundary": "predict_entry_to_environment_commands_ready",
+        "clock": "perf_counter_ns",
+        "decisions": intervals,
+        "deadline_seconds": 10,
+        "late_decisions": late,
+        "on_time_fraction": (intervals - late) / intervals,
+        "median_ms": float(median) / 1e6,
+        "p95_ms": float(p95) / 1e6,
+        "p99_ms": float(p99) / 1e6,
+        "max_ms": max(durations_ns) / 1e6,
+    }
+
+
+def _process_peak_rss_bytes():
+    """Peak resident memory of the evaluation process through audit finalization."""
+    import sys
+
+    if sys.platform != "linux":
+        return None
+    import resource
+
+    peak_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak_kib * 1024 if peak_kib > 0 else None
+
+
 class RequestedActionAudit:
     def __init__(self, controller, view, episode, deterministic, *, folder=None):
         self.view = view
         self.view.on_episode_start(episode=episode, training=not deterministic)
+        can_share = getattr(view, "can_share", None)
+        self.shared_observation = deterministic and can_share is not None and can_share(controller)
         self.episode = episode
         self.layout = None
         self.periods = defaultdict(Counter)
@@ -403,15 +440,32 @@ class RequestedActionAudit:
         )
         self.folder.mkdir(parents=True, exist_ok=True)
         self.path = self.folder / f"{stream}-{episode}.jsonl"
-        self.step_export = controller.config.get("tracking", {}).get(
-            "action_audit_step_export", "full"
+        self.decision_ns = (
+            defaultdict(list)
+            if deterministic
+            and controller.config.get("tracking", {}).get("action_audit_decision_timing", False)
+            else None
         )
+        tracking = controller.config.get("tracking", {})
+        self.step_export = tracking.get("action_audit_step_export", "full")
+        self.scope = tracking.get(
+            "action_audit_scope",
+            default_action_audit_scope(algorithm, tracking.get("action_audit")),
+        )
+        configure = getattr(self.view, "set_audit_scope", None)
+        if configure is not None:
+            configure(self.scope)
+        elif self.scope != "full":
+            raise ValueError("This audit view requires full continuation checks")
         if self.step_export == "summary":
             self.path.unlink(missing_ok=True)
         self.first = True
 
-    def _site(self, site, building, actions, limits):
-        result = {"continuation": "unknown", "requested_exceedance_kwh": None}
+    def _site(self, site, building, actions, limits, *, witness=None):
+        result = {
+            "continuation": "not_checked" if self.scope == "electrical" else "unknown",
+            "requested_exceedance_kwh": None,
+        }
         try:
             commands, devices = _requested_controls(
                 building, self.view.snapshot.groups_for(site), actions, self.seconds / 3600
@@ -430,8 +484,15 @@ class RequestedActionAudit:
                 )
         except ReservationUnavailable as exc:
             result["electrical_reason"] = str(exc)
+        if self.scope == "electrical":
+            return result
         try:
-            domain = self.view.reservation(site, allow_partial_forecast_horizon=False)
+            if witness is None:
+                domain = self.view.reservation(
+                    site, allow_partial_forecast_horizon=False, audit_commands=commands
+                )
+            else:
+                domain = self.view.reservation_for_request(site, commands, witness)
             result["checked_horizon_seconds"] = domain.edges[-1]
             result["service_status"] = domain.service_status
             result["protected_fraction"] = domain.protected
@@ -459,7 +520,11 @@ class RequestedActionAudit:
             if any(v < 1.0 - 1e-8 for v in domain.protected.values()):
                 partial.add("partial_service")
             result["scope_limits"] = sorted(partial)
-            domain.check_request(commands)
+            timer = getattr(self.view, "audit_timer", None)
+            if timer is None:
+                domain.check_request(commands)
+            else:
+                timer.measure("check_request", domain.check_request, commands)
             result["checked_continuation"] = "admissible"
             if partial:
                 result["reason"] = "feasible only for the recorded horizon and protected service"
@@ -478,22 +543,43 @@ class RequestedActionAudit:
             result["reason"] = str(exc)
         return result
 
-    def before(self, controller, requested, step, *, period="episode"):
-        started = perf_counter()
+    def _observe(self, controller):
         if self.layout is None or self.layout != controller._entity_topology_version:
             controller._attach_model_environment_metadata(model=self.view)
             self.layout = controller._entity_topology_version
         payload = controller._entity_current_payload
+        take = getattr(self.view, "take_audit_witnesses", None)
+        witnesses = take(controller.model) if take is not None else {}
         # The independent reference must never see a perfect controller's future.
         if (
             payload.get("meta", {}).get("forecast_observations", {}).get("method")
             == "actual_future"
         ):
             payload = {key: value for key, value in payload.items() if key != "forecasts"}
+            witnesses = {}
         self.view.set_entity_observation_context(
             observation_payload=payload,
             info=controller._timed_entity_info(controller._entity_current_info),
         )
+        return witnesses
+
+    def prepare_decision(self, controller):
+        # The independent observation producer runs inside the decision timer.
+        # Only the released snapshot is reused. No checks rely on policy output
+        # for the device state, electrical ratings or applied measurements.
+        self._observe(controller)
+        controller.model.next_snapshot = self.view.snapshot
+
+    def before(self, controller, requested, step, *, period="episode"):
+        started = perf_counter()
+        if self.shared_observation:
+            if controller.model.snapshot is not self.view.snapshot:
+                raise RuntimeError("Decision and audit used different operating observations")
+            controller.model.next_snapshot = None
+            witnesses = {}
+        else:
+            witnesses = self._observe(controller)
+        payload = controller._entity_current_payload
         raw = controller._last_proposed_actions
         original = getattr(controller.model, "audit_action_proposal", None)
         proposal = original() if callable(original) else raw
@@ -526,7 +612,7 @@ class RequestedActionAudit:
             building = buildings[site]
             self.live[site] = capture_applied_meter(building)
             _, _, limits, _ = self.live[site]
-            checked = self._site(site, building, actions, limits)
+            checked = self._site(site, building, actions, limits, witness=witnesses.get(site))
             declaration = (getattr(self.view.snapshot, "electrical_declarations", None) or {}).get(
                 site, {}
             )
@@ -535,7 +621,8 @@ class RequestedActionAudit:
                 checked["contract_rating_issue"] = rating_issue
                 checked["requested_exceedance_kwh"] = None
                 checked["electrical_reason"] = rating_issue
-                checked["continuation"] = "unknown"
+                if self.scope == "full":
+                    checked["continuation"] = "unknown"
 
             proposed = (
                 None
@@ -671,7 +758,9 @@ class RequestedActionAudit:
             rec_count = counts["reconciliation_changed"]
             rec_pairs = rec_count + counts["reconciliation_unchanged"]
             result = {
-                "site_decisions": sum(counts[s] for s in ("admissible", "inadmissible", "unknown")),
+                "site_decisions": sum(
+                    counts[s] for s in ("admissible", "inadmissible", "unknown", "not_checked")
+                ),
                 "counts": dict(counts),
                 "correction_numerator": corrected,
                 "correction_denominator": measured,
@@ -691,12 +780,18 @@ class RequestedActionAudit:
                     observed = counts[f"observed_{kind}_{unit}"]
                     result["observed_" + key] = observed
                     result[key] = None if counts["unknown_" + kind] else observed
+            if self.decision_ns is not None:
+                result["decision_timing"] = _decision_timing(
+                    self.decision_ns[period], counts["intervals"]
+                )
             periods[period] = result
-        atomic_json(
-            self.path.with_suffix(".summary.json"),
-            {
-                "tolerance_kw": TOLERANCE_KW,
-                "requested_power_basis": "controller_intent_before_equipment_limits",
-                "periods": periods,
-            },
-        )
+        summary = {
+            "tolerance_kw": TOLERANCE_KW,
+            "requested_power_basis": "controller_intent_before_equipment_limits",
+            "periods": periods,
+        }
+        if self.scope == "electrical":
+            summary["action_audit_scope"] = self.scope
+        if self.decision_ns is not None:
+            summary["process_peak_rss_bytes"] = _process_peak_rss_bytes()
+        atomic_json(self.path.with_suffix(".summary.json"), summary)

@@ -95,13 +95,23 @@ def _ev_service_identity(vehicle, session, deadline, target):
         return vehicle, round(deadline), round(target, 6)
 
 
-def _measured_service_values(parts):
-    values = {}
+def _measured_service_values(parts, groups):
+    # Only live ports consume measurements. The two ledgers still run when
+    # a port disappears, retaining unresolved service across disconnections.
+    values = {
+        (group.owner_agent_id, group.module_id): {}
+        for group in groups if group.group_type in {"ev_session", "deferrable"}
+    }
+    if not values:
+        return values
     for part in parts:
+        target = values.get((part.owner_agent_id, part.sensor_id))
+        if target is None:
+            continue
         if (part.valid and part.health == HealthState.HEALTHY and not part.estimated
                 and part.age_seconds == 0.0 and len(part.values) == 1 and np.isfinite(part.values[0])
                 and part.use not in {"trace_only", "excluded"}):
-            values.setdefault((part.owner_agent_id, part.sensor_id), {})[part.observation_id] = part.values[0]
+            target[part.observation_id] = part.values[0]
     return values
 
 
@@ -362,11 +372,7 @@ class TypedInterfaceCompiler:
         sample_ids = tuple(item.sample_id for item in frame.samples)
         if len(set(sample_ids)) != len(sample_ids):
             raise ValueError("Typed runtime frame contains duplicate observation samples")
-        expected_sample_ids = {
-            f"{agent_id}:{sensor_id}:{definition.channel_id}:{definition.observation_id}"
-            for agent_id, sensor_id, _scope, definition in self._observation_plan
-        }
-        unknown_sample_ids = sorted(set(sample_ids) - expected_sample_ids)
+        unknown_sample_ids = sorted(set(sample_ids) - self._expected_sample_ids)
         if unknown_sample_ids:
             raise ValueError(
                 "Typed runtime frame contains observations outside the registered "
@@ -383,7 +389,7 @@ class TypedInterfaceCompiler:
         )
         groups = self._action_groups(frame, samples)
         live_count = len(groups)
-        measured = _measured_service_values(parts)
+        measured = _measured_service_values(parts, groups)
         with_pending = self._keep_pending_chargers(frame, groups, measured)
         groups = self._keep_pending_programmes(frame, with_pending[:live_count], measured)
         ledger_parts = self._ledger_parts(groups, parts, path_health)
@@ -900,6 +906,10 @@ class TypedInterfaceCompiler:
                 if entity is not None:
                     actions.append((agent_id, actuator, entity.entity_id))
         self._observation_plan = tuple(observations)
+        self._expected_sample_ids = frozenset(
+            f"{agent_id}:{sensor_id}:{definition.channel_id}:{definition.observation_id}"
+            for agent_id, sensor_id, _scope, definition in self._observation_plan
+        )
         self._action_plan = tuple(actions)
         self._structure_key = key
         self.structure_recompilations += 1

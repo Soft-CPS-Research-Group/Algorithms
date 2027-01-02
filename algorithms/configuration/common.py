@@ -109,8 +109,19 @@ class OfflineTransitionsConfig(BaseModel):
 DEFAULT_PROGRESS_UPDATE_INTERVAL = 25
 
 
+def default_action_audit_scope(
+    algorithm: str, audit: ActionAuditConfig | dict[str, Any] | None
+) -> Literal["full", "electrical"]:
+    """Select the checks for an enabled audit without enabling an absent one."""
+    if audit is not None and algorithm in {"ThesisLocalRBC", "ThesisCommunityRBC"}:
+        return "electrical"
+    return "full"
+
+
 class TrackingConfig(BaseModel):
     action_audit: Optional[ActionAuditConfig] = None
+    action_audit_scope: Literal["full", "electrical"] = "full"
+    action_audit_decision_timing: bool = False
     action_audit_step_export: Literal["full", "corrections", "summary"] = "full"
     offline_transitions: Optional[OfflineTransitionsConfig] = None
     metrics_enabled: bool = True
@@ -435,6 +446,7 @@ class WrapperRewardConfig(BaseModel):
 
 class EntityEncodingConfig(BaseModel):
     enabled: Optional[bool] = None
+    batch_transfer: bool = False
     normalization: Literal["minmax_space"] = "minmax_space"
     profile: Literal[
         "minmax_space",

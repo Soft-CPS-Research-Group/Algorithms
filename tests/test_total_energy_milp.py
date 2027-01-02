@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from algorithms.oracles.perfect_foresight_milp import SolveOptions
 from algorithms.oracles.total_energy_milp import (
     DeferrableCycle,
     ElectricalService,
@@ -12,7 +13,6 @@ from algorithms.oracles.total_energy_milp import (
     solve_bounded_total_energy_oracle,
     solve_total_energy_schedule,
 )
-from algorithms.oracles.perfect_foresight_milp import SolveOptions
 
 
 def _problem(**overrides):
@@ -212,6 +212,46 @@ def test_deferrable_cannot_restart_while_previous_cycle_is_still_running(
     assert result.solver.optimal
     assert result.selected_deferrable_starts == {"first": 0, "second": expected_start}
     assert result.cost_eur == pytest.approx(11.0 if same_appliance else 1.0)
+
+
+@pytest.mark.parametrize("settlement", ["individual", "community"])
+def test_phase_shares_are_site_specific_and_zero_is_a_limit(monkeypatch, settlement):
+    sites = ("same", "other", "zero", "total")
+    services = (
+        ElectricalService("same", phase_import_kw={"L1": 1.0}, default_split="L1"),
+        ElectricalService("other", phase_import_kw={"L1": 1.0}, default_split="L2"),
+        ElectricalService("zero", phase_import_kw={"L1": 0.0}, default_split="L1"),
+        ElectricalService("total", total_import_kw=2.0),
+    )
+    storage = tuple(
+        StorageAsset(
+            building_id=site, action_name="electrical_storage", phase_connection="L1",
+            capacity_kwh=1.0, initial_energy_kwh=0.0, final_energy_min_kwh=1.0,
+            max_charge_kw=1.0, max_discharge_kw=0.0,
+        )
+        for site in sites
+    )
+    problem = _problem(
+        building_ids=sites, settlement=settlement, electrical_services=services,
+        stationary_storage=storage,
+        base_net_load_kwh=np.array([[1., 0.], [1., 0.], [0., -1.], [1., 1.]]),
+    )
+    calls = set()
+    original = ElectricalService.fractions
+
+    def counted(service, connection):
+        key = (service.building_id, connection)
+        assert key not in calls
+        calls.add(key)
+        return original(service, connection)
+
+    monkeypatch.setattr(ElectricalService, "fractions", counted)
+    result = solve_total_energy_schedule(problem)
+    assert result.solver.optimal
+    assert all(site != "total" for site, _ in calls)
+    for site in sites:
+        expected = (0.0, 1.0) if site in {"same", "zero"} else (1.0, 0.0)
+        assert _series(result, site, "electrical_storage").values == pytest.approx(expected)
 
 
 def test_building_15_all_phase_storage_respects_tightest_phase_limit():

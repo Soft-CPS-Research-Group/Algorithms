@@ -6,6 +6,7 @@ import csv
 import json
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -562,6 +563,16 @@ class RulePolicyBase(BaseAgent):
             value /= 100.0
         return float(np.clip(value, 0.0, 1.0)) if not math.isnan(value) else float("nan")
 
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _matching_columns(
+        names: Tuple[str, ...], suffixes: Tuple[str, ...], prefix: str = ""
+    ) -> Tuple[str, ...]:
+        """Keep layout order, including aliases. Resolve indices and readings live."""
+        return tuple(
+            name for name in map(str, names) if name.startswith(prefix) and name.endswith(suffixes)
+        )
+
     def _observed_storage_soc_limits(
         self,
         obs: np.ndarray,
@@ -573,13 +584,10 @@ class RulePolicyBase(BaseAgent):
                 if not math.isnan(value):
                     return value
 
-            storage_suffix = f"::{suffix}"
-            for raw_name in obs_map:
-                raw = str(raw_name)
-                if raw.startswith("storage::") and raw.endswith(storage_suffix):
-                    value = self._get_value(obs, obs_map, raw, default=float("nan"))
-                    if not math.isnan(value):
-                        return value
+            for name in self._matching_columns(tuple(obs_map), (f"::{suffix}",), "storage::"):
+                value = self._get_value(obs, obs_map, name, default=float("nan"))
+                if not math.isnan(value):
+                    return value
 
             return default
 
@@ -617,9 +625,9 @@ class RulePolicyBase(BaseAgent):
             if not math.isnan(value):
                 return value
 
-        for raw_name in obs_map:
-            if any(str(raw_name).endswith(suffix) for suffix in suffixes):
-                value = self._get_value(obs, obs_map, str(raw_name), default=float("nan"))
+        if suffixes:
+            for name in self._matching_columns(tuple(obs_map), tuple(suffixes)):
+                value = self._get_value(obs, obs_map, name, default=float("nan"))
                 if not math.isnan(value):
                     return value
 
@@ -911,27 +919,7 @@ class RulePolicyBase(BaseAgent):
         if charger_info is None or not charger_info.charger_id:
             return 0.0
 
-        charger_id = str(charger_info.charger_id)
-        feature_order = (
-            "applied_power_kw",
-            "last_applied_power_kw",
-            "applied_power_mean_prev_15m_kw",
-            "commanded_power_kw",
-            "last_limited_power_kw",
-            "last_requested_power_kw",
-        )
-        for feature in feature_order:
-            suffixes = (
-                f"/{charger_id}::{feature}",
-                f"{charger_id}::{feature}",
-                f"{charger_id}_{feature}",
-            )
-            for name in obs_map:
-                raw_name = str(name)
-                if any(raw_name.endswith(suffix) for suffix in suffixes):
-                    return self._get_value(obs, obs_map, raw_name, default=0.0)
-
-        return 0.0
+        return self._reported_power_kw(obs, obs_map, str(charger_info.charger_id))
 
     def _current_storage_power_kw(
         self,
@@ -939,27 +927,32 @@ class RulePolicyBase(BaseAgent):
         obs_map: Dict[str, int],
     ) -> float:
         """Return currently applied storage power from raw observations, when available."""
+        return self._reported_power_kw(obs, obs_map, "electrical_storage")
 
-        feature_order = (
+    def _reported_power_kw(self, obs, obs_map, equipment):
+        column = self._power_column(tuple(obs_map), equipment)
+        if column is None:
+            return 0.0
+        # A missing reading in the selected column means zero, not permission
+        # to substitute a lower-priority requested or commanded value.
+        return self._get_value(obs, obs_map, column, default=0.0)
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _power_column(names: Tuple[str, ...], equipment: str) -> Optional[str]:
+        for feature in (
             "applied_power_kw",
             "last_applied_power_kw",
             "applied_power_mean_prev_15m_kw",
             "commanded_power_kw",
             "last_limited_power_kw",
             "last_requested_power_kw",
-        )
-        for feature in feature_order:
-            suffixes = (
-                f"/electrical_storage::{feature}",
-                f"electrical_storage::{feature}",
-                f"electrical_storage_{feature}",
-            )
-            for name in obs_map:
-                raw_name = str(name)
-                if any(raw_name.endswith(suffix) for suffix in suffixes):
-                    return self._get_value(obs, obs_map, raw_name, default=0.0)
-
-        return 0.0
+        ):
+            suffixes = (f"{equipment}::{feature}", f"{equipment}_{feature}")
+            for name in map(str, names):
+                if name.endswith(suffixes):
+                    return name
+        return None
 
     def _get_storage_info(self, agent_idx: int) -> Optional[StorageInfo]:
         if not self._dataset_info:
@@ -1232,15 +1225,22 @@ class RulePolicyBase(BaseAgent):
 
     @staticmethod
     def _deferrable_observation_prefixes(obs_map: Dict[str, int]) -> List[str]:
+        # A layout may change in place after attachment. Cache the ordered names,
+        # never readings, indices, or the identity of a mutable observation map.
+        return list(RulePolicyBase._deferrable_prefixes(tuple(obs_map)))
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _deferrable_prefixes(names: Tuple[str, ...]) -> Tuple[str, ...]:
         prefixes: List[str] = []
         seen: set[str] = set()
-        for name in obs_map:
+        for name in names:
             prefix = RulePolicyBase._parse_deferrable_observation_prefix(name)
             if prefix is None or prefix in seen:
                 continue
             seen.add(prefix)
             prefixes.append(prefix)
-        return prefixes
+        return tuple(prefixes)
 
     @staticmethod
     def _parse_deferrable_observation_prefix(name: str) -> Optional[str]:

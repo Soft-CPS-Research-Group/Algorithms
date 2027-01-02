@@ -388,6 +388,8 @@ def test_measured_exceedance_replaces_previous_signed_setpoint_and_avoids_double
 
 
 def test_oracle_and_reservation_share_the_native_thread_pool():
+    from concurrent.futures import ThreadPoolExecutor
+
     import numpy as np
     from scipy.optimize import Bounds, LinearConstraint
 
@@ -402,9 +404,15 @@ def test_oracle_and_reservation_share_the_native_thread_pool():
             options={"threads": 2},
         )
 
+    def modes():
+        return SiteReservation(example()).admissible_modes("A")
+
     assert oracle().status == 0
-    constructor = SiteReservation(example())
-    assert constructor.admissible_modes("A") == ("CHARGE_EV",)
+    # A worker's single-threaded reservation must not make the caller
+    # forget that its own HiGHS scheduler still uses two threads.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(modes).result() == ("CHARGE_EV",)
+    assert modes() == ("CHARGE_EV",)
     assert oracle().status == 0
 
 

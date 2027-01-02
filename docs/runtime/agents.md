@@ -69,6 +69,36 @@ Offline `prepare_training` runs once before environment attachment, within the
 job's output tree. The four offline agents share validated trainer settings with
 their research CLIs. Frozen/evaluation jobs must not request offline optimization.
 
+## Measuring community decision time
+
+For an evaluation with `tracking.action_audit`, set
+`tracking.action_audit_decision_timing: true` and `tracking.action_audit_step_export: summary`.
+The timer starts when the controller receives the observations at `predict` and ends
+when the last command is ready for the simulator. It includes command preparation
+and excludes the action audit and simulator step. Each period's `decision_timing`
+reports the median, p95, p99 and maximum in milliseconds, the number of decisions,
+the number strictly over 10 seconds and the share delivered on time. No trace is required.
+
+On Linux, `process_peak_rss_bytes` records the resident memory peak of the entire
+Python process from startup through the end of the audit. It includes the simulator
+and any earlier episodes in that process. The value is null when unavailable.
+Compare single-episode jobs on the same hardware.
+
+With `tracking.action_audit` configured, standalone `ThesisLocalRBC` (Smart) and
+`ThesisCommunityRBC` default to `tracking.action_audit_scope: electrical`.
+They measure requested and applied electrical excess, corrections, disturbances
+and clipping at each interval. The summary records future service feasibility
+as `not_checked`. Set `tracking.action_audit_scope: full` to check feasible
+continuations as well, including when reproducing older full-audit runs.
+Other controllers retain the full audit when enabled.
+The independent `action_audit_step_export` setting controls which per-step
+records are written to disk.
+
+Set `simulator.entity_encoding.batch_transfer: true` to group stable entity
+routes by table. The wrapper still reads live masks and connections on every
+step and rebuilds the layout on topology changes. Omit the option for the
+original transfer path.
+
 ## Training with several simulators
 
 Use `training.simulators: N` with the fixed-layout `MADDPG` stage. The default

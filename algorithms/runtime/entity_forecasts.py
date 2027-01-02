@@ -1,5 +1,6 @@
 """Route a bounded entity window to the agents which requested it."""
 
+from dataclasses import dataclass
 from math import isclose
 
 import numpy as np
@@ -100,7 +101,19 @@ def deliver_forecasts(model, requests, current, info, *, successor=None):
                 hook(observation_payload=observation, next_observation_payload=following, info=info)
 
 
-def entity_deliveries(payload, names, now, step_seconds, *, method="daily_persistence"):
+@dataclass(frozen=True, slots=True)
+class AlignedDelivery:
+    """A validated, detached day of prices, demand and PV in delivery order."""
+
+    now: float
+    values: np.ndarray
+    valid: np.ndarray
+    published: np.ndarray
+
+
+def entity_deliveries(
+    payload, names, now, step_seconds, *, method="daily_persistence", aligned=False
+):
     """Read one entity observation in the order of its attached building table.
 
     The simulator uses zero padding and a separate mask. The controllers consume
@@ -119,16 +132,36 @@ def entity_deliveries(payload, names, now, step_seconds, *, method="daily_persis
     if count != desc["steps"] or not 0 < desc["hours"] <= 24 or len(set(names)) != len(names):
         raise ValueError("Invalid entity forecast horizon or building identities")
     shape = (len(names), count)
-    records = {
-        site: {
-            "site": site,
-            "issued_at_seconds": now,
-            "received_at_seconds": now,
-            "valid_from_seconds": now,
-            "interval_seconds": step_seconds,
+    # Only the internal observation consumer accepts arrays. Keep partial
+    # subscriptions, explicit outages and other grids on the general path.
+    order = ("price_per_kwh", "non_shiftable_kw", "solar_kw")
+    direct = (
+        aligned
+        and step_seconds == 900
+        and now % 900 == 0
+        and count == 96
+        and desc.get("disturbances_applied") is not True
+        and len(desc["signals"]) == len(order)
+        and set(desc["signals"]) == set(order)
+        and all(np.asarray(series[k]).dtype in (np.float32, np.float64) for k in order)
+    )
+    if direct:
+        data = np.empty((len(names), len(order), count))
+        coverage = np.empty(data.shape, dtype=bool)
+    records = (
+        {}
+        if direct
+        else {
+            site: {
+                "site": site,
+                "issued_at_seconds": now,
+                "received_at_seconds": now,
+                "valid_from_seconds": now,
+                "interval_seconds": step_seconds,
+            }
+            for site in names
         }
-        for site in names
-    }
+    )
     gaps = set()
     for signal in desc["signals"]:
         key = "price_eur_per_kwh" if signal == "price_per_kwh" else signal
@@ -144,16 +177,31 @@ def entity_deliveries(payload, names, now, step_seconds, *, method="daily_persis
             published = np.asarray(series["published_price"], dtype=bool)
             if published.shape != shape:
                 raise ValueError("Invalid published price mask")
+            public = valid & published
+        if direct:
+            channel = order.index(signal)
+            data[:, channel] = values
+            coverage[:, channel] = valid
+            continue
+        if signal == "price_per_kwh":
+            published_rows = public.tolist()
+        rows = values.tolist()
+        disturbed = desc.get("disturbances_applied") is True
+        for i, j in zip(*np.nonzero(~valid)):
+            rows[i][j] = None
+            if disturbed:
+                gaps.add(names[i])
         for i, site in enumerate(names):
-            row = values[i].tolist()
-            missing = np.flatnonzero(~valid[i])
-            if missing.size and desc.get("disturbances_applied") is True:
-                gaps.add(site)
-            for j in missing:
-                row[j] = None
-            records[site][key] = row
+            records[site][key] = rows[i]
             if signal == "price_per_kwh":
-                records[site]["published_price"] = (valid[i] & published[i]).tolist()
+                records[site]["published_price"] = published_rows[i]
+    if direct:
+        data[~coverage] = 0.0
+        data.flags.writeable = coverage.flags.writeable = public.flags.writeable = False
+        return {
+            site: AlignedDelivery(now, data[i], coverage[i], public[i])
+            for i, site in enumerate(names)
+        }
     for site in gaps:
         records[site] = _received_with_gaps(records[site], now)
     return records

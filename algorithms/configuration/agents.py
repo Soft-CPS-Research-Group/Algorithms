@@ -1368,6 +1368,10 @@ class TIMARLHyperparameters(BaseModel):
     interface_polling: bool = False
     simulator_bindings_path: Optional[str] = Field(default=None, min_length=1)
     require_cuda: bool = False
+    optimized_execution: bool = Field(
+        default=False,
+        description="Use optimized local V5 collection, independent audit and PPO during training.",
+    )
     allow_checkpoint_compiler_migration: bool = False
     require_declared_electrical_service: bool = False
     backbone: TIMARLBackboneConfig = TIMARLBackboneConfig()
@@ -1413,6 +1417,21 @@ class TIMARLHyperparameters(BaseModel):
 
     @model_validator(mode="after")
     def validate_learning_architecture(self) -> "TIMARLHyperparameters":
+        if self.optimized_execution and (
+            self.method_variant != "V5-Choice-Critic"
+            or self.actor.readout != "standard"
+            or self.backbone.name != "mappo"
+            or self.critic.kind != "set"
+            or self.hierarchy is None
+            or self.hierarchy.signal != "learned_per_site"
+            or self.hierarchy.training_phase != "local"
+            or self.fixed_allocation_modes is not None
+            or self.charger_only_local_rule is not None
+        ):
+            raise ValueError(
+                "optimized_execution requires standard V5-Choice-Critic MAPPO "
+                "with the local learned_per_site hierarchy"
+            )
         rolling = self.rolling_service_reserve
         if rolling is None:
             rolling = self.actor.readout == "household_start"

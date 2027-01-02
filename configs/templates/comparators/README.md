@@ -46,7 +46,9 @@ The Chapter 7 MADDPG recipe selects `ThesisMADDPG` and uses one simulator per le
 
 The second command requires the selected dataset, its typed inventory and the input archives named by the recipe. Use `--set pipeline.0.hyperparameters.actor_lr=0.0001` to select another MAPPO learning rate. The examples fix `simulator.random_seed` at 22 so changing `training.seed` alone preserves the exogenous seed. Padded MAPPO and MAPPO-Lagrangian count the active sites at the first observation of each episode and retain that denominator through membership changes. An explicit `reference_sites` asserts the expected count. Other learned methods that require this field take the initial population as an integer. The resolved job configuration records the effective settings. Checkpoints resume training. For serving, export the evaluated controller with its decision inputs and action decoder. [Inference bundle contract](../../../docs/inference_bundle.md#chapter-7-entity-input).
 
-Every recipe enables `tracking.action_audit`. Keep the audit bindings, forecast information, service tolerance and margins common across paired runs. The audit writes measurement counts and coverage to `results/action-audit/`. An unverified continuation is reported as unknown. The seasonal run reports the week and its follow-up separately. Audit time is recorded separately from controller inference.
+Every recipe enables `tracking.action_audit`. Keep the audit bindings, forecast information, service tolerance and margins common across paired runs. The audit writes measurement counts and coverage to `results/action-audit/`. An inconclusive continuation check is reported as `unknown`. The seasonal run reports the week and its follow-up separately. Audit time is recorded separately from controller inference.
+
+Standalone Local RBC (Smart) and Community RBC use `tracking.action_audit_scope: electrical` by default. They measure requested and applied electrical excess and corrections, counting future service checks as `not_checked`. Use `tracking.action_audit_scope: full` to assess future feasibility or reproduce older full-audit runs. This choice is independent of the export setting.
 
 The Local RBC, Community RBC, constructor and Local MPC templates set `tracking.action_audit_step_export` to `summary` for aggregate reporting. For disturbance recovery, use `corrections` on both the Normal and disturbed runs to retain the per-site correction status and execution coverage read by the recovery scorer. Use `full` when the analysis needs the individual commands.
 
@@ -55,6 +57,12 @@ The Local MPC templates also set `decision_log: summary` in the controller hyper
 For controllers using the reservation model, inspect each site's `controller_interventions`. A fallback with `verified: true` used a complete command checked against the site's constraints. A fallback with `verified: false` issued idle commands because the controller could not certify a feasible action. The service and meter records show what happened after dispatch.
 
 The standard and Union builds use SoftCPS 3.2.1 and validate the bundled recipes and their stage implementations. The legacy Jetson image uses an older simulator. Mount the dataset and any preparation archives, calibration files or learned weights named by the recipe. Preparation writes `gnn-dt-trajectories.jsonl` or `paspo-bau-domains.json` in the job's `offline_training/` directory. Add `--set outputs.model_artifacts=bundle` when the worker only returns declared artifacts, then mount the archive in the subsequent job.
+
+## Deterministic actor evaluation
+
+ThesisMADDPG, ThesisMATD3 and ThesisMAPPO automatically try CUDA for their per-site FP32 actor networks. The first call compiles the Triton kernel and checks every layer against the CPU using a private probe and the first observation. Weight or CPU thread-count changes trigger fresh checks. If CUDA or Triton is unavailable, the checks fail or the kernel cannot run, the controller uses the CPU. Sampling, critics, learning and replay stay on their original devices.
+
+Set `actor_cuda: false` under the stage's `hyperparameters` to force CPU evaluation, including on machines with CUDA. The default `true` is omitted from resolved recipes. No checkpoint conversion is required.
 
 ## LocalMPC on the simulator grid
 

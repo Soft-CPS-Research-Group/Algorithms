@@ -6,6 +6,7 @@ metadata:
 job:
   profile: evaluate
 tracking:
+  action_audit_scope: electrical
   action_audit_step_export: summary
   action_audit:
     typed_interfaces_dir: ./datasets/thesis-controller-inputs/interfaces

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import Counter
 from typing import TYPE_CHECKING, Any, Dict, Mapping
 
 import numpy as np
@@ -12,10 +13,43 @@ import torch
 from loguru import logger
 
 from algorithms.runtime.randomness import call_hook
+from algorithms.runtime.simulator import SimulatorAdapter
 from algorithms.runtime.tracking import metrics_active, mlflow
 
 if TYPE_CHECKING:
     from algorithms.runtime.controller import SimulationController
+
+
+class _EpisodeTiming:
+    """Sum disjoint phases across all steps, independently of log sampling.
+
+    The legacy env_step_seconds includes the surrounding runtime (calendar,
+    recording, etc.). Only the adapter's own elapsed time is split here.
+    Step_Duration ends before progress and metrics logging. Model finalization
+    is outside the last step and may include a partial learning update.
+    """
+
+    def __init__(self):
+        self.steps = 0
+        self.totals = Counter()
+
+    def observe(self, metrics, duration, update):
+        self.steps += 1
+        self.totals["step"] += duration
+        self.totals["update"] += update
+        accounted = update
+        for phase in ("predict", "audit_before", "simulator", "adapter", "audit_after"):
+            key = f"Runtime/{phase}_seconds"
+            if key in metrics:
+                self.totals[phase] += metrics[key]
+                accounted += metrics[key]
+        self.totals["other"] += duration - accounted
+
+    def metrics(self):
+        return {
+            "Runtime/episode_steps": self.steps,
+            **{f"Runtime/episode_{k}_seconds": v for k, v in self.totals.items()},
+        }
 
 
 class RewardStatistics:
@@ -96,7 +130,9 @@ def run_episodes(
         if audit_settings and (audit_view is None or getattr(self, "community_episode", None)):
             # A calendar can replace every site. Its first attachment selects the
             # episode's forecast archive and commissioned service contracts.
-            audit_view = ComparatorView(audit_config)
+            from algorithms.runtime.step_evidence import audit_view_for
+
+            audit_view = audit_view_for(self.config, ComparatorView, audit_config, self.model)
         phase_name = "evaluation" if episode_deterministic else "training"
         logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
         next_log_at = 0.0
@@ -234,6 +270,21 @@ def run_episodes(
             if audit_view is not None
             else None
         )
+        decision_times = audit.decision_ns if audit is not None else None
+        timing = _EpisodeTiming() if self.runtime_profiling_enabled else None
+        if isinstance(self.simulator, SimulatorAdapter):
+            self.simulator.profile_env_step = timing is not None
+        episode_evidence = None
+        if (
+            timing is not None
+            and audit is not None
+            and str((self.config.get("metadata") or {}).get("run_name", "")).startswith(
+                "tm312-lab-gpu-"
+            )
+        ):
+            from algorithms.runtime.step_evidence import EpisodeEvidence
+
+            episode_evidence = EpisodeEvidence()
         score = None
         if (
             episode_deterministic
@@ -319,7 +370,10 @@ def run_episodes(
                 step_total=episode_step_total,
                 global_step_total=global_step_total,
             )
-            phase_start_time = time.perf_counter() if should_profile_step else 0.0
+            phase_start_time = time.perf_counter() if timing is not None else 0.0
+            decision_start_ns = time.perf_counter_ns() if decision_times is not None else 0
+            if audit is not None and audit.shared_observation:
+                audit.prepare_decision(self)
             actions = self.predict(
                 observations,
                 deterministic=episode_deterministic,
@@ -328,7 +382,7 @@ def run_episodes(
             if episode_deterministic and time_step == (comparison.start if comparison else 0):
                 if self.evaluated_policy["sha256"] is None:
                     self.evaluated_policy["sha256"] = policy_digest(self.model)
-            if should_profile_step:
+            if timing is not None:
                 runtime_profile_metrics["Runtime/predict_seconds"] = (
                     time.perf_counter() - phase_start_time
                 )
@@ -363,6 +417,9 @@ def run_episodes(
 
             # Apply actions to CityLearn environment
             env_actions = self._to_env_actions(actions)
+            decision_ns = (
+                time.perf_counter_ns() - decision_start_ns if decision_times is not None else 0
+            )
             if should_profile_step:
                 runtime_profile_metrics["Runtime/action_prepare_seconds"] = (
                     time.perf_counter() - phase_start_time
@@ -385,13 +442,23 @@ def run_episodes(
             )
             requested_exceedance = None
             contract_issues = {}
+            if timing is not None:
+                runtime_profile_metrics["Runtime/audit_before_seconds"] = 0.0
+                runtime_profile_metrics["Runtime/audit_after_seconds"] = 0.0
             if audit:
                 period = "episode"
                 if comparison:
                     period = (
                         "scored_week" if time_step < comparison.start + WEEK else "service_followup"
                     )
+                if decision_times is not None:
+                    decision_times[period].append(decision_ns)
+                audit_start = time.perf_counter() if timing is not None else 0.0
                 audit_record = audit.before(self, actions, time_step, period=period)
+                if timing is not None:
+                    runtime_profile_metrics["Runtime/audit_before_seconds"] = (
+                        time.perf_counter() - audit_start
+                    )
                 contract_issues = {
                     site: row["contract_rating_issue"]
                     for site, row in audit_record["sites"].items()
@@ -423,7 +490,14 @@ def run_episodes(
                     site: capture_applied_meter(annual_buildings[site])
                     for site in self.model.annual_replay
                 }
+            adapter_start = time.perf_counter() if timing is not None else 0.0
             simulator_step = self.simulator.step(env_actions)
+            if timing is not None:
+                elapsed = time.perf_counter() - adapter_start
+                simulation = getattr(self.simulator, "last_env_step_seconds", None)
+                if isinstance(simulation, float):
+                    runtime_profile_metrics["Runtime/simulator_seconds"] = simulation
+                    runtime_profile_metrics["Runtime/adapter_seconds"] = elapsed - simulation
             next_observations_raw, rewards, terminated, truncated, step_info = (
                 simulator_step.as_tuple()
             )
@@ -442,7 +516,14 @@ def run_episodes(
                     time.perf_counter() - phase_start_time
                 )
             if audit:
+                audit_start = time.perf_counter() if timing is not None else 0.0
                 audit.after(audit_record, step_info)
+                if timing is not None:
+                    runtime_profile_metrics["Runtime/audit_after_seconds"] = (
+                        time.perf_counter() - audit_start
+                    )
+                if episode_evidence is not None:
+                    episode_evidence.observe(actions, rewards, audit_record, step_info)
             if annual:
                 for site, replay in self.model.annual_replay.items():
                     check = (
@@ -500,6 +581,14 @@ def run_episodes(
                     force_attach=False,
                     model_observations=self._entity_model_observations_direct,
                     attach_model=False,
+                    # The rollback copy for the deferred attachment also
+                    # protects this rebuild. Both describe the same layout.
+                    **(
+                        {"rollback_state": entity_layout_snapshot}
+                        if entity_layout_snapshot is not None
+                        and getattr(self, "_batch_entity_transfer", False)
+                        else {}
+                    ),
                 )
             else:
                 next_observations = next_observations_raw
@@ -533,10 +622,10 @@ def run_episodes(
             rewards = self._shape_rewards(rewards, next_observations)
             if self._entity_interface_mode:
                 self._entity_step_info = dict(self._entity_step_info)
-                self._entity_step_info.setdefault(
-                    "reward_components",
-                    self._get_reward_components_payload(),
-                )
+                if "reward_components" not in self._entity_step_info:
+                    self._entity_step_info["reward_components"] = (
+                        self._get_reward_components_payload()
+                    )
                 feedback = getattr(self.model, "interval_reward_feedback", None)
                 if not callable(feedback) and score is not None:
                     feedback = score.feedback
@@ -860,6 +949,8 @@ def run_episodes(
             # Step duration calculation
             step_duration = time.perf_counter() - step_start_time
             normal_step_duration = max(0.0, step_duration - model_update_duration)
+            if timing is not None:
+                timing.observe(runtime_profile_metrics, step_duration, model_update_duration)
             self._enforce_resource_guards(
                 phase="step_end",
                 episode=episode,
@@ -984,6 +1075,8 @@ def run_episodes(
             from algorithms.runtime.annual_service_replay import finish_annual_replay
 
             finish_annual_replay(self.model, self.env)
+        if timing is not None:
+            timing.totals["model_end"] = 0.0
         on_episode_end = getattr(self.model, "on_episode_end", None)
         if callable(on_episode_end):
             episode_boundary_step = max(time_step - 1, 0)
@@ -1022,6 +1115,7 @@ def run_episodes(
 
             if callable(set_training_progress):
                 set_training_progress(report_boundary_training_progress)
+            hook_start = time.perf_counter() if timing is not None else 0.0
             try:
                 call_hook(
                     self.model,
@@ -1033,6 +1127,8 @@ def run_episodes(
             finally:
                 if callable(set_training_progress):
                     set_training_progress(None)
+            if timing is not None:
+                timing.totals["model_end"] = time.perf_counter() - hook_start
             self._write_phase_progress(
                 phase="model_episode_end_complete",
                 episode=episode,
@@ -1122,6 +1218,13 @@ def run_episodes(
 
         episode_duration = time.time() - start_episode_time
         episode_metrics["Episode_Duration"] = episode_duration
+        if timing is not None:
+            episode_metrics.update(timing.metrics())
+        if episode_evidence is not None:
+            episode_metrics.update(episode_evidence.metrics())
+            audit_timer = getattr(audit.view, "audit_timer", None)
+            if audit_timer is not None:
+                episode_metrics.update(audit_timer.metrics())
         if metrics_active(mlflow):
             mlflow.log_metrics(episode_metrics, step=episode)
         elif self.local_metrics_logger:

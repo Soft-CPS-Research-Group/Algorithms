@@ -12,6 +12,7 @@ from typing import Mapping
 
 import numpy as np
 
+from algorithms.runtime.entity_forecasts import AlignedDelivery
 from algorithms.ti_marl.contracts.models import InterfaceSnapshot
 from algorithms.ti_marl.runtime.issued_forecasts import (
     BLOCK_SECONDS,
@@ -218,6 +219,22 @@ def attach_issued_forecasts(current, configured_path, metadata):
     return current, "confirmation_forecasts_path" in metadata and current is not None
 
 
+def _freeze_views(physical, policy):
+    """Freeze each view after masking. Only identical immutable rows may be shared."""
+    readings = tuple(map(tuple, physical.tolist()))
+    if physical.dtype != policy.dtype or physical.shape != policy.shape:
+        return readings, tuple(map(tuple, policy.tolist()))
+    # Preserve the sign of zero, unlike numeric equality. No mutable array
+    # or unfiltered value crosses the policy boundary.
+    if physical.tobytes() == policy.tobytes():
+        return readings, readings
+    visible = tuple(
+        frozen if raw.tobytes() == allowed.tobytes() else tuple(allowed.tolist())
+        for raw, allowed, frozen in zip(physical, policy, readings, strict=True)
+    )
+    return readings, visible
+
+
 class ForecastInputs:
     """Use issued curves first, then the simulator's causal points and persistence.
 
@@ -275,8 +292,10 @@ class ForecastInputs:
 
     def _causal_points(
         self, site, obs, origins, load_history, pv_history, block, now, new_instant,
-        load_lag_steps, pv_lag_steps,
+        load_lag_steps, pv_lag_steps, *, history_slots=None,
     ):
+        if history_slots is None:
+            history_slots = {}
         size = HORIZON + int(now % BLOCK_SECONDS != 0)
         load = obs.get("non_shiftable_load")
         load_kw = None if load is None else load * 3600 / self.step_seconds
@@ -299,8 +318,19 @@ class ForecastInputs:
                 current_bin = history.setdefault(math.floor(measured_at / BLOCK_SECONDS), {})
                 total, count = current_bin.get(site, (0.0, 0))
                 current_bin[site] = (total + reading, count + 1)
-            for slot in range(0 if lag else 1, HORIZON):
-                historical = history.get(block + slot - HORIZON, {}).get(site)
+            # Within this snapshot each channel only grows by setdefault
+            # above. The first valid reading can arrive from a later site.
+            # Keep live buckets, never a site's values, and refresh on growth.
+            key = channel, len(history)
+            slots = history_slots.get(key)
+            if slots is None:
+                slots = history_slots[key] = tuple(
+                    (slot, bucket)
+                    for slot in range(0 if lag else 1, HORIZON)
+                    if (bucket := history.get(block + slot - HORIZON)) is not None
+                )
+            for slot, bucket in slots:
+                historical = bucket.get(site)
                 if historical:
                     values[channel, slot] = historical[0] / historical[1]
                     quality[channel, slot] = ESTIMATED
@@ -345,6 +375,9 @@ class ForecastInputs:
         for history in (self.history, self.policy_history, self.pv_history, self.policy_pv_history):
             for expired in tuple(b for b in history if b < block - HORIZON):
                 del history[expired]
+        # Histories, delivery windows and permissions are independent.
+        # Discard both indices when the observation clock advances or repeats.
+        physical_slots, policy_slots = {}, {}
         outlooks = []
         for site in base.agent_ids:
             sources = forecast_source_parts(base, site, policy_only=False)
@@ -370,11 +403,13 @@ class ForecastInputs:
             values, quality, native = self._causal_points(
                 site, observed, origins, self.history, None if native_policy_price_only else self.pv_history,
                 block, now, new_instant, load_lag_steps, pv_lag_steps,
+                history_slots=physical_slots,
             )
             policy_values, policy_quality, policy_native = self._causal_points(
                 site, admitted, admitted_origins, self.policy_history,
                 None if native_policy_price_only else self.policy_pv_history,
                 block, now, new_instant, load_lag_steps, pv_lag_steps,
+                history_slots=policy_slots,
             )
             board = (day_ahead_tariff or {}).get(site)
             if board is not None:
@@ -390,10 +425,14 @@ class ForecastInputs:
             # external calibration and receipt-only certificates separate.
             window = (entity_windows or {}).get(site)
             if window is not None and record is None:
-                window = project_single(window, now)
+                if isinstance(window, AlignedDelivery):
+                    overlay = self._apply_delivery
+                else:
+                    window = project_single(window, now)
+                    overlay = self._overlay
                 allowed = {forecast_source_slot(name, now)[0] for name in admitted}
                 restricted = native.keys() - policy_native.keys()
-                timings, source_ids = self._overlay(
+                timings, source_ids = overlay(
                     window, now, block, (values, quality, native),
                     (policy_values, policy_quality, policy_native),
                     visible=allowed, restricted=restricted,
@@ -438,13 +477,16 @@ class ForecastInputs:
                 )
             if source_ids is not None:
                 source_ids[policy_quality == MISSING] = 0
-                visible = np.unique(source_ids)
-                visible = visible[visible != 0]
-                if len(visible) != len(timings):
-                    remap = np.zeros(len(timings) + 1, dtype=int)
-                    remap[visible] = np.arange(1, len(visible) + 1)
-                    source_ids = remap[source_ids]
-                    timings = tuple(timings[i - 1] for i in visible)
+                # A single visible delivery already uses ID 1. Fully masked
+                # deliveries still need the same remapping as joined records.
+                if len(timings) != 1 or not source_ids.any():
+                    visible = np.unique(source_ids)
+                    visible = visible[visible != 0]
+                    if len(visible) != len(timings):
+                        remap = np.zeros(len(timings) + 1, dtype=int)
+                        remap[visible] = np.arange(1, len(visible) + 1)
+                        source_ids = remap[source_ids]
+                        timings = tuple(timings[i - 1] for i in visible)
                 if timings:
                     issue, receipt, _ = max(timings)
             if error_kw is not None:
@@ -562,11 +604,13 @@ class ForecastInputs:
                         float(value + margin) if np.isfinite(value) and margin is not None else None
                         for value, margin in zip(upper, history.margins(historical_floor))
                     )
+            readings, admitted_readings = _freeze_views(values, policy_values)
+            flags, admitted_flags = _freeze_views(quality, policy_quality)
             outlooks.append(
                 SiteOutlook(
                     site,
-                    tuple(map(tuple, values.tolist())),
-                    tuple(map(tuple, quality.tolist())),
+                    readings,
+                    flags,
                     issue,
                     receipt,
                     feedback.effective_margin(error) if self.adaptive_reservation_error else error,
@@ -578,8 +622,8 @@ class ForecastInputs:
                     historical_upper,
                     programme_bounds,
                     native_net_upper_kw=native_net_upper,
-                    policy_values=tuple(map(tuple, policy_values.tolist())),
-                    policy_quality=tuple(map(tuple, policy_quality.tolist())),
+                    policy_values=admitted_readings,
+                    policy_quality=admitted_flags,
                     physical_min_kw=tuple(map(tuple, minimum[1:].tolist())) if minimum is not None else (),
                     physical_max_kw=tuple(map(tuple, maximum[1:].tolist())) if maximum is not None else (),
                     delivery_timings=timings,
@@ -653,6 +697,29 @@ class ForecastInputs:
                 for lead in leads
             ]
         )
+
+    @staticmethod
+    def _apply_delivery(window, now, block, physical, policy, *, visible, restricted, startup):
+        if window.now != now or block * BLOCK_SECONDS != now:
+            raise ValueError("Aligned delivery used at a different observation time")
+        covered = window.valid.copy()
+        covered[1, :startup] = False
+        quality = np.full(covered.shape, ESTIMATED, dtype=np.int8)
+        quality[0, window.published] = PUBLISHED
+        # Narrow the mask only after the physical view has received its data.
+        for is_policy, (data, flags, native) in enumerate((physical, policy)):
+            if is_policy:
+                for channel in range(len(CHANNELS)):
+                    if channel not in visible:
+                        covered[channel] = False
+                for channel, slot in restricted:
+                    covered[channel, slot] = False
+            np.copyto(data, window.values, where=covered)
+            np.copyto(flags, quality, where=covered)
+            for key in tuple(native):
+                if covered[key]:
+                    del native[key]
+        return ((float(now), float(now), float(BLOCK_SECONDS)),), covered.astype(np.int32)
 
     @staticmethod
     def _overlay(record, now, block, physical, policy, *, visible=None, restricted=(), startup=0):
@@ -773,6 +840,37 @@ class PhysicalForecastFeedback:
         return tuple(map(max, self.calibration, self.max_abs))
 
 
+def _calibrated_net_curve(curve, margin, export):
+    """Net consumption or export before distribution across phases.
+
+    Only plain, fully calibrated quarter-hour series share this calculation.
+    Keep the general per-constraint logic for gaps, within-quarter extrema,
+    joint meter certificates and historical export corrections.
+    """
+    if (
+        margin is None or not isinstance(curve, SiteOutlook)
+        or curve.physical_min_kw or curve.physical_max_kw
+        or curve.programme_meter_bounds or curve.native_net_upper_kw
+        or (export and curve.passive_export_error_kw)
+    ):
+        return None
+    high, low = (2, 1) if export else (1, 2)
+    incoming, outgoing = curve.values[high], curve.values[low]
+    width = len(incoming)
+    if len(outgoing) != width:
+        return None
+    for flags in (curve.quality[1], curve.quality[2]):
+        if len(flags) != width or MISSING in flags or PERSISTENCE in flags:
+            return None
+    upper_error, lower_error = margin[high - 1], margin[low - 1]
+    # Preserve the scalar order of operations and max(0.0, -0.0).
+    result = []
+    for a, b in zip(incoming, outgoing):
+        lower = (b if b > 0.0 else 0.0) - lower_error
+        result.append(((a if a > 0.0 else 0.0) + upper_error) - (lower if lower > 0.0 else 0.0))
+    return tuple(result)
+
+
 def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=False):
     """Bounds conditional on the declared net-load error and equipment ratings.
 
@@ -785,7 +883,7 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
     from .reservation_inputs import _parts_by_sensor, live_rating_kw
 
     curves = {curve.site: curve for curve in snapshot.outlooks}
-    meters = {site: _parts_by_sensor(snapshot, site).get("self", {}) for site in curves}
+    meters = {}
     installed = {}
     for part in snapshot.observation_parts:
         if (part.sensor_type == "pv_monitor" and part.observation_id == "installed_power_kw"
@@ -793,6 +891,7 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
                 and math.isfinite(part.values[0]) and part.values[0] >= 0):
             installed.setdefault(part.owner_agent_id, []).append(part.values[0])
     result = {}
+    net_curves = {}
     for constraint in snapshot.constraints:
         site = constraint.owner_agent_id
         spec = registry.for_agent(site).constraints
@@ -822,6 +921,10 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
             rating = spec.get(name, {}).get("max")
             if phase:
                 rating = rating.get(phase[1]) if isinstance(rating, Mapping) else None
+            # A resolved rating already includes its meter evidence. Recover
+            # legacy limits only when needed, once per site and snapshot.
+            if site not in meters:
+                meters[site] = _parts_by_sensor(snapshot, site).get("self", {})
             rating = live_rating_kw(meters[site], rating, export=export, phase=phase[1] if phase else None)
         if rating is None:
             continue
@@ -838,7 +941,20 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
         if phase:
             weights = spec.get("background_phase_weights", {})
             share = weights.get(phase[1]) if isinstance(weights, Mapping) else None
+        # These values belong to this frame only. Each site/phase still
+        # applies its own published rating and the original phase weight.
+        if share is not None:
+            key = site, export
+            if key not in net_curves:
+                net_curves[key] = _calibrated_net_curve(curve, margin, export)
+            net = net_curves[key]
+            if net is not None:
+                maximum = float(rating)
+                result[constraint.constraint_id] = tuple(maximum - share * v for v in net)
+                continue
         bounds = []
+        low = getattr(curve, "physical_min_kw", ())
+        high = getattr(curve, "physical_max_kw", ())
         for load, pv, lq, pq in zip(
             curve.values[1], curve.values[2], curve.quality[1], curve.quality[2]
         ):
@@ -846,10 +962,16 @@ def reservation_envelopes(snapshot, registry, error_kw, *, frozen_calibration=Fa
             # passive demand or PV when calculating electrical headroom.
             load, pv = max(0.0, load), max(0.0, pv)
             lead = len(bounds)
-            low = getattr(curve, "physical_min_kw", ())
-            high = getattr(curve, "physical_max_kw", ())
-            load_min, pv_min = (max(0.0, row[lead]) for row in low) if low else (load, pv)
-            load_max, pv_max = (max(0.0, row[lead]) for row in high) if high else (load, pv)
+            if low:
+                load_lower, pv_lower = low
+                load_min, pv_min = max(0.0, load_lower[lead]), max(0.0, pv_lower[lead])
+            else:
+                load_min, pv_min = load, pv
+            if high:
+                load_upper, pv_upper = high
+                load_max, pv_max = max(0.0, load_upper[lead]), max(0.0, pv_upper[lead])
+            else:
+                load_max, pv_max = load, pv
             # Meter envelopes calibrated on quarter means cannot reduce an
             # observed within-quarter peak.
             constant = load_min == load_max and pv_min == pv_max

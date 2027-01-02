@@ -311,6 +311,18 @@ class InterfaceSnapshot:
         return self._parts_by_agent.get(agent_id, ())
 
     @cached_property
+    def _constraints_by_agent(self) -> Mapping[str, Tuple[LocalConstraint, ...]]:
+        # Group once per immutable frame. Keep the original solver row order,
+        # including inactive constraints, within each site.
+        grouped: dict[str, list[LocalConstraint]] = {}
+        for constraint in self.constraints:
+            grouped.setdefault(constraint.owner_agent_id, []).append(constraint)
+        return {site: tuple(rows) for site, rows in grouped.items()}
+
+    def constraints_for(self, agent_id: str) -> Tuple[LocalConstraint, ...]:
+        return self._constraints_by_agent.get(agent_id, ())
+
+    @cached_property
     def _groups_by_agent(self) -> Mapping[str, Tuple[ActionGroupInstance, ...]]:
         grouped: dict[str, list[ActionGroupInstance]] = {
             agent_id: [] for agent_id in self.agent_ids

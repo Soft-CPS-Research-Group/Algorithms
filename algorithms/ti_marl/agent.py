@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import time
 from collections import Counter
 from copy import deepcopy
@@ -22,6 +23,7 @@ from algorithms.runtime.randomness import training_job_seed
 from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
 from algorithms.ti_marl.contracts.compatibility import CompatibilitySignature
 from algorithms.ti_marl.contracts.models import LocalActionBundle, TypedTransition, canonical_value
+from algorithms.ti_marl.experiments.integrated import ACTION_ARMS, PROOF_ARMS
 from algorithms.ti_marl.learning.behavior_cloning import (
     TypedBehaviorCloningWarmStart,
 )
@@ -49,6 +51,31 @@ from algorithms.ti_marl.runtime.traces import BufferedTraceWriter
 
 if TYPE_CHECKING:
     from algorithms.comparators.rule_inputs import RuleInputs
+
+
+_TIMING_TRIAL_NAME = (
+    r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit|"
+    r"integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda|actioncuda|criticcuda|prefixcuda|actorfitcuda|groupcuda|assemblycuda|solvercuda|typedcuda)-(7220[34])"
+)
+
+
+def _boundary_bootstrap_trial(config, hyper):
+    """Only the isolated V5 development arm changes training-time critic calls."""
+    name = (config.get("metadata") or {}).get("run_name") or ""
+    trial = re.fullmatch(r"tm312-lab-gpu-boundary-(7220[34])(-e[345])?", name)
+    if not trial or trial[2]:
+        return False
+    hierarchy = hyper.get("hierarchy") or {}
+    if (
+        hyper.get("method_variant") != "V5-Choice-Critic"
+        or hierarchy.get("training_phase") != "local"
+        or hierarchy.get("signal") != "learned_per_site"
+        or (config.get("training") or {}).get("steps_between_training_updates", 1) != 1
+        or training_job_seed(config) != int(trial[1])
+        or (config.get("job") or {}).get("profile") != "train"
+    ):
+        raise ValueError("Unexpected configuration for the V5 boundary bootstrap experiment")
+    return True
 
 
 class TypedController(BaseAgent):
@@ -132,6 +159,36 @@ class TypedController(BaseAgent):
             from algorithms.comparators.operating_compiler import ComparatorCompiler
 
             compiler_class = ComparatorCompiler
+        table_trial = re.fullmatch(
+            r"tm312-lab-gpu-(tablesref|tables|tableaudit)-(7220[34])",
+            (config.get("metadata") or {}).get("run_name") or "",
+        )
+        if table_trial:
+            if (
+                self.method_variant != "V5-Choice-Critic"
+                or training_job_seed(config) != int(table_trial[2])
+                or (config.get("job") or {}).get("profile") != "train"
+            ):
+                raise ValueError("Unexpected configuration for the direct observation experiment")
+            if table_trial[1] == "tables":
+                from algorithms.ti_marl.experiments.direct_observations import DirectObservations
+
+                compiler_class = DirectObservations
+        from algorithms.ti_marl.experiments.integrated import (
+            FAST_ARMS,
+            optimized_training,
+            training_arm,
+        )
+
+        self._optimized_execution = optimized_training(config, hyper)
+        self._integrated_arm = (
+            "typedcuda" if self._optimized_execution else training_arm(config, hyper)
+        )
+        self._integrated_fast = self._integrated_arm in FAST_ARMS
+        if self._integrated_fast:
+            from algorithms.ti_marl.experiments.observation_fields import DirectFieldCompiler
+
+            compiler_class = DirectFieldCompiler
         self.compiler = compiler_class(
             contract_version=str(hyper.get("contract_version", "ti_marl_v1")),
             typed_interfaces_dir=str(hyper.get("typed_interfaces_dir", "")),
@@ -241,6 +298,19 @@ class TypedController(BaseAgent):
         if actor_cfg.get("stationary_outlook", "complete") != "complete":
             self.actor_constructor["stationary_outlook"] = actor_cfg["stationary_outlook"]
         self.actor = actor_class(self.compiler.type_registry, **self.actor_constructor).to(self.device)
+        neural_trial = re.fullmatch(
+            r"tm312-lab-gpu-neural-(7220[34])",
+            (config.get("metadata") or {}).get("run_name") or "",
+        )
+        if neural_trial:
+            if (
+                self.method_variant != "V5-Choice-Critic"
+                or self.actor_readout != "standard"
+                or training_job_seed(config) != int(neural_trial[1])
+                or (config.get("job") or {}).get("profile") != "train"
+            ):
+                raise ValueError("Unexpected configuration for the V5 neural replay experiment")
+            self.actor.skip_unused_replay_prefixes = True
         rolling = hyper.get("rolling_service_reserve")
         if rolling is None:
             rolling = self.actor_readout == "household_start"
@@ -503,6 +573,10 @@ class TypedController(BaseAgent):
             ),
             critic_loss=str(hyper.get("critic_loss", "huber")),
         )
+        if self._integrated_arm:
+            from algorithms.ti_marl.experiments.integrated import configure
+
+            configure(self)
         bc_cfg = hyper.get("behavior_cloning")
         self.behavior_cloning = None
         self._bc_teacher = None
@@ -633,6 +707,9 @@ class TypedController(BaseAgent):
         self._episode_ev_control: Counter[str] = Counter()
         self._current_episode = 0
         self._current_episode_is_training = False
+        self._boundary_bootstrap = (
+            self._integrated_fast or _boundary_bootstrap_trial(config, hyper)
+        )
 
     def _require_declared_electrical_service(self) -> None:
         """Fail before training when controllable members lack grid contracts.
@@ -801,6 +878,8 @@ class TypedController(BaseAgent):
         }
 
     def restore_topology_state(self, snapshot: Mapping[str, Any]) -> None:
+        if self._integrated_arm in ACTION_ARMS:
+            self.actor.release_decision_graphs()
         self.compiler.restore_state(snapshot["compiler"])
         self._building_names = tuple(snapshot["building_names"])
         self.codec.__dict__.clear()
@@ -954,6 +1033,8 @@ class TypedController(BaseAgent):
         if self.group_critic is not None:
             self.group_critic.eval()
         actor_options = {}
+        if self._integrated_arm in PROOF_ARMS and not deterministic:
+            actor_options["audit_witnesses"] = {}
         if self.thesis_method:
             actor_options["decision_deadline"] = self._decision_deadline
         if self._charger_only_rule is not None:
@@ -993,6 +1074,10 @@ class TypedController(BaseAgent):
         else:
             final_bundles = self.projector.project(self._current_snapshot, raw_bundles)
             self.projector.assert_feasible(self._current_snapshot, final_bundles)
+        if self._integrated_arm in ACTION_ARMS:
+            from algorithms.ti_marl.experiments.snapshot_json import prepare_snapshot
+
+            prepare_snapshot(self._current_snapshot)
         typed_commands = self.command_builder.build(
             self._current_snapshot,
             final_bundles,
@@ -1076,6 +1161,10 @@ class TypedController(BaseAgent):
             },
         }
         if self.thesis_method:
+            if "audit_witnesses" in actor_options:
+                # Private, single-decision scratch. Never include these arrays
+                # in the trace, a replay buffer, a checkpoint or a policy input.
+                self._pending["audit_witnesses"] = actor_options["audit_witnesses"]
             self._pending["prefix_traces"] = evaluation.traces
             self._pending["reservations"] = evaluation.diagnostics
             self._latest_diagnostics["TI_MARL/supervised_site_decisions"] = sum(
@@ -1402,13 +1491,17 @@ class TypedController(BaseAgent):
 
             community, adjustments = self._thesis_rewards(current, rewards)
             community_value = None
-            with torch.no_grad():
-                if adjustments:
-                    values, value = self.critic.prefix_values(following, include_community=True)
-                    community_value = float(value)
-                    next_values = {key: float(prefix[0]) for key, prefix in values.items()}
-                else:
-                    next_values = {key: float(value) for key, value in self.critic(following).items()}
+            next_values = None
+            if not self._boundary_bootstrap or self.learner.needs_bootstrap(
+                terminated=terminated, truncated=truncated, update_step=update_step
+            ):
+                with torch.no_grad():
+                    if adjustments:
+                        values, value = self.critic.prefix_values(following, include_community=True)
+                        community_value = float(value)
+                        next_values = {key: float(prefix[0]) for key, prefix in values.items()}
+                    else:
+                        next_values = {key: float(value) for key, value in self.critic(following).items()}
             step = PrefixStep(
                 current, self._pending["prefix_traces"], community, adjustments,
                 next_values, bool(terminated), bool(truncated),
@@ -1539,6 +1632,11 @@ class TypedController(BaseAgent):
         removed: set[str],
     ) -> None:
         bootstrap = set(current.agent_ids) & set(following.agent_ids) - removed
+        if self._integrated_arm in ACTION_ARMS:
+            from algorithms.ti_marl.experiments.snapshot_json import prepare_snapshot
+
+            prepare_snapshot(current)
+            prepare_snapshot(following)
         typed_transition = TypedTransition(
             snapshot_hash=current.snapshot_hash,
             next_snapshot_hash=following.snapshot_hash,
@@ -1588,6 +1686,8 @@ class TypedController(BaseAgent):
         self._pending = None
 
     def on_episode_end(self, *, episode: int, training: bool) -> None:
+        if self._integrated_arm in ACTION_ARMS:
+            self.actor.release_decision_graphs()
         if (
             self.behavior_cloning is not None
             and training
@@ -1613,6 +1713,10 @@ class TypedController(BaseAgent):
                 f"TI_MARL/train_{key}": float(value) for key, value in metrics.items()
             }
         self.trace_writer.flush()
+        timer = getattr(self.learner, "phase_timer", None)
+        if timer is not None:
+            self._latest_training_metrics.update(timer.metrics())
+            self.learner.phase_timer = None
 
     def set_training_progress_callback(
         self,
@@ -1628,8 +1732,14 @@ class TypedController(BaseAgent):
         self._training_progress_callback = callback
 
     def on_episode_start(self, *, episode: int, training: bool) -> None:
+        if self._integrated_arm in ACTION_ARMS:
+            self.actor.release_decision_graphs()
         self._current_episode = int(episode)
         self._current_episode_is_training = bool(training)
+        if self._integrated_arm and not self._optimized_execution:
+            from algorithms.ti_marl.experiments.ppo_timing import PhaseTimer
+
+            self.learner.phase_timer = PhaseTimer(self.device) if training else None
         if self._charger_only_rule is not None:
             self._charger_only_rule.rule.on_episode_start(episode=episode, training=training)
         if self.thesis_method:
@@ -1699,6 +1809,35 @@ class TypedController(BaseAgent):
                 else self.behavior_cloning.state_dict()
             ),
         }
+        name = (self.config.get("metadata") or {}).get("run_name") or ""
+        timed = re.fullmatch(_TIMING_TRIAL_NAME, name)
+        if self._optimized_execution:
+            if timed:
+                raise ValueError("Optimized jobs cannot save timing checkpoints")
+        elif self._integrated_arm and not timed:
+            raise ValueError("Missing integrated timing identity")
+        if timed:
+            arm, seed = timed[1], training_job_seed(self.config)
+            from algorithms.ti_marl.experiments.integrated import FAST_ARMS, check_identity
+
+            if self._integrated_arm or arm in (*FAST_ARMS, "integratedref"):
+                check_identity(self, arm)
+            if int(timed[2]) != seed or (
+                self._boundary_bootstrap != (arm in ("boundary", *FAST_ARMS))
+                or getattr(self, "_reuse_signal_snapshot", False) != (arm in ("reuse", *FAST_ARMS))
+                or getattr(self.actor, "skip_unused_replay_prefixes", False) != (arm in ("neural", *FAST_ARMS))
+            ):
+                raise ValueError("Unexpected timing campaign identity")
+            payload["lab"] = dict(arm=arm, seed=seed, run_name=name, version=1)
+            payload["lab_runtime"] = {
+                "device": self.device.type,
+                "gpu": torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else None,
+                "torch_threads": torch.get_num_threads(),
+                "torch_version": str(torch.__version__),
+            }
+            streams = getattr(self, "random_streams", None)
+            if streams is not None:
+                payload["lab_streams"] = streams.states
         # Replace the latest checkpoint atomically.  Apart from protecting a
         # previously valid checkpoint from interrupted writes, this lets the
         # checkpoint manager preserve episode boundaries with hard links:
@@ -1712,12 +1851,22 @@ class TypedController(BaseAgent):
         return str(path)
 
     def load_checkpoint(self, checkpoint_path: str) -> None:
+        if self._integrated_arm in ACTION_ARMS:
+            self.actor.release_decision_graphs()
         path = Path(checkpoint_path)
         if path.is_dir():
             path = path / "latest_checkpoint.pth"
         payload = torch.load(path, map_location=self.device, weights_only=False)
         if payload.get("format") != "ti_marl_checkpoint_v1":
             raise ValueError("Unsupported TIMARL checkpoint format")
+        name = (self.config.get("metadata") or {}).get("run_name") or ""
+        timed = re.fullmatch(_TIMING_TRIAL_NAME + r"(-e[345])?", name)
+        if "lab" in payload or timed:
+            if not timed or not timed[3] or payload.get("step") != 1631:
+                raise ValueError("Timing checkpoints are for matched evaluation only")
+            expected = dict(arm=timed[1], seed=int(timed[2]), run_name=name[:-3], version=1)
+            if payload.get("lab") != expected or training_job_seed(self.config) != expected["seed"]:
+                raise ValueError("Mismatched timing checkpoint")
         self.checkpoint_training_seed = training_job_seed(payload.get("configuration", {}))
         self.checkpoint_training_step = payload["step"]
         self.ev_initialisation_sha256 = payload.get("ev_initialisation_sha256")

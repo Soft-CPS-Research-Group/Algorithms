@@ -144,6 +144,20 @@ class MAPPOSettings(PPOSettings):
     gae_lambda: float = Field(default=1.0, ge=0, le=1)
 
 
+class SiteActorSettings(StrictModel):
+    actor_cuda: bool = Field(
+        default=True,
+        description=(
+            "Use CUDA for deterministic actor proposals when layer outputs match the CPU. "
+            "Set false to force CPU. Sampling and replay stay on CPU."
+        ),
+    )
+
+
+class FixedMAPPOSettings(MAPPOSettings, SiteActorSettings):
+    pass
+
+
 class AttentionSettings(MAPPOSettings):
     hidden_size: int = Field(default=128, gt=0)
     attention_heads: int = Field(default=4, gt=0)
@@ -170,7 +184,7 @@ class PaddedSettings(MAPPOSettings):
         return self
 
 
-class MADDPGSettings(ActorCriticSettings):
+class MADDPGSettings(ActorCriticSettings, SiteActorSettings):
     hidden_size: int = Field(default=256, gt=0)
     critic_lr: float = Field(default=0.001, gt=0, allow_inf_nan=False)
     replay_capacity: int = Field(default=200000, gt=0)
@@ -196,7 +210,7 @@ class MAPPOStage(AgentStage):
     algorithm: Literal["ThesisMAPPO"]
     count: Literal[1] = 1
     frozen: bool = False
-    hyperparameters: MAPPOSettings
+    hyperparameters: FixedMAPPOSettings
 
 
 class MATStage(MAPPOStage):
