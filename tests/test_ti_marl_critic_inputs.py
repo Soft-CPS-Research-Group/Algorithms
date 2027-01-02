@@ -288,6 +288,21 @@ def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, devic
             assert len(sites.plans) == 4
             assert len(sites.orders) == 6
             assert fitting.hits == len(steps) - 12
+            groups = [first.groups_for(s) for s in first.agent_ids]
+            routes = cache.entries[id(first)][1].connections
+
+            def layouts():
+                return sites._layouts(critic, first.agent_ids, groups, routes, steps[0].traces)
+
+            with patch.object(critic, "_sequence_graphs", sequences):
+                with patch.object(sequences, "supports", wraps=sequences.supports) as check:
+                    assert len(layouts()) == len(first.agent_ids)
+                    check.assert_called_once_with(critic)
+                with patch.object(critic.value_head[1], "approximate", "tanh"):
+                    assert layouts() is None
+                with patch.object(sequences, "max_length", 2):
+                    assert layouts() is None
+                assert layouts() is not None
         if fit:
             assert fitting.hits
             for flag in ("unresolved", "supervised"):

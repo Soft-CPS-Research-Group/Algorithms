@@ -371,7 +371,14 @@ def _programme(part, fields, now, hours, *, derive):
 
 def _policy_reading(part, update):
     if part.valid and (
-        (part.unit in {"fraction", "boolean"} and any(not 0 <= x <= 1 for x in part.values))
+        (
+            part.unit in {"fraction", "boolean"}
+            and (
+                not 0 <= part.values[0] <= 1
+                if len(part.values) == 1
+                else any(not 0 <= x <= 1 for x in part.values)
+            )
+        )
         or (
             part.observation_id
             in {

@@ -131,12 +131,12 @@ class CriticSequenceGraphs:
         hidden states and token projections are rebuilt on every critic call.
         """
         memory = critic.memory
-        if type(memory) is not PrefixMemory:
+        if not self.supports(critic):
             return
         width = memory.token.in_features
         padding = [0.0] * (-width % 4)
         weight = memory.token.weight
-        if weight.dtype != torch.float32 or torch.is_autocast_enabled():
+        if weight.dtype != torch.float32:
             return
         # Bound host staging to one transition even on a full rollout.
         for step in steps:
@@ -146,7 +146,7 @@ class CriticSequenceGraphs:
                 if (
                     type(trace) is not SiteTrace
                     or id(trace) in self.inputs
-                    or not self.accepts(critic, trace)
+                    or not self._fits(trace)
                     or any(type(c) is not Choice for c in trace.choices)
                 ):
                     continue
@@ -171,7 +171,8 @@ class CriticSequenceGraphs:
         self.plans.clear()
         self.inputs.clear()
 
-    def accepts(self, critic, trace):
+    @staticmethod
+    def supports(critic):
         # A custom memory can add a per-choice residual. A different head
         # can change activation or ordering. Leave those implementations eager.
         head = critic.value_head
@@ -184,8 +185,13 @@ class CriticSequenceGraphs:
             and head[1].approximate == "none"
             and not torch.is_autocast_enabled()
             and critic.memory.key.weight.dtype == torch.float32
-            and sum(c.stage != "inapplicable" for c in trace.choices) < self.max_length
         )
+
+    def _fits(self, trace):
+        return sum(c.stage != "inapplicable" for c in trace.choices) < self.max_length
+
+    def accepts(self, critic, trace):
+        return self.supports(critic) and self._fits(trace)
 
     def values(self, critic, state, context, trace, query):
         packed = self.inputs.get(id(trace))

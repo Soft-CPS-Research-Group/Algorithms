@@ -79,8 +79,8 @@ def test_variable_groups_repeat_live_weights_and_split_gradients(cuda):
             outputs.append(torch.stack(tokens))
         return tuple(outputs)
 
-    def prepare():
-        return cache.prepare(critic, x, lengths, groups)
+    def prepare(*, matrix=False):
+        return cache.prepare(critic, x, lengths, groups, matrix=matrix)
 
     try:
         with torch.no_grad():
@@ -99,8 +99,14 @@ def test_variable_groups_repeat_live_weights_and_split_gradients(cuda):
             def gradients(outputs):
                 return torch.autograd.grad(outputs[::-1], (x, weight), upstream[::-1])
 
-            _assert_same_bits(gradients(eager), gradients(captured))
-        assert cache.hits == 3 and len(cache.plans) == 1
+            expected = gradients(eager)
+            _assert_same_bits(expected, gradients(captured))
+            matrix = prepare(matrix=True)
+            _assert_same_bits(torch.cat(eager), matrix)
+            _assert_same_bits(
+                expected, torch.autograd.grad(matrix, (x, weight), torch.cat(upstream))
+            )
+        assert cache.hits == 6 and len(cache.plans) == 1
         with torch.no_grad():
             weight.add_(0.25)
             x.neg_()
@@ -216,9 +222,11 @@ def test_fixed_groups_replay_current_weights_in_repeated_ppo(cuda):
         repeats=2,
     )
     assert "replay_critic_fixed_hits" not in reports["solvercuda"]
+    assert "replay_critic_matrix_hits" not in reports["solvercuda"]
     row = reports["typedcuda"]
-    assert row["replay_critic_fixed_hits"] == row["steps"]
-    assert row["repetitions"][0]["replay_critic_fixed_hits"] == row["steps"]
+    for result in (row, *row["repetitions"]):
+        assert result["replay_critic_fixed_hits"] == row["steps"]
+        assert 0 < result["replay_critic_matrix_hits"] <= result["replay_critic_fit_hits"]
 
 
 def test_release_only_growing_idle_segments_of_one_native_device():
@@ -258,8 +266,8 @@ def test_interrupted_group_replay_releases_graphs(cuda):
     seen = []
     original = CriticGroupGraphs.prepare
 
-    def interrupt(cache, critic, *args):
-        result = original(cache, critic, *args)
+    def interrupt(cache, critic, *args, **kwargs):
+        result = original(cache, critic, *args, **kwargs)
         if result is not None:
             seen.append((cache, critic))
             raise RuntimeError("group replay interrupted")
