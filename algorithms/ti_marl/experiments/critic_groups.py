@@ -81,7 +81,7 @@ class CriticGroupGraphs:
         self.fixed_hits = 0
         self.memory_limited = False
 
-    def prepare(self, critic, selected, lengths, groups, *, fixed=False):
+    def prepare(self, critic, selected, lengths, groups, *, fixed=False, matrix=False):
         weight = critic.group_type.weight
         training = not fixed
         if (
@@ -130,7 +130,8 @@ class CriticGroupGraphs:
                 return None
             plan = self.plans[key] = _Plan(self.stream, selected, weight, indices, lengths)
         self.hits += 1
-        return _Groups.apply(plan, selected, weight).split(tuple(map(len, groups)))
+        tokens = _Groups.apply(plan, selected, weight)
+        return tokens if matrix else tokens.split(tuple(map(len, groups)))
 
     def close(self):
         if self.stream is not None:

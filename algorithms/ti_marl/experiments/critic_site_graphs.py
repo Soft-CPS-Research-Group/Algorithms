@@ -303,24 +303,31 @@ class CriticSiteGraphs:
             return
         self.stream = _capture_stream(device)
 
-    def _layout(self, critic, context, route, trace):
+    def _sequences(self, critic):
+        # The memory, head and precision are common to one prefix_values call.
+        # Recheck them on the next call, even on a hit in the layout plans.
         sequences = critic._sequence_graphs
         if (
             self.stream is None
-            or route is None
-            or not context
-            or not trace.order
             or sequences is None
-            or not sequences.accepts(critic, trace)
+            or not sequences.supports(critic)
             or torch.is_inference_mode_enabled()
             or not critic.memory.order_encoder.training
         ):
+            return None
+        return sequences
+
+    def _layout(self, sequences, context, route, trace):
+        if sequences is None or route is None or not context or not trace.order:
             return None
         packed = sequences.inputs.get(id(trace))
         if packed is None:
             return None
         features, picks = packed
-        if not 1 <= len(features) <= 6 or len(context) > 6:
+        # prepare stores one feature row per applicable choice, including
+        # forced choices. Skipped positions are represented only in picks.
+        length = len(features)
+        if not 1 <= length <= 6 or length >= sequences.max_length or len(context) > 6:
             return None
         indices = {k: j for j, k in enumerate(context)}
         order = tuple(indices[k] for k in trace.order)
@@ -361,10 +368,13 @@ class CriticSiteGraphs:
         return (*route, self.orders[order])
 
     def _layouts(self, critic, sites, groups, routes, traces):
+        sequences = self._sequences(critic)
+        if sequences is None:
+            return None
         layouts = []
         for site, row, route in zip(sites, groups, routes, strict=True):
             ids = tuple(g.group_id for g in row)
-            layout = self._layout(critic, ids, route, traces[site])
+            layout = self._layout(sequences, ids, route, traces[site])
             if layout is None or layout.key not in self.plans or len(set(ids)) != len(ids):
                 return None
             layouts.append(layout)
@@ -422,7 +432,9 @@ class CriticSiteGraphs:
 
     def values(self, critic, context, route, trace, queries, i, step=None):
         layout = (
-            step.layouts[i] if step is not None else self._layout(critic, context, route, trace)
+            step.layouts[i]
+            if step is not None
+            else self._layout(self._sequences(critic), context, route, trace)
         )
         if layout is None:
             return None

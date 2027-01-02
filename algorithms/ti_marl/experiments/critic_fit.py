@@ -32,6 +32,7 @@ class CriticFit:
         self.adders = {}
         self.totals = ()
         self.hits = 0
+        self.matrix_hits = 0
 
     def begin(self, step, target, batch, *, return_values=True):
         if (
@@ -131,13 +132,15 @@ class _Transition:
         self.ready = False
 
     @torch.no_grad()
-    def evaluate(self, sites, groups, routes, step):
+    def evaluate(self, sites, groups, routes, step, matrices=None):
         graphs = self.owner.graphs
         terms = self.scale.new_empty(len(sites))
         outputs = {}
         loaded = {} if graphs.typed else None
         self.inputs = []
         self.grads = []
+        if matrices is not None:
+            local_rows = [None] * len(sites)
         # Match the reverse creation order of the packed site autograd nodes.
         # Keep each use of token and attention weights in the original order.
         last = len(sites) - 1
@@ -160,9 +163,26 @@ class _Transition:
             terms[i].copy_(plan.term)
             n = plan.n
             local = plan.local.clone().split(plan.segments[:3])
-            self.inputs.extend((groups[i], step.initial[i], step.queries[i]))
-            self.grads.extend((local[0].view_as(groups[i]), local[1], local[2]))
+            if matrices is None:
+                self.inputs.extend((groups[i], step.initial[i], step.queries[i]))
+                self.grads.extend((local[0].view_as(groups[i]), local[1], local[2]))
+            else:
+                local_rows[i] = local
             self.owner.accumulate(plan, first=i == last)
+        if matrices is not None:
+            # The prior split and unbind backward nodes only concatenate their
+            # gradients in site order. Preserve both query edges separately.
+            tokens, queries = matrices
+            token_grad, initial_grad, query_grad = zip(*local_rows, strict=True)
+            self.inputs.extend((tokens, queries, queries))
+            self.grads.extend(
+                (
+                    torch.cat(token_grad).view_as(tokens),
+                    torch.stack(initial_grad),
+                    torch.stack(query_grad),
+                )
+            )
+            self.owner.matrix_hits += 1
         edges = step.edges[n]
         self.inputs.extend((edges[0], edges[1], edges[n], edges[n + 1]))
         # A subsequent transition must never overwrite a leaf's .grad.

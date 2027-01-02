@@ -1112,15 +1112,21 @@ class PrefixCritic(nn.Module):
         remaining_sites = sites
         if fitting:
             fit_groups = []
+            matrices = None
         if prepared is not None and prepared.disjoint is not None:
             picks, counts = prepared.disjoint
             rows = encoded[picks]
             if fitting and self._site_inputs.group_graphs is not None:
+                matrix = self._site_graphs.typed
                 captured = self._site_inputs.group_graphs.prepare(
-                    self, rows, counts, groups_by_site
+                    self, rows, counts, groups_by_site, matrix=matrix
                 )
                 if captured is not None:
-                    fit_groups = captured
+                    if matrix:
+                        matrices = (captured, queries)
+                        fit_groups = captured.detach().split(tuple(map(len, groups_by_site)))
+                    else:
+                        fit_groups = captured
                     remaining_sites = ()
             elif (
                 not torch.is_grad_enabled()
@@ -1203,7 +1209,7 @@ class PrefixCritic(nn.Module):
             prefix_values = self.value_head(torch.stack(states)).squeeze(-1)
             values[site] = prefix_values[prefix_indices]
         if fitting:
-            values = _fit.evaluate(sites, fit_groups, prepared.connections, packed_step)
+            values = _fit.evaluate(sites, fit_groups, prepared.connections, packed_step, matrices)
         if include_community:
             base_context = community if self.centralised else local.mean(dim=0)
             return values, self.community_reward_value(base_context).squeeze(-1)
