@@ -1,18 +1,39 @@
-"""Site-local compilation of the reference rules' operating limits."""
+"""Direct observation and site-local limits for Chapter 7 comparators."""
 
 from collections import defaultdict
+from copy import copy
 from dataclasses import dataclass, replace
-from functools import partial
-from itertools import groupby
-from math import copysign
-from operator import attrgetter
+from math import isfinite
 
 import numpy as np
 
-from algorithms.comparators.observed_view import released_field
-from algorithms.comparators.operating_compiler import ComparatorCompiler
+from algorithms.comparators.observed_view import policy_normalisation, released_field
+from algorithms.comparators.operating_compiler import ComparatorCompiler, _by_owner
 from algorithms.ti_marl.contracts.enums import EventDomain
+from algorithms.ti_marl.contracts.models import ObservationPart
 from algorithms.ti_marl.runtime.adapters import SimulatorAdapter
+
+_PLAIN_READING = "__dict__" in vars(ObservationPart) and not hasattr(
+    ObservationPart, "__post_init__"
+)
+
+
+def _copy_reading(part, changes):
+    """Shallow structural copy of one immutable scalar observation.
+
+    ObservationPart is a plain frozen data record. All fields are constructor
+    fields and its nested values are immutable. Copy the field dictionary in
+    one operation, keeping the previous snapshot and any signed zeros intact.
+    """
+    if (
+        not _PLAIN_READING
+        or type(part) is not ObservationPart
+        or not changes.keys() <= vars(part).keys()
+    ):
+        return replace(part, **changes)
+    result = object.__new__(ObservationPart)
+    object.__setattr__(result, "__dict__", vars(part) | changes)
+    return result
 
 
 @dataclass(frozen=True)
@@ -23,51 +44,89 @@ class _Layout:
     rows: dict
     owners: dict
     withheld: set
-    evidence: dict
     shapes: dict
 
 
-@dataclass(frozen=True)
+@dataclass
 class _TablePlan:
-    """Bindings validated by the reference reader, before any derived quantities."""
+    """Reference-validated columns and paths, before any derived quantities."""
 
     layout: _Layout
-    health: dict
-    columns: tuple
+    connections: dict
+    columns: list
     paths: dict
     actuators: set
     sensors: set
 
-    def read(self, tables):
-        readings = []
-        for part, source in self.columns:
+    def __post_init__(self):
+        # Gather each table once. Only changed scalars need new immutable
+        # records. Compare float64 bits so a transition to -0.0 is visible.
+        indices = defaultdict(list)
+        for pos, (part, source) in enumerate(self.columns):
             if source is not None:
                 table, row, column = source
-                value = float(tables[table][row, column])
-                original = part.values[0]
-                if value != original or (
-                    value == 0 and copysign(1, value) != copysign(1, original)
-                ):
-                    part = replace(part, values=(value,))
-            readings.append(part)
-        # Both release and the service ledger update path health in place.
-        return readings, self.paths.copy(), set(), self.actuators, self.sensors
+                indices[table].append((row, column, pos, part.values[0]))
+        self.parts = [part for part, _ in self.columns]
+        self.masked = {}
+        self.gathers = {}
+        for table, records in indices.items():
+            rows, cols, positions, values = zip(*records, strict=True)
+            self.gathers[table] = (
+                np.asarray(rows, dtype=np.intp),
+                np.asarray(cols, dtype=np.intp),
+                positions,
+                np.asarray(values, dtype=np.float64).view(np.uint64),
+            )
+
+    def read(self, tables):
+        for table, (rows, cols, positions, previous) in self.gathers.items():
+            values = np.asarray(tables[table], dtype=np.float64)[rows, cols]
+            bits = values.view(np.uint64)
+            for i in np.flatnonzero(bits != previous).tolist():
+                pos = positions[i]
+                self.parts[pos] = _copy_reading(self.parts[pos], {"values": (float(values[i]),)})
+            previous[:] = bits
+        # The next frame can replace slots, and release and the service
+        # ledger update path health in place. Keep earlier snapshots intact.
+        return self.parts.copy(), self.paths.copy(), set(), self.actuators, self.sensors
 
 
 class _RuleAdapter(SimulatorAdapter):
-    """Only the in-process RBC compiler may consume a frame backed by entity tables."""
+    """Only the attached compiler may consume a frame backed by entity tables."""
 
     plan = None
     layout = None
     direct = False
     tables = None
     full_samples = None
+    _owner_registry = None
+
+    @staticmethod
+    def _finite(value):
+        # SimulatorAdapter converts each table cell to a Python float first.
+        number = float(value)
+        return number if isfinite(number) else 0.0
+
+    def _owner_for_target(self, target_type, target_id):
+        # A connection event can be repeated every interval. Its target is
+        # resolved by the commissioned bindings, independently of live edges.
+        if self._owner_registry != self.registry.registry_hash:
+            self._owner_registry = self.registry.registry_hash
+            self._owners_by_target = {}
+        key = target_type, target_id
+        if key not in self._owners_by_target:
+            owner = super()._owner_for_target(target_type, target_id)
+            if owner is not None:
+                self._owners_by_target[key] = owner
+            return owner
+        return self._owners_by_target[key]
 
     def _samples(self, payload, rows, owners, agents, now, evidence, links, withheld):
         if self.direct:
             tables = payload.get("tables", {})
             if (
                 not links
+                and "*" not in evidence
                 and all(
                     item.event_domain == EventDomain.ASSET_CONNECTION and not item.fault_mode
                     for items in evidence.values()
@@ -77,7 +136,7 @@ class _RuleAdapter(SimulatorAdapter):
                     isinstance(t, np.ndarray)
                     and t.ndim == 2
                     and t.dtype.kind in "bifu"
-                    and np.isfinite(t).all()
+                    and np.isfinite(np.asarray(t, dtype=np.float64)).all()
                     for t in tables.values()
                 )
             ):
@@ -87,25 +146,19 @@ class _RuleAdapter(SimulatorAdapter):
                     payload["meta"].get("topology_version"),
                     agents,
                     rows,
-                    owners,
+                    {key: site for key, site in owners.items() if key[0] != "ev"},
                     withheld,
-                    evidence,
                     {k: v.shape for k, v in tables.items()},
                 )
                 if self.plan is not None and self.plan.layout == self.layout:
                     # The compiler still derives health, commitments and limits on
                     # every frame. Defer sample objects until it knows the health.
-                    self.full_samples = partial(
-                        super()._samples,
-                        payload,
-                        rows,
-                        owners,
-                        agents,
-                        now,
-                        evidence,
-                        links,
-                        withheld,
-                    )
+                    read = super()._samples
+
+                    def read_sites(sites):
+                        return read(payload, rows, owners, sites, now, evidence, links, withheld)
+
+                    self.full_samples = read_sites
                     return ()
             else:
                 self.plan = None
@@ -113,22 +166,75 @@ class _RuleAdapter(SimulatorAdapter):
 
     def attach_entity_specs(self, *args, **kwargs):
         self.plan = None
+        self._owner_registry = None
         super().attach_entity_specs(*args, **kwargs)
 
 
-def _by_owner(items):
-    sites = defaultdict(list)
-    for item in items:
-        sites[item.owner_agent_id].append(item)
-    return sites
-
-
-class RuleCompiler(ComparatorCompiler):
+class DirectComparatorCompiler(ComparatorCompiler):
     """Keep global evidence and the service ledger, index local readings once per pass."""
+
+    def update_reading(self, part, **changes):
+        # The release path masks invalid readings with a canonical +0.0.
+        # Reuse only the last identical mask on the exact immutable input.
+        # A rebind replaces the table plan, including this bounded cache.
+        plan = self.adapter.plan
+        if plan is None or not self.adapter.direct or changes.get("valid") is not False:
+            return _copy_reading(part, changes)
+        previous = plan.masked.get(part.part_id)
+        if previous is not None and previous[0] is part and previous[1] == changes:
+            return previous[2]
+        result = _copy_reading(part, changes)
+        plan.masked[part.part_id] = part, changes, result
+        return result
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.adapter = _RuleAdapter(self.interface_registry, bindings=self.simulator_bindings)
+        self._safety_inputs = {}
+        self._inventory_layout = None
+        self._module_layout = None
+        self._dependency_registry = None
+
+    def _dependencies(self):
+        # Dependency descriptions contain only commissioned interface data.
+        # Their evaluation against live path health still runs on every step.
+        registry = self.interface_registry.registry_hash
+        if self._dependency_registry != registry:
+            self._declared_dependencies = super()._dependencies()
+            self._dependency_registry = registry
+        return self._declared_dependencies
+
+    def _entities(self, items):
+        # Only the adapter's table frames have a validated layout and always
+        # active inventory rows. External frames may change individual flags.
+        layout = self.adapter.layout
+        if layout is None:
+            return super()._entities(items)
+        if self._inventory_layout != layout:
+            self._public_entities = super()._entities(items)
+            self._inventory_layout = layout
+        return self._public_entities
+
+    def _modules(self, items):
+        layout = self.adapter.layout
+        if layout is None:
+            return super()._modules(items)
+        if self._module_layout != layout:
+            self._public_modules = super()._modules(items)
+            self._module_layout = layout
+        return self._public_modules
+
+    def reset_runtime_state(self, **kwargs):
+        super().reset_runtime_state(**kwargs)
+        self.adapter.plan = None
+
+    def restore_state(self, payload):
+        super().restore_state(payload)
+        self.adapter.plan = None
+
+    def load_checkpoint_state(self, payload):
+        super().load_checkpoint_state(payload)
+        self.adapter.plan = None
 
     def compile(self, payload):
         self.adapter.direct = True
@@ -140,22 +246,100 @@ class RuleCompiler(ComparatorCompiler):
             self.adapter.direct = False
             self.adapter.layout = None
 
+    def _connections(self, frame, targets, assessments):
+        """Track both ends of a move, including a disappearing report or recovery."""
+        by_site = {site: [] for site in frame.active_agent_ids}
+        owners = defaultdict(set)
+        for entity in frame.entities:
+            if entity.entity_type not in {"charger", "ev"}:
+                continue
+            site = entity.owner_agent_id
+            sites = owners[entity.entity_id]
+            if site is not None:
+                if site not in by_site:
+                    return None
+                sites.add(site)
+                by_site[site].append(
+                    (entity.entity_id, entity.connected_ev_id, entity.related_entity_ids)
+                )
+        for target, events in targets.items():
+            if target not in owners:
+                return None
+            sites = owners[target]
+            sites.update(e.agent_id for e in events if e.agent_id is not None)
+            # An unbound EV can stay in the inventory after unplugging.
+            # Its old owner loses both the edge and the event.
+            if any(site not in by_site for site in sites):
+                return None
+            for event in events:
+                assessment = assessments.get(self.health_deriver.subject_id(event))
+                state = assessment.state if assessment is not None else None
+                for site in sites:
+                    by_site[site].append((event, state))
+        return by_site
+
     def _operating_inputs(self, frame, samples, targets, links, assessments):
         layout = self.adapter.layout
         if layout is None:
             return super()._operating_inputs(frame, samples, targets, links, assessments)
-        health = {key: item.state for key, item in assessments.items()}
+        connections = self._connections(frame, targets, assessments)
         plan = self.adapter.plan
-        if plan is not None and plan.layout == layout:
-            if plan.health == health:
-                return plan.read(self.adapter.tables)
-            # A recovering sensor can change state even with identical evidence.
-            samples = {sample.sample_id: sample for sample in self.adapter.full_samples()}
+        if self.adapter.full_samples is not None:
+            if connections is not None:
+                dirty = tuple(
+                    site for site in layout.agents if plan.connections[site] != connections[site]
+                )
+                if not dirty:
+                    return plan.read(self.adapter.tables)
+                if len(dirty) < len(layout.agents):
+                    updated = self._refresh_sites(
+                        plan, dirty, connections, frame, targets, links, assessments
+                    )
+                    if updated is not None:
+                        self.adapter.plan = updated
+                        return updated.read(self.adapter.tables)
+            samples = {s.sample_id: s for s in self.adapter.full_samples(layout.agents)}
         inputs = super()._operating_inputs(frame, samples, targets, links, assessments)
         allowed, paths, notices, actuators, sensors = inputs
         self.adapter.plan = None
+        if connections is not None and not notices:
+            self.adapter.plan = _TablePlan(
+                layout,
+                connections,
+                self._columns(layout, allowed, samples),
+                paths.copy(),
+                actuators,
+                sensors,
+            )
+        return inputs
+
+    def _refresh_sites(self, plan, sites, connections, frame, targets, links, assessments):
+        # Restrict only the reference reader's iteration. Keep the full
+        # inventory, evidence and health history. Never narrow the compiler
+        # used for commitments, safety, constraints or the next frame.
+        changed = set(sites)
+        reader = copy(self)
+        reader._observation_plan = tuple(p for p in self._observation_plan if p[0] in changed)
+        reader._action_plan = tuple(p for p in self._action_plan if p[0] in changed)
+        samples = {s.sample_id: s for s in self.adapter.full_samples(sites)}
+        allowed, paths, notices, actuators, sensors = ComparatorCompiler._operating_inputs(
+            reader, replace(frame, active_agent_ids=sites), samples, targets, links, assessments
+        )
         if notices:
-            return inputs
+            return None
+        columns = [c for c in plan.columns if c[0].owner_agent_id not in changed]
+        columns.extend(self._columns(plan.layout, allowed, samples))
+        columns.sort(key=lambda c: c[0].part_id)
+        return _TablePlan(
+            plan.layout,
+            connections,
+            columns,
+            plan.paths | paths,
+            {a for a in plan.actuators if a[0] not in changed} | actuators,
+            {s for s in plan.sensors if s[0] not in changed} | sensors,
+        )
+
+    def _columns(self, layout, allowed, samples):
         indices = {
             (kind, feature): i
             for kind, table in self.entity_specs["tables"].items()
@@ -172,23 +356,63 @@ class RuleCompiler(ComparatorCompiler):
                 kind = sample.source_entity_type
                 row = layout.rows[kind, sample.source_entity_id]
                 source = kind, row, indices[kind, sample.source_feature]
+            # The scale depends only on the commissioned unit and name.
+            # Keep raw values here. Range checks, masking and derivation
+            # still run at release time, including on an unchanged column.
+            if not self.native_policy_price_only:
+                part = policy_normalisation(part, self.update_reading)
             columns.append((part, source))
-        self.adapter.plan = _TablePlan(
-            layout, health, tuple(columns), paths.copy(), actuators, sensors
-        )
-        return inputs
+        return columns
+
+    def _default_fail_safe(self, group, actuator, interface, parts, health):
+        # The default closure reads grid paths, connection and service fields.
+        # Storage and community checks retain their sensor readings. All
+        # explicit actuator dependencies have already run on the full schema.
+        original, reduced = self._safety_inputs.get(interface.agent_id, (None, None))
+        if original is not interface:
+            sensors = tuple(
+                sensor
+                if sensor.sensor_type == "building_meter"
+                else replace(
+                    sensor,
+                    observations=tuple(
+                        obs
+                        for obs in sensor.observations
+                        if obs.observation_id == "connected_state"
+                        or any(
+                            word in obs.observation_id for word in ("soc", "departure", "schedule")
+                        )
+                    ),
+                )
+                for sensor in interface.sensors
+            )
+            reduced = replace(interface, sensors=sensors)
+            self._safety_inputs[interface.agent_id] = interface, reduced
+        return super()._default_fail_safe(group, actuator, reduced, parts, health)
 
     def _apply_safety(self, frame, groups, parts, path_health, evidence, assessments):
-        readings = _by_owner(parts)
-        checked, log = [], []
-        # Preserve the incoming order, including for non-contiguous owners.
-        for site, batch in groupby(groups, attrgetter("owner_agent_id")):
-            local, events = super()._apply_safety(
-                frame, tuple(batch), readings[site], path_health, evidence, assessments
-            )
-            checked.extend(local)
-            log.extend(events)
-        return tuple(checked), tuple(log)
+        # The comparator's grid closure uses the directional paths in path_health.
+        # Keep the actual readings used by the remaining defaults and by recovery
+        # of an unconfirmed output. Explicit dependencies still see every path.
+        readings = defaultdict(list)
+        for part in parts:
+            field = part.observation_id
+            if (
+                part.scope == "community"
+                or field
+                in {
+                    "connected_state",
+                    "applied_power_kw",
+                    "last_applied_power_kw",
+                    "current_step_power_kw",
+                }
+                or "soc" in field
+                or "departure" in field
+                or "schedule" in field
+            ):
+                readings[part.owner_agent_id].append(part)
+
+        return self._safety_by_site(frame, groups, readings, path_health, evidence, assessments)
 
     def _constraints(self, frame, samples, groups, parts):
         readings = _by_owner(parts)
@@ -206,3 +430,14 @@ class RuleCompiler(ComparatorCompiler):
                 )
             )
         return tuple(limits)
+
+
+class RuleCompiler(DirectComparatorCompiler):
+    """Only the reference RBCs may omit reservation rows for the electrical audit."""
+
+    reservation_constraints = True
+
+    def _constraints(self, frame, samples, groups, parts):
+        if not self.reservation_constraints:
+            return ()
+        return super()._constraints(frame, samples, groups, parts)

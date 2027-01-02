@@ -224,6 +224,14 @@ class ProjectConfig(BaseModel):
                 raise ValueError(
                     "Multiple simulators currently support MADDPG without an external teacher or base policy"
                 )
+        if self.tracking.action_audit_decision_timing and self.tracking.action_audit is None:
+            raise ValueError("tracking.action_audit_decision_timing requires tracking.action_audit")
+        if self.tracking.action_audit_scope == "electrical" and (
+            self.tracking.action_audit is None
+            or len(self.pipeline) != 1
+            or self.pipeline[0].algorithm not in {"ThesisLocalRBC", "ThesisCommunityRBC"}
+        ):
+            raise ValueError("Electrical-only auditing requires action_audit and a thesis RBC")
         if self.tracking.action_audit is not None and (
             self.simulator.interface != "entity"
             or self.simulator.central_agent
@@ -295,6 +303,11 @@ class ProjectConfig(BaseModel):
                 if self.simulator.central_agent:
                     raise ValueError("TIMARL requires simulator.central_agent=false")
                 hierarchy = stage.hyperparameters.hierarchy
+                if stage.hyperparameters.optimized_execution and self.job.profile == "train":
+                    if self.training.steps_between_training_updates != 1:
+                        raise ValueError("optimized_execution requires an update every step")
+                    if (self.metadata.run_name or "").startswith("tm312-lab-gpu-"):
+                        raise ValueError("optimized_execution cannot override a timing trial")
                 if hierarchy is not None and hierarchy.training_phase == "coordinator":
                     if not self.checkpointing.resume_training or not (
                         self.checkpointing.checkpoint_local_path
@@ -462,12 +475,23 @@ class ProjectConfig(BaseModel):
     def to_dict(self) -> Dict[str, Any]:
         """Return a plain dictionary using original key names (aliases)."""
         payload = self.model_dump(by_alias=True)
+        # Omit inactive options so pre-existing resolved recipes keep their identity.
+        tracking = payload["tracking"]
+        if tracking.get("action_audit_scope") == "full":
+            tracking.pop("action_audit_scope")
+        if not tracking.get("action_audit_decision_timing"):
+            tracking.pop("action_audit_decision_timing", None)
+        encoding = payload["simulator"]["entity_encoding"]
+        if not encoding.get("batch_transfer"):
+            encoding.pop("batch_transfer", None)
         for stage in payload.get("pipeline", []) or []:
             if not isinstance(stage, dict):
                 continue
             if stage.get("forecast_observations") is None:
                 stage.pop("forecast_observations", None)
             hyperparameters = stage.get("hyperparameters")
+            if stage["algorithm"] == "TIMARL" and not hyperparameters.get("optimized_execution"):
+                hyperparameters.pop("optimized_execution", None)
             if isinstance(hyperparameters, dict) and agent_spec(
                 stage["algorithm"]
             ).configuration.endswith(":RuleBasedAlgorithmConfig"):

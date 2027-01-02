@@ -36,15 +36,28 @@ class _Propagate(torch.autograd.Function):
 
 
 class _Plan:
-    def __init__(self, module, stream, tokens, prepared):
+    def __init__(self, module, stream, tokens, prepared, inference=False):
         self.forward_graph = torch.cuda.CUDAGraph()
         self.backward_graph = torch.cuda.CUDAGraph()
         caller = torch.cuda.current_stream(tokens.device)
         stream.wait_stream(caller)
-        with torch.cuda.stream(stream), torch.enable_grad():
+        with torch.cuda.stream(stream), torch.set_grad_enabled(not inference):
             self.prepared = tuple(torch.zeros_like(x) for x in prepared)
             self.strides = tuple(x.stride() for x in self.prepared)
             self.tokens = torch.zeros_like(tokens)
+            if inference:
+                # The decision owner finishes preparing every site before
+                # dispatch. No backward or autograd leaves are needed here.
+                for _ in range(3):
+                    module._propagate(self.tokens, self.prepared)
+                stream.synchronize()
+                self.forward_graph.capture_begin()
+                try:
+                    self.output = module._propagate(self.tokens, self.prepared)
+                finally:
+                    self.forward_graph.capture_end()
+                caller.wait_stream(stream)
+                return
             self.upstream = torch.zeros_like(tokens)
             x = self.tokens.detach().requires_grad_()
             block = GraphCall(module, "_propagate")
@@ -121,7 +134,8 @@ def _standard(module):
 class ConstraintGraphs:
     """Bounded, serial CUDA plans for a single module in one PPO phase."""
 
-    def __init__(self, module):
+    def __init__(self, module, *, inference=False, stream=None):
+        self.inference = inference
         self.plans = {}
         self.counts = Counter()
         self.hits = 0
@@ -144,7 +158,12 @@ class ConstraintGraphs:
             or self._hooks()
         ):
             return
-        self.stream = _capture_stream(self.device)
+        # Reuse the owner's cuBLAS workspace across decisions when possible.
+        self.stream = (
+            stream
+            if inference and stream is not None and stream.device == self.device
+            else _capture_stream(self.device)
+        )
 
     def _hooks(self):
         return (
@@ -165,6 +184,7 @@ class ConstraintGraphs:
     def run(self, tokens, prepared):
         if (
             self.stream is None
+            or (self.inference and torch.is_grad_enabled())
             or torch.is_autocast_enabled()
             or torch.is_inference_mode_enabled()
             or prepared is None
@@ -201,7 +221,9 @@ class ConstraintGraphs:
             self.counts[key] += 1
             if self.counts[key] < 4 or not _standard(self.module):
                 return None
-            plan = self.plans[key] = _Plan(self.module, self.stream, tokens, prepared)
+            plan = self.plans[key] = _Plan(
+                self.module, self.stream, tokens, prepared, self.inference
+            )
         # In particular the equipment matrix may have a transposed layout.
         if any(t.stride() != stride for t, stride in zip(prepared, plan.strides)):
             return None

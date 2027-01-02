@@ -12,6 +12,7 @@ from algorithms.agents.baseline_policies import NormalTargetPolicy
 from algorithms.comparators.constructor import MODES
 from algorithms.comparators.hybrid_layout import (
     InventoryLayout,
+    OffPolicyInventory,
     PaddedInventory,
     bundles_for,
     inventory_masks,
@@ -156,14 +157,15 @@ class HybridComparator(ComparatorInterface):
 
     def _initialise(self):
         if self.layout is None:
+            inventory = OffPolicyInventory if self.off_policy else InventoryLayout
             if self.changed_inventory:
                 if self.pending_restore is None:
                     raise ValueError(
                         "Changed-inventory evaluation needs the original fixed-layout checkpoint"
                     )
-                self.layout = InventoryLayout.from_signature(self.pending_restore["layout"])
+                self.layout = inventory.from_signature(self.pending_restore["layout"])
             else:
-                self.layout = InventoryLayout(self.snapshot)
+                self.layout = inventory(self.snapshot)
         if not self.layout.action_slots:
             raise ValueError("At least one action position is required")
         inputs, slots = self.layout.input_size, self.layout.action_slots
@@ -247,7 +249,12 @@ class HybridComparator(ComparatorInterface):
             modes = frac = torch.empty((0, self.layout.action_slots))
             samples = {"value": torch.empty(0)}
 
-        proposals = bundles_for(sites, slots, modes, frac)
+        if self.off_policy:
+            # Materialise the two small tables once instead of extracting
+            # individual tensor scalars for every equipment slot.
+            proposals = bundles_for(sites, slots, modes.tolist(), frac.tolist())
+        else:
+            proposals = bundles_for(sites, slots, modes, frac)
         proposals = tuple(b for b in proposals if b.agent_id in self.snapshot.agent_ids)
         covered = {d.group_id for b in proposals for d in b.decisions}
         uncovered = tuple(

@@ -8,7 +8,8 @@ import numpy as np
 
 from algorithms.agents.baseline_policies import RBCCommunityPolicy, RBCSmartLocalPolicy
 from algorithms.agents.rbc_agent import ElectricalServiceInfo
-from algorithms.comparators.interface import ComparatorInterface
+from algorithms.comparators.interface import ComparatorInterface, ComparatorView
+from algorithms.comparators.rule_compiler import RuleCompiler
 from algorithms.configuration.comparators import ConstructorPriceSettings
 from algorithms.ti_marl.runtime.forecasts import ESTIMATED, PUBLISHED, policy_forecast_series
 
@@ -67,7 +68,7 @@ class RuleInputs:
         array = np.asarray(series)[:, 1:96]
         quality = np.asarray(quality)[:, 1:96]
         values[:, : array.shape[1]] = np.where(
-            np.isin(quality, (ESTIMATED, PUBLISHED)), array, np.nan
+            (quality == ESTIMATED) | (quality == PUBLISHED), array, np.nan
         )
         return values
 
@@ -147,8 +148,48 @@ class RuleInputs:
         )
 
 
+class RuleAuditView(ComparatorView):
+    """Prepare a single causal observation for the audit and a matching standalone RBC."""
+
+    compiler_type = RuleCompiler
+    electrical_only = False
+
+    def set_audit_scope(self, scope):
+        self.electrical_only = scope == "electrical"
+
+    def _compile_outlook(self, payload, info):
+        # A new community can replace the compiler on attachment.
+        self.compiler.reservation_constraints = not self.electrical_only
+        return super()._compile_outlook(payload, info)
+
+    def can_share(self, controller):
+        model = controller.model
+        requests = getattr(controller, "_forecast_requests", {})
+        request = requests.get((0, 0))
+        payload = controller._entity_current_payload or {}
+        meta = payload.get("meta", {})
+        delivered = meta.get("forecast_observations", {})
+        return (
+            type(model) is ThesisRBC
+            and getattr(model, "_export_references", None) is None
+            and controller.config["simulator"].get("topology_mode") == "static"
+            and len(requests) == 1
+            and request is not None
+            and "forecasts" in payload
+            and "algorithms_day_ahead_tariff" not in meta
+            and delivered.get("method") == request.method == "daily_persistence"
+            and delivered.get("hours") == request.hours == 24
+            and set(delivered.get("signals", ())) == set(request.signals)
+            and set(request.signals) == {"price_per_kwh", "non_shiftable_kw", "solar_kw"}
+            and self.settings.model_dump() == model.settings.model_dump(exclude={"local_rule"})
+        )
+
+
 class ThesisRBC(ComparatorInterface):
     supports_dynamic_topology = True
+    compiler_type = RuleCompiler
+    # Both enclosed policies use only deterministic NumPy operations.
+    deterministic_numpy_policy = True
 
     def __init__(self, config):
         stage = config["algorithm"]

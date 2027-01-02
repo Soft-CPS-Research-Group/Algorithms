@@ -7,9 +7,14 @@ import pytest
 
 from algorithms.comparators.interface import ComparatorView
 from algorithms.comparators.operating_compiler import ComparatorCompiler
-from algorithms.comparators.rule_compiler import RuleCompiler
 from algorithms.runtime.step_evidence import EpisodeEvidence, audit_view_for
-from tests.ti_marl_fixtures import entity_payload, entity_specs, stuck_sensor_status, write_typed_interfaces
+from algorithms.ti_marl.experiments.observation_compiler import RuleCompiler
+from tests.ti_marl_fixtures import (
+    entity_payload,
+    entity_specs,
+    stuck_sensor_status,
+    write_typed_interfaces,
+)
 
 
 def test_audit_has_independent_indexed_compiler(tmp_path):

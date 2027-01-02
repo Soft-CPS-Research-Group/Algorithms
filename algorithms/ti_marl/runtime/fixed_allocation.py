@@ -12,7 +12,7 @@ from algorithms.ti_marl.runtime.charging_view import (
     visible_outlooks,
 )
 from algorithms.ti_marl.runtime.reservation import SiteReservation
-from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs
+from algorithms.ti_marl.runtime.reservation_inputs import read_site_inputs, site_constraints
 
 SLOT_METERS = (
     "connected_ev_soc",
@@ -32,8 +32,8 @@ FIXED_MODES = ("IDLE", "START", "CHARGE_EV")
 def slot_limit_reading(snapshot, site, key, kind, site_meters):
     observed = []
     missing = []
-    for limit in snapshot.constraints:
-        if not (limit.active and limit.owner_agent_id == site and limit.constraint_type == kind
+    for limit in site_constraints(snapshot, site):
+        if not (limit.active and limit.constraint_type == kind
                 and (not limit.member_group_ids or key in limit.member_group_ids)):
             continue
         if kind == "group_import_limit_kw":

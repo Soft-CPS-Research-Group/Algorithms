@@ -1,13 +1,18 @@
 """V5 site preparation must preserve group relations, local routing and gradients."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from algorithms.ti_marl.contracts.models import LocalConstraint
 from algorithms.ti_marl.experiments.constraint_graphs import ConstraintGraphs
+from algorithms.ti_marl.experiments.critic_fit import CriticFit
 from algorithms.ti_marl.experiments.critic_inputs import CriticSiteInputs
+from algorithms.ti_marl.experiments.critic_site_graphs import CriticSiteGraphs
+from algorithms.ti_marl.experiments.prefix_sequences import CriticSequenceGraphs
 from algorithms.ti_marl.policy.joint import Choice, ConstraintMessages, PrefixCritic, SiteTrace
 from tests import test_ti_marl_actor_inputs
 from tests.test_ti_marl_actor_inputs import _assert_same_bits
@@ -147,3 +152,158 @@ def test_noncentralised_or_temporary_site_views_stay_eager(tmp_path, device):
     assert cache.get(critic, first, (), (), local.double()) is None
     cache.close()
     assert cache.get(critic, first, (), (), local) is None
+
+
+def test_compact_gather_requires_disjoint_observation_rows(tmp_path, device):
+    compiler, frame, _ = _snapshots(tmp_path)
+    critic = PrefixCritic(compiler.type_registry, d_model=32, relation_layers=2).to(device)
+    spare, x, y = frame.action_groups
+    shared = replace(frame, action_groups=(replace(spare, module_id=x.module_id), x, y))
+    cache = CriticSiteInputs(critic, compact=True)
+
+    def evaluate(prepared):
+        critic.zero_grad(set_to_none=True)
+        with patch.object(critic, "_site_inputs", prepared):
+            outputs = [critic.prefix_values(s) for s in (frame, shared)]
+            torch.stack([v.sum() for values in outputs for v in values.values()]).sum().backward()
+        return outputs, [p.grad for p in critic.parameters()]
+
+    _assert_same_bits(evaluate(None), evaluate(cache))
+    assert cache.entries[id(frame)][1].disjoint is not None
+    assert cache.entries[id(shared)][1].disjoint is None
+    cache.close()
+
+
+@pytest.mark.parametrize("pack,fit", [(False, False), (True, False), (True, True)])
+def test_site_graphs_keep_order_skips_live_weights_and_gradients(tmp_path, device, pack, fit):
+    if device != "cuda":
+        pytest.skip("CUDA graph capture")
+    compiler, first, second = _snapshots(tmp_path)
+    torch.manual_seed(72204)
+    critic = PrefixCritic(compiler.type_registry, d_model=32, relation_layers=2).to(device)
+    a = first.agent_ids[0]
+    if pack:
+        _, b, empty = first.agent_ids
+        # Both sites need layouts, one with a single group, the other with
+        # repeated tokens and skipped choices. Preserve the differing order.
+        first, second = (
+            replace(
+                frame,
+                agent_ids=tuple(s for s in frame.agent_ids if s != empty),
+                constraints=(
+                    *frame.constraints,
+                    LocalConstraint("extra", b, "export_phase_L1_kw", lower_bound=-0.0),
+                ),
+            )
+            for frame in (first, second)
+        )
+    steps = []
+    for i, frame in enumerate((first, second) * 7):
+        traces = {}
+        for site in frame.agent_ids:
+            groups = frame.groups_for(site)
+            order = tuple(g.group_id for g in groups)
+            choices = tuple(
+                Choice(g.group_id, g.group_type, "mode", i % 3, (0, 1, 2)) for g in groups
+            )
+            if site == a:
+                # Same layout and extensions, but different skip positions,
+                # changing limits, both group orders and repeated group IDs.
+                if frame is first:
+                    order = order[::-1]
+                power = replace(
+                    choices[0],
+                    stage="power",
+                    lower=0.1,
+                    upper=0.9,
+                    scale_kw=2.0,
+                    fraction=(i + 1) / 16,
+                )
+                skip = replace(choices[1], stage="inapplicable")
+                choices = (*choices, skip, power) if i % 4 < 2 else (skip, *choices, power)
+            traces[site] = SiteTrace(order, choices)
+        steps.append(SimpleNamespace(snapshot=frame, traces=traces))
+
+    def evaluate(cache=None, sequences=None, sites=None, fitting=None):
+        critic.zero_grad(set_to_none=True)
+        with (
+            patch.object(critic, "_site_inputs", cache),
+            patch.object(critic, "_sequence_graphs", sequences),
+            patch.object(critic, "_site_graphs", sites),
+        ):
+            outputs = []
+            for i, s in enumerate(steps):
+                batch = (1, 3, 32)[i % 3]
+                targets = {
+                    site: (i + 1.25) / (j + 1) for j, site in enumerate(s.snapshot.agent_ids)
+                }
+                token = fitting.begin(s, targets, batch) if fitting else None
+                values, c = critic.prefix_values(
+                    s.snapshot, s.traces, include_community=True, _fit=token
+                )
+                outputs.append((values, c))
+                if pack and torch.is_grad_enabled():
+                    # The PPO loop completes one backward per transition.
+                    base = (c - 0.7).square() if i % 2 else None
+                    if token is not None and token.ready:
+                        loss = token.backward(base)
+                    else:
+                        terms = [(v - targets[k]).square().mean() for k, v in values.items()]
+                        if base is not None:
+                            terms.append(base)
+                        loss = torch.stack(terms).sum()
+                        (loss / batch).backward()
+                    outputs.append(loss.detach())
+            if not pack and torch.is_grad_enabled():
+                torch.stack(
+                    [x.square().mean() for values, c in outputs for x in (*values.values(), c)]
+                ).sum().backward()
+        return outputs, {k: p.grad for k, p in critic.named_parameters()}
+
+    cache = CriticSiteInputs(critic, compact=True)
+    sequences = CriticSequenceGraphs(critic.group_type.weight.device)
+    sites = CriticSiteGraphs(critic, pack=pack, fit=fit)
+    fitting = CriticFit(sites) if fit else None
+    try:
+        sequences.prepare(critic, steps)
+        _assert_same_bits(evaluate(), evaluate(cache, sequences, sites, fitting))
+        if fit:
+            assert fitting.hits
+            for flag in ("unresolved", "supervised"):
+                step = SimpleNamespace(
+                    snapshot=first,
+                    traces={**steps[0].traces, a: replace(steps[0].traces[a], **{flag: True})},
+                )
+                assert fitting.begin(step, {}, 32) is None
+        assert sites.hits >= 4
+        assert bool(sites.packed_hits) == pack
+        assert all(p.features.stride(0) % 4 == 0 for p in sites.plans.values())
+        with torch.no_grad():
+            critic.memory.order_encoder.weight_ih_l0.mul_(0.75)
+            critic.value_head[0].bias.sub_(0.2)
+            critic.connections.limit_encoder.weight.add_(0.01)
+            critic.memory.token.bias.mul_(-1)
+            _assert_same_bits(evaluate(), evaluate(cache, sequences, sites, fitting))
+        _assert_same_bits(evaluate(), evaluate(cache, sequences, sites, fitting))
+    finally:
+        if fitting is not None:
+            fitting.close()
+            assert (
+                not fitting.entries
+                and not fitting.scales
+                and not fitting.totals
+                and not fitting.adders
+            )
+        sites.close()
+        sequences.close()
+        cache.close()
+    assert sites.stream is None and not sites.plans
+
+
+def test_site_capture_is_disabled_for_custom_memory_or_hooks(tmp_path, device):
+    compiler, _, _ = _snapshots(tmp_path)
+    critic = PrefixCritic(compiler.type_registry, d_model=32, relation_layers=1).to(device)
+    with patch.object(critic.memory, "extend", wraps=critic.memory.extend):
+        assert CriticSiteGraphs(critic).stream is None
+    with critic.memory.key.register_forward_hook(lambda *_: None):
+        assert CriticSiteGraphs(critic).stream is None

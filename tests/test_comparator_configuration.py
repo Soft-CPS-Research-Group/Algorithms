@@ -16,6 +16,26 @@ def recipe(name):
     return yaml.safe_load((RECIPES / f"{name}.yaml").read_text())
 
 
+@pytest.mark.parametrize("name", ["local-rbc", "community-rbc"])
+def test_rbc_electrical_scope_preserves_legacy_full_audits(name):
+    config = recipe(name)
+    default = validate_config(config)
+    assert default.tracking.action_audit_scope == "full"
+    tracking = default.to_dict()["tracking"]
+    assert "action_audit_scope" not in tracking
+    assert "action_audit_decision_timing" not in tracking
+    config["tracking"]["action_audit_scope"] = "electrical"
+    electrical = validate_config(config)
+    assert electrical.to_dict()["tracking"]["action_audit_scope"] == "electrical"
+    del config["tracking"]["action_audit"]
+    with pytest.raises(ValueError, match="requires action_audit"):
+        validate_config(config)
+    other = recipe("bau")
+    other["tracking"]["action_audit_scope"] = "electrical"
+    with pytest.raises(ValueError, match="thesis RBC"):
+        validate_config(other)
+
+
 @pytest.mark.parametrize("path", sorted(RECIPES.glob("*.yaml")), ids=lambda path: path.stem)
 def test_recipe_round_trip_and_output_contract(path):
     config = validate_config(recipe(path.stem))

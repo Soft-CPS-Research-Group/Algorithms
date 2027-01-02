@@ -1,6 +1,8 @@
 """Fixed inventory rows, their mixed action masks and the shared reconciliation."""
 
+from collections import defaultdict
 from dataclasses import dataclass
+from itertools import chain
 
 import numpy as np
 
@@ -12,7 +14,7 @@ from algorithms.comparators.observation_features import (
     reading_features,
 )
 from algorithms.comparators.observed_view import released_field
-from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle
+from algorithms.ti_marl.contracts.models import ActionDecision, LocalActionBundle, ObservationPart
 from algorithms.ti_marl.runtime.forecasts import (
     ELECTRICAL_BOUNDARIES,
     PUBLISHED_FAULTS,
@@ -36,7 +38,7 @@ def topology_width(nslots, group_limits):
     )
 
 
-def topology_vector(snapshot, site, slots, width, group_limits):
+def topology_vector(snapshot, site, slots, width, group_limits, *, site_limits=None):
     members = {slot.group_id: i for i, slot in enumerate(slots) if slot}
     result = np.zeros(topology_width(width, group_limits), dtype=np.float32)
     matrix_size = (len(ELECTRICAL_BOUNDARIES) + group_limits) * (5 + width)
@@ -44,9 +46,9 @@ def topology_vector(snapshot, site, slots, width, group_limits):
     result[matrix_size : -len(PUBLISHED_FAULTS)] = physical_envelope_features(snapshot, site)
     result[-len(PUBLISHED_FAULTS) :] = site_fault_indicators(snapshot, site)
     limits = []
-    for limit in getattr(snapshot, "constraints", ()):
-        if limit.owner_agent_id != site:
-            continue
+    if site_limits is None:
+        site_limits = (c for c in getattr(snapshot, "constraints", ()) if c.owner_agent_id == site)
+    for limit in site_limits:
         coefficients = dict(limit.member_group_coefficients) or dict.fromkeys(
             limit.member_group_ids, 1.0
         )
@@ -83,6 +85,7 @@ def group_features(group):
         return (0.0,) * GROUP_WIDTH
     available = {port.mode for port in group.ports if port.valid}
     modes = MODES[group.group_type]
+    phases = dict(getattr(group, "phase_weights", ()))
     return (
         1.0,
         float(group.enabled),
@@ -94,10 +97,7 @@ def group_features(group):
             np.arcsinh(getattr(group, name, 0.0))
             for name in ("max_charge_power_kw", "max_discharge_power_kw", "activation_power_kw")
         ),
-        *(
-            dict(getattr(group, "phase_weights", ())).get(phase, 0.0)
-            for phase in ("L1", "L2", "L3")
-        ),
+        *(phases.get(phase, 0.0) for phase in ("L1", "L2", "L3")),
         *(
             bound
             for mode in (*modes[1:], None)[:2]
@@ -206,14 +206,24 @@ class InventoryLayout:
             raise ValueError("A fixed-layout comparator cannot change its trained inventory")
         return self.slots
 
+    def _ordered_readings(self, snapshot, site):
+        values = readings(snapshot, site)
+        return [values.get(key, EMPTY_READING) for key in self.features[site]]
+
     def view(self, snapshot):
         curves = {c.site: c for c in snapshot.outlooks}
+        limits = defaultdict(list)
+        for limit in getattr(snapshot, "constraints", ()):
+            limits[limit.owner_agent_id].append(limit)
         result = np.zeros((len(self.sites), self.input_size), dtype=np.float32)
         for i, site in enumerate(self.sites):
-            values = readings(snapshot, site)
-            for j, key in enumerate(self.features[site]):
-                start = READING_WIDTH * j
-                result[i, start : start + READING_WIDTH] = values.get(key, EMPTY_READING)
+            # Keep trained column order and the explicit missing-slot encoding.
+            # Fill the section in one write instead of slicing per scalar.
+            ordered = self._ordered_readings(snapshot, site)
+            size = READING_WIDTH * len(ordered)
+            result[i, :size] = np.fromiter(
+                chain.from_iterable(ordered), dtype=np.float32, count=size
+            )
             groups = {g.group_id: g for g in snapshot.groups_for(site)}
             section = topology_width(self.action_slots, self.group_limits)
             start = self.input_size - OUTLOOK_WIDTH - section - self.action_slots * GROUP_WIDTH
@@ -221,12 +231,49 @@ class InventoryLayout:
                 result[i, start : start + GROUP_WIDTH] = group_features(groups.get(slot.group_id))
                 start += GROUP_WIDTH
             result[i, -OUTLOOK_WIDTH - section : -OUTLOOK_WIDTH] = topology_vector(
-                snapshot, site, self.slots[site], self.action_slots, self.group_limits
+                snapshot,
+                site,
+                self.slots[site],
+                self.action_slots,
+                self.group_limits,
+                site_limits=limits[site],
             )
             result[i, -OUTLOOK_WIDTH:] = outlook_vector(
                 curves.get(site), getattr(snapshot, "clock_seconds", 0.0)
             )
         return result
+
+
+class OffPolicyInventory(InventoryLayout):
+    """Reuse scalar encodings when the compiler retains an immutable reading."""
+
+    def _set_dimensions(self):
+        super()._set_dimensions()
+        self._columns = {
+            site: {key: i for i, key in enumerate(fields)} for site, fields in self.features.items()
+        }
+        self._last_readings = {}
+
+    def _ordered_readings(self, snapshot, site):
+        columns = self._columns[site]
+        previous = self._last_readings.get(site, {})
+        current = {}
+        ordered = [EMPTY_READING] * len(columns)
+        for part in snapshot.parts_for(site):
+            if not part.policy_input:
+                continue
+            if type(part) is not ObservationPart or len(part.values) != 1:
+                return super()._ordered_readings(snapshot, site)
+            entry = previous.get(part.part_id)
+            if entry is None or entry[0] is not part:
+                key = part.sensor_id, part.channel_id, part.observation_id, 0
+                entry = part, columns.get(key), reading_features(part)
+            current[part.part_id] = entry
+            if entry[1] is not None:
+                ordered[entry[1]] = entry[2]
+        # Retain only the last site frame. Never write into a previous replay row.
+        self._last_readings[site] = current
+        return ordered
 
 
 def readings(snapshot, site):

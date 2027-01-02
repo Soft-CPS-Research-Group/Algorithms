@@ -132,7 +132,7 @@ def run_episodes(
             # episode's forecast archive and commissioned service contracts.
             from algorithms.runtime.step_evidence import audit_view_for
 
-            audit_view = audit_view_for(self.config, ComparatorView, audit_config)
+            audit_view = audit_view_for(self.config, ComparatorView, audit_config, self.model)
         phase_name = "evaluation" if episode_deterministic else "training"
         logger.info("Starting {} episode {}/{}", phase_name, episode + 1, episodes)
         next_log_at = 0.0
@@ -270,6 +270,7 @@ def run_episodes(
             if audit_view is not None
             else None
         )
+        decision_times = audit.decision_ns if audit is not None else None
         timing = _EpisodeTiming() if self.runtime_profiling_enabled else None
         if isinstance(self.simulator, SimulatorAdapter):
             self.simulator.profile_env_step = timing is not None
@@ -370,6 +371,9 @@ def run_episodes(
                 global_step_total=global_step_total,
             )
             phase_start_time = time.perf_counter() if timing is not None else 0.0
+            decision_start_ns = time.perf_counter_ns() if decision_times is not None else 0
+            if audit is not None and audit.shared_observation:
+                audit.prepare_decision(self)
             actions = self.predict(
                 observations,
                 deterministic=episode_deterministic,
@@ -413,6 +417,9 @@ def run_episodes(
 
             # Apply actions to CityLearn environment
             env_actions = self._to_env_actions(actions)
+            decision_ns = (
+                time.perf_counter_ns() - decision_start_ns if decision_times is not None else 0
+            )
             if should_profile_step:
                 runtime_profile_metrics["Runtime/action_prepare_seconds"] = (
                     time.perf_counter() - phase_start_time
@@ -444,6 +451,8 @@ def run_episodes(
                     period = (
                         "scored_week" if time_step < comparison.start + WEEK else "service_followup"
                     )
+                if decision_times is not None:
+                    decision_times[period].append(decision_ns)
                 audit_start = time.perf_counter() if timing is not None else 0.0
                 audit_record = audit.before(self, actions, time_step, period=period)
                 if timing is not None:
@@ -572,6 +581,14 @@ def run_episodes(
                     force_attach=False,
                     model_observations=self._entity_model_observations_direct,
                     attach_model=False,
+                    # The rollback copy for the deferred attachment also
+                    # protects this rebuild. Both describe the same layout.
+                    **(
+                        {"rollback_state": entity_layout_snapshot}
+                        if entity_layout_snapshot is not None
+                        and getattr(self, "_batch_entity_transfer", False)
+                        else {}
+                    ),
                 )
             else:
                 next_observations = next_observations_raw
@@ -605,10 +622,10 @@ def run_episodes(
             rewards = self._shape_rewards(rewards, next_observations)
             if self._entity_interface_mode:
                 self._entity_step_info = dict(self._entity_step_info)
-                self._entity_step_info.setdefault(
-                    "reward_components",
-                    self._get_reward_components_payload(),
-                )
+                if "reward_components" not in self._entity_step_info:
+                    self._entity_step_info["reward_components"] = (
+                        self._get_reward_components_payload()
+                    )
                 feedback = getattr(self.model, "interval_reward_feedback", None)
                 if not callable(feedback) and score is not None:
                     feedback = score.feedback

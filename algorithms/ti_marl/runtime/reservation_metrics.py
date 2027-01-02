@@ -7,7 +7,12 @@ import re
 
 from algorithms.ti_marl.learning.operating_reward import proposal_exceedance_kwh
 
-from .reservation_inputs import decision_background, live_rating_kw, physical_reading
+from .reservation_inputs import (
+    decision_background,
+    live_rating_kw,
+    physical_reading,
+    site_constraints,
+)
 
 
 def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
@@ -35,7 +40,7 @@ def prelimit_exceedance_kwh(snapshot, bundle, *, step_seconds, declared):
         if physical_reading(p)
     }
     site_meters = {key: value for (sensor, key), value in readings.items() if sensor == "self"}
-    limits = [c for c in snapshot.constraints if c.owner_agent_id == site and c.active]
+    limits = [c for c in site_constraints(snapshot, site) if c.active]
     changes, proposed = {}, {}
     for key, group in groups.items():
         if getattr(group, "retired_pending_service", False):

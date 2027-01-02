@@ -4,7 +4,7 @@ import math
 import re
 from collections import defaultdict
 from dataclasses import replace
-from functools import partial
+from functools import lru_cache, partial
 
 from algorithms.ti_marl.contracts.enums import HEALTH_SEVERITY, HealthState
 
@@ -198,19 +198,46 @@ def released_field(sensor_type, field):
     )
 
 
+_known_field = lru_cache(maxsize=1024)(released_field)
+
+
+def _same_float(left, right):
+    return (
+        type(left) is float
+        and type(right) is float
+        and left == right
+        and (left != 0.0 or math.copysign(1, left) == math.copysign(1, right))
+    )
+
+
 def _derived(template, sources, function, *, update=replace):
-    if any(
-        p is None or not p.valid or len(p.values) != 1 or not math.isfinite(p.values[0])
-        for p in sources
-    ):
-        return update(
-            template,
-            values=(0.0,),
-            valid=False,
-            health=HealthState.MISSING,
-            validity_reasons=("observed_dependency_unavailable",),
-        )
-    value = function(*(p.values[0] for p in sources))
+    # Propagate validity, the worst health and oldest reading in a single
+    # pass. Derived fields often depend on the very same scalar meters.
+    args = []
+    health = HealthState.HEALTHY
+    age = None
+    estimated = False
+    for part in sources:
+        if (
+            part is None
+            or not part.valid
+            or len(part.values) != 1
+            or not math.isfinite(part.values[0])
+        ):
+            return update(
+                template,
+                values=(0.0,),
+                valid=False,
+                health=HealthState.MISSING,
+                validity_reasons=("observed_dependency_unavailable",),
+            )
+        args.append(part.values[0])
+        if part.health is not health and HEALTH_SEVERITY[part.health] > HEALTH_SEVERITY[health]:
+            health = part.health
+        if age is None or part.age_seconds > age:
+            age = part.age_seconds
+        estimated = estimated or part.estimated
+    value = function(*args)
     if value is None or not math.isfinite(value):
         return update(
             template,
@@ -219,20 +246,33 @@ def _derived(template, sources, function, *, update=replace):
             health=HealthState.UNKNOWN,
             validity_reasons=("undefined_observed_quantity",),
         )
+    value = float(value)
+    age = 0.0 if age is None else age
+    # Retain an immutable scalar only after evaluating every dependency,
+    # including clocks and quality. Preserve signed zero in both floats.
+    if (
+        update is not replace
+        and template.valid is True
+        and template.health is health
+        and template.estimated is bool(estimated)
+        and template.validity_reasons == ()
+        and len(template.values) == 1
+        and _same_float(template.values[0], value)
+        and _same_float(template.age_seconds, age)
+    ):
+        return template
     return update(
         template,
-        values=(float(value),),
+        values=(value,),
         valid=True,
         validity_reasons=(),
-        health=max(
-            (p.health for p in sources), key=HEALTH_SEVERITY.get, default=HealthState.HEALTHY
-        ),
-        age_seconds=max((p.age_seconds for p in sources), default=0.0),
-        estimated=any(p.estimated for p in sources),
+        health=health,
+        age_seconds=age,
+        estimated=bool(estimated),
     )
 
 
-def _ev(part, fields, step_hours, *, derive=_derived, legacy=False):
+def _ev(part, fields, step_hours, *, derive, legacy=False):
     field = part.observation_id
     soc, capacity, target = (
         fields.get(k)
@@ -302,7 +342,7 @@ def _ev(part, fields, step_hours, *, derive=_derived, legacy=False):
     )
 
 
-def _programme(part, fields, now, hours, *, derive=_derived):
+def _programme(part, fields, now, hours, *, derive):
     name = part.observation_id
     if "latest_start_time_step" not in fields:
         if name == "slack_ratio":
@@ -329,7 +369,7 @@ def _programme(part, fields, now, hours, *, derive=_derived):
     return ratio if name == "slack_ratio" else derive(part, (ratio,), lambda r: 1 - r)
 
 
-def _policy_reading(part, update=replace):
+def _policy_reading(part, update):
     if part.valid and (
         (part.unit in {"fraction", "boolean"} and any(not 0 <= x <= 1 for x in part.values))
         or (
@@ -349,14 +389,20 @@ def _policy_reading(part, update=replace):
     ):
         part = update(
             part,
+            values=(0.0,) * len(part.values),
             valid=False,
             health=HealthState.UNKNOWN,
             validity_reasons=("outside_observed_range",),
         )
     # Invalid channels keep their health and age, never the hidden value.
-    if not part.valid:
+    elif not part.valid and not (len(part.values) == 1 and _same_float(part.values[0], 0.0)):
         part = update(part, values=(0.0,) * len(part.values))
-    if (
+    return policy_normalisation(part, update)
+
+
+def policy_normalisation(part, update):
+    """Apply the policy's fixed scale independently of measurement validity."""
+    if part.normalisation != "identity" and (
         part.unit in {"boolean", "fraction"}
         or part.observation_id.endswith(("_sin", "_cos"))
         or part.observation_id
@@ -381,21 +427,23 @@ def release_parts(
 ):
     """Derive features per sensor, propagating missingness through every dependency."""
     derive = _derived if update is replace else partial(_derived, update=update)
+    eligible = released_field if update is replace else _known_field
+    balances = None if update is replace else {}
     records = defaultdict(dict)
+    selected = []
     for part in parts:
-        if part.policy_input and released_field(part.sensor_type, part.observation_id):
+        if part.policy_input and eligible(part.sensor_type, part.observation_id):
             records[(part.owner_agent_id, part.sensor_id)][part.observation_id] = part
+            selected.append(part)
     hours = seconds / 3600.0
     result = []
-    for part in parts:
+    for part in selected:
         field = part.observation_id
         if native_policy_price_only and (
             field.startswith("forecast_load_next_") or field == "dr_baseline_valid"
         ):
             continue
         if field in ARRIVAL_NOTICE_FIELDS and part.part_id not in received_notices:
-            continue
-        if not part.policy_input or not released_field(part.sensor_type, field):
             continue
         fields = records[part.owner_agent_id, part.sensor_id]
         if (
@@ -416,6 +464,7 @@ def release_parts(
                 active_sensors,
                 None if declarations is None else declarations[part.owner_agent_id],
                 derive=derive,
+                balances=balances,
             )
             if native_policy_price_only and field.startswith("forecast_pv_next_"):
                 part = update(part, policy_input=False, use="safety_dependency")
@@ -458,6 +507,32 @@ def release_parts(
     return tuple(result)
 
 
+@lru_cache(maxsize=256)
+def _meter_routing(field):
+    """Only field names are static. Read the actual phase and rating each time."""
+    alias = {
+        "building_import_headroom_kw": "charging_building_headroom_kw",
+        "building_export_headroom_kw": "charging_building_export_headroom_kw",
+    }
+    match = _GRID_HEADROOM.fullmatch(alias.get(field, field))
+    phase_meter = re.fullmatch(r"charging_phase_(L[123])_power_kw", field)
+    if (
+        not match
+        and not phase_meter
+        and field
+        not in {
+            "net_power_kw",
+            "charging_total_service_power_kw",
+            "import_power_kw",
+            "export_power_kw",
+        }
+    ):
+        return None
+    phase = match[1] if match else phase_meter[1] if phase_meter else None
+    export = bool(match and match[2])
+    return bool(match), phase, export
+
+
 def _site_meter(
     part,
     fields,
@@ -468,7 +543,8 @@ def _site_meter(
     active_sensors,
     declaration,
     *,
-    derive=_derived,
+    derive,
+    balances,
 ):
     declaration = spec.constraints if declaration is None else declaration
     field = part.observation_id
@@ -492,26 +568,10 @@ def _site_meter(
             (pv, demand),
             lambda p, d: max(abs(p) - d, 0) / (hours if field.endswith("power_kw") else 1),
         )
-    alias = {
-        "building_import_headroom_kw": "charging_building_headroom_kw",
-        "building_export_headroom_kw": "charging_building_export_headroom_kw",
-    }
-    match = _GRID_HEADROOM.fullmatch(alias.get(field, field))
-    phase_meter = re.fullmatch(r"charging_phase_(L[123])_power_kw", field)
-    if (
-        not match
-        and not phase_meter
-        and field
-        not in {
-            "net_power_kw",
-            "charging_total_service_power_kw",
-            "import_power_kw",
-            "export_power_kw",
-        }
-    ):
+    routing = _meter_routing(field)
+    if routing is None:
         return part
-    phase = match[1] if match else phase_meter[1] if phase_meter else None
-    export = bool(match and match[2])
+    match, phase, export = routing
     rating = None
     if match:
         side = "export" if export else "import"
@@ -525,6 +585,22 @@ def _site_meter(
     # demand. For one-sided certification put all adverse flow on that phase.
     if share is None and not match:
         return derive(part, (None,), lambda x: x)
+
+    def apply_rating(net):
+        if match:
+            return rating + net if export else rating - net
+        if field == "import_power_kw":
+            return max(net, 0)
+        if field == "export_power_kw":
+            return max(-net, 0)
+        return net
+
+    # A measured balance can feed both directional limits in this frame.
+    # Missing PV or an unknown phase split requires direction-specific bounds.
+    reusable = balances is not None and share is not None and pv is not None and pv.valid
+    key = part.owner_agent_id, part.sensor_id, phase
+    if reusable and key in balances:
+        return derive(part, (balances[key],), apply_rating)
     dweight = (0.0 if export else 1.0) if share is None else share
     pweight = (1.0 if export else 0.0) if share is None else share
     if (pv is None or not pv.valid) and match:
@@ -570,13 +646,11 @@ def _site_meter(
             weights.append(weight)
 
     def measured(*values):
-        net = sum(w * v for w, v in zip(weights, values, strict=True))
-        if match:
-            return rating + net if export else rating - net
-        if field == "import_power_kw":
-            return max(net, 0)
-        if field == "export_power_kw":
-            return max(-net, 0)
-        return net
+        return sum(w * v for w, v in zip(weights, values, strict=True))
 
-    return derive(part, terms, measured)
+    if reusable:
+        balance = derive(part, terms, measured)
+        if balance.valid:
+            balances[key] = balance
+            return derive(part, (balance,), apply_rating)
+    return derive(part, terms, lambda *values: apply_rating(measured(*values)))

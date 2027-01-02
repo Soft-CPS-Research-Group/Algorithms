@@ -8,19 +8,24 @@ import struct
 import numpy as np
 
 
-def audit_view_for(config, view, settings):
+def audit_view_for(config, view, settings, model=None):
     name = (config.get("metadata") or {}).get("run_name") or ""
     trial = re.fullmatch(
-        r"tm312-lab-gpu-(integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda)-7220[34]",
+        r"tm312-lab-gpu-(integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda|actioncuda|criticcuda|prefixcuda|actorfitcuda)-7220[34]",
         name,
     )
-    if trial:
+    optimized = getattr(model, "_optimized_execution", False) is True
+    if trial or optimized:
         from algorithms.ti_marl.experiments.audit_preparation import profiled_audit
-        from algorithms.ti_marl.experiments.integrated import PROOF_ARMS
+        from algorithms.ti_marl.experiments.integrated import PROOF_ARMS, REGISTRY_ARMS
 
         return profiled_audit(
-            view, settings, fast=trial[1] != "integratedref", proof=trial[1] in PROOF_ARMS,
-            reuse_declarations=trial[1] == "registrycuda",
+            view,
+            settings,
+            fast=optimized or trial[1] != "integratedref",
+            proof=optimized or trial[1] in PROOF_ARMS,
+            reuse_declarations=optimized or trial[1] in REGISTRY_ARMS,
+            measure=not optimized,
         )
     if re.fullmatch(r"tm312-lab-gpu-tableaudit-7220[34]", name):
         from algorithms.ti_marl.experiments.direct_observations import DirectObservations
@@ -30,8 +35,8 @@ def audit_view_for(config, view, settings):
 
         return DirectAuditView(settings)
     if not re.fullmatch(r"tm312-lab-gpu-audit-7220[34]", name):
-        return view(settings)
-    from algorithms.comparators.rule_compiler import RuleCompiler
+        return view(settings) if model is None else view.for_audit(settings, model)
+    from algorithms.ti_marl.experiments.observation_compiler import RuleCompiler
 
     class IndexedAuditView(view):
         # Same site-local indexing as the RBC experiment at 47f17f2.

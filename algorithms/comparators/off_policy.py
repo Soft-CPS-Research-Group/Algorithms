@@ -10,6 +10,12 @@ from torch.nn import functional as F
 from algorithms.comparators.hybrid_networks import action_vector, mlp
 
 
+def _fractions(one_hot, parameters, bounds):
+    parameters = (1 + parameters) / 2
+    mapped = bounds[..., 0] + (bounds[..., 1] - bounds[..., 0]) * parameters
+    return (one_hot * mapped).sum(-1)
+
+
 class UniformJointReplay:
     """Store numerical transitions separately from the learner's neural modules."""
 
@@ -57,45 +63,63 @@ class OffPolicyLearner(nn.Module):
         self.replay = UniformJointReplay(settings.replay_capacity)
         self.updates = 0
 
-    def _policy(
-        self, actor, state, mask, bounds, *, draw_mode=False, noise=0.0, clip=0.0, warmup=False
-    ):
+    def _policy(self, actor, state, mask, bounds, *, draw_mode=False, noise=0.0, clip=0.0):
         logits, magnitude = actor(state).unflatten(-1, (self.slots, 6)).split(3, -1)
-        if warmup:
-            logits = torch.zeros_like(logits)
         logits = logits.masked_fill(~mask, -torch.inf)
         if draw_mode:
             one_hot = F.gumbel_softmax(logits, tau=1.0, hard=True)
         else:
             one_hot = F.one_hot(logits.argmax(-1), 3).to(magnitude)
         parameters = magnitude.tanh()
-        if warmup:
-            parameters = torch.empty_like(parameters).uniform_(-1, 1)
-        elif noise:
+        if noise:
             parameters = (
                 parameters + (noise * torch.randn_like(parameters)).clamp(-clip, clip)
             ).clamp(-1, 1)
-        parameters = (1 + parameters) / 2
-        mapped = bounds[..., 0] + (bounds[..., 1] - bounds[..., 0]) * parameters
-        return one_hot, (one_hot * mapped).sum(-1)
+        return one_hot, _fractions(one_hot, parameters, bounds)
 
     @torch.no_grad()
     def propose(self, rows, masks, bounds, deterministic, warmup):
-        output = [
-            self._policy(
-                actor,
-                rows[i],
-                masks[i],
-                bounds[i],
-                draw_mode=not deterministic,
-                noise=0 if deterministic or warmup else self.settings.exploration_std,
-                clip=self.settings.exploration_clip,
-                warmup=warmup and not deterministic,
+        warmup = warmup and not deterministic
+        if warmup:
+            # The actors are deterministic MLPs. Neither head contributes during warm-up.
+            dtype = rows.dtype
+            if torch.is_autocast_enabled(rows.device.type) and dtype != torch.float64:
+                dtype = torch.get_autocast_dtype(rows.device.type)
+            logits = rows.new_zeros(masks.shape, dtype=dtype)
+        else:
+            # Keep each actor's original matrix-vector products. Only batch the
+            # independent action transforms after the site-specific networks.
+            outputs = torch.stack(
+                [actor(row) for actor, row in zip(self.actors, rows, strict=True)]
             )
-            for i, actor in enumerate(self.actors)
-        ]
-        modes, fractions = (torch.stack(x) for x in zip(*output, strict=True))
-        return modes.argmax(-1), fractions, action_vector(modes, fractions)
+            logits, magnitude = outputs.unflatten(-1, (self.slots, 6)).split(3, -1)
+            parameters = magnitude.tanh()
+        logits = logits.masked_fill(~masks, -torch.inf)
+        if deterministic:
+            modes = logits.argmax(-1)
+            one_hot = F.one_hot(modes, 3).to(logits)
+        else:
+            # Gumbel and magnitude draws must alternate in site order and keep
+            # their original shapes to reproduce the next RNG state as well.
+            choices, draws = [], []
+            noise = self.settings.exploration_std
+            for site_logits in logits:
+                choices.append(F.gumbel_softmax(site_logits, tau=1.0, hard=True))
+                if warmup:
+                    draws.append(torch.empty_like(site_logits).uniform_(-1, 1))
+                elif noise:
+                    draws.append(torch.randn_like(site_logits))
+            one_hot = torch.stack(choices)
+            modes = one_hot.argmax(-1)
+            if warmup:
+                parameters = torch.stack(draws)
+            elif noise:
+                clip = self.settings.exploration_clip
+                parameters = (parameters + (noise * torch.stack(draws)).clamp(-clip, clip)).clamp(
+                    -1, 1
+                )
+        fractions = _fractions(one_hot, parameters, bounds)
+        return modes, fractions, action_vector(one_hot, fractions)
 
     @staticmethod
     def _critic_input(state, actions):

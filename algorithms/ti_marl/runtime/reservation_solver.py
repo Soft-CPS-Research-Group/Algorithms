@@ -33,19 +33,21 @@ class VerificationProblem:
         tol = 1e-10 if strict else 1e-6
         if self.bounds.size:
             lower, upper = self.bounds.T
-            if np.any(x < lower - tol) or np.any(x > upper + tol):
+            if (x < lower - tol).any() or (x > upper + tol).any():
                 return False
         if self.row_bounds.size:
             lower, upper = self.row_bounds.T
             activity = self.rows @ x
             if strict and not np.isfinite(activity).all():
                 return False
-            if np.any(activity < lower - tol) or np.any(activity > upper + tol):
+            if (activity < lower - tol).any() or (activity > upper + tol).any():
                 return False
+        if not self.integer_columns:
+            return True
         binary = x[list(self.integer_columns)]
         if strict:
             return np.array_equal(binary, np.rint(binary))
-        return bool(np.all(np.abs(binary - np.rint(binary)) <= tol))
+        return bool((np.abs(binary - np.rint(binary)) <= tol).all())
 
 
 class LinearModel:
@@ -64,6 +66,7 @@ class LinearModel:
         self.rows = []
         self.limits = []
         self.matrix = None
+        self._verification = None
         self.cost = {}
         self.loaded = False
         self.solves = 0
@@ -93,14 +96,23 @@ class LinearModel:
             raise ReservationUnavailable(f"Invalid reservation bounds {lo}, {hi}")
         col = len(self.bounds)
         self.bounds.append((lo, hi))
+        self._verification = None
+        self.matrix = None
         if binary:
             self.integer.append(col)
         return col
 
     def row(self, terms, lo=-np.inf, hi=np.inf):
-        terms = {k: v for k, v in terms.items() if v}
-        if any(not math.isfinite(v) for v in terms.values()) or math.isnan(lo) or math.isnan(hi):
+        if math.isnan(lo) or math.isnan(hi):
             raise ReservationUnavailable("Invalid reservation equation")
+        # Validate and detach the sparse coefficients in one traversal.
+        nonzero = {}
+        for col, value in terms.items():
+            if value:
+                if not math.isfinite(value):
+                    raise ReservationUnavailable("Invalid reservation equation")
+                nonzero[col] = value
+        terms = nonzero
         self.rows.append(terms)
         self.limits.append((lo, hi))
         self.matrix = None
@@ -112,7 +124,24 @@ class LinearModel:
     def bound(self, col, lo, hi):
         if self.bounds[col] == (lo, hi):
             return
+        previous = self.bounds[col]
         self.bounds[col] = (lo, hi)
+        # A mode probe usually fixes one bit, then releases it. Leave the
+        # row bounds and all unrelated columns in place. Only patch a
+        # float64 array when the replacement preserves dtype inference.
+        problem = self._verification
+        if (
+            problem is not None
+            and problem.rows is self.matrix
+            and problem.bounds.dtype == np.float64
+            and type(lo) in (float, np.float64)
+            and type(hi) in (float, np.float64)
+            and type(previous[0]) in (float, np.float64)
+            and type(previous[1]) in (float, np.float64)
+        ):
+            problem.bounds[col] = lo, hi
+        else:
+            self._verification = None
         if self.loaded:
             self.solver.changeColBounds(col, lo, hi)
             if self.relaxation is not None:
@@ -125,8 +154,13 @@ class LinearModel:
                 indices.extend(row)
                 values.extend(row.values())
                 ptr.append(len(values))
+            # Column IDs and offsets are generated locally. Supply their final
+            # width so SciPy need not infer it by scanning two Python lists.
+            shape = len(self.rows), len(self.bounds)
+            width = np.int32 if max(*shape, len(values)) < 2**31 else np.int64
             self.matrix = csr_matrix(
-                (values, indices, ptr), shape=(len(self.rows), len(self.bounds))
+                (values, np.asarray(indices, dtype=width), np.asarray(ptr, dtype=width)),
+                shape=shape,
             )
         return self.matrix
 
@@ -211,15 +245,16 @@ class LinearModel:
                 # The same long mixed EV/storage model changes bounds many
                 # times. Repeated MIP presolve dominates these prefix proofs.
                 self.solver.setOptionValue("presolve", "off")
-            lower, upper = np.array(self.bounds, dtype=float).T
+            problem = self._current_problem()
+            lower, upper = problem.bounds.astype(float, copy=False).T
             self.solver.addVars(len(lower), lower, upper)
             if self.integer:
                 self.solver.changeColsIntegrality(
                     len(self.integer), self.integer, np.ones(len(self.integer), dtype=np.uint8)
                 )
-            matrix = self._csr()
+            matrix = problem.rows
             if self.rows:
-                lo, hi = np.asarray(self.limits).T
+                lo, hi = problem.row_bounds.T
                 self.solver.addRows(
                     len(lo), lo, hi, matrix.nnz, matrix.indptr, matrix.indices, matrix.data
                 )
@@ -298,12 +333,27 @@ class LinearModel:
         # Restore the LP setting before minimising or maximising a continuous setpoint.
         self.solver.setOptionValue("primal_feasibility_tolerance", self.lp_primal_tolerance)
 
+    def _current_problem(self):
+        # Private to this model. Only bound() may update the cached columns.
+        # Row additions and rollback rebuild the CSR, including before load.
+        problem = self._verification
+        if problem is None or problem.rows is not self.matrix:
+            # Adding command equalities to an independent audit only changes
+            # rows. Column additions or incompatible bounds clear the cache.
+            bounds = np.asarray(self.bounds) if problem is None else problem.bounds
+            columns = tuple(self.integer) if problem is None else problem.integer_columns
+            problem = self._verification = VerificationProblem(
+                bounds, self._csr(), np.asarray(self.limits), columns
+            )
+        return problem
+
     def verification_problem(self):
-        # Updating the model creates a new CSR matrix when rows are added;
-        # the old matrix remains an immutable copy of the equations.
+        # Public snapshots retain their bounds when the prefix changes.
+        # The CSR is replaced on mutation, never edited in place.
+        problem = self._current_problem()
         return VerificationProblem(
-            np.asarray(self.bounds), self._csr(), np.asarray(self.limits), tuple(self.integer)
+            problem.bounds.copy(), problem.rows, problem.row_bounds.copy(), problem.integer_columns
         )
 
     def verify(self, x):
-        return self.verification_problem().verify(x)
+        return self._current_problem().verify(x)

@@ -1,14 +1,37 @@
-"""Matched local V5 timing pair. No effect on other recipes or evaluation."""
+"""Local V5 execution options and matched timing experiments."""
 
 import re
 
 from algorithms.runtime.randomness import training_job_seed
 
-ROLLOUT_ARMS = ("rolloutcuda", "registrycuda")
+PREFIX_ARMS = ("prefixcuda", "actorfitcuda")
+CRITIC_ARMS = ("criticcuda", *PREFIX_ARMS)
+ACTION_ARMS = ("actioncuda", *CRITIC_ARMS)
+REGISTRY_ARMS = ("registrycuda", *ACTION_ARMS)
+ROLLOUT_ARMS = ("rolloutcuda", *REGISTRY_ARMS)
 PROOF_ARMS = ("auditproof", *ROLLOUT_ARMS)
 ACTOR_ARMS = ("actorcuda", *PROOF_ARMS)
 FAST_ARMS = ("integrated", *ACTOR_ARMS)
 _NAME = re.compile(r"tm312-lab-gpu-(integratedref|" + "|".join(FAST_ARMS) + r")-(7220[34])")
+
+
+def optimized_training(config, hyper):
+    """Keep normal jobs independent of the lab seed, timers and checkpoint format."""
+    if not hyper.get("optimized_execution") or (config.get("job") or {}).get("profile") != "train":
+        return False
+    if (config.get("algorithm") or {}).get("frozen") or any(
+        stage.get("frozen") for stage in config.get("pipeline") or ()
+    ):
+        return False
+    from algorithms.configuration.agents import TIMARLHyperparameters
+
+    # Direct users of the controller can bypass ProjectConfig.
+    settings = TIMARLHyperparameters.model_validate(hyper)
+    if ((config.get("metadata") or {}).get("run_name") or "").startswith("tm312-lab-gpu-"):
+        raise ValueError("optimized_execution cannot override a timing trial")
+    if (config.get("training") or {}).get("steps_between_training_updates", 1) != 1:
+        raise ValueError("optimized_execution requires an update every step")
+    return settings.optimized_execution
 
 
 def training_arm(config, hyper):
@@ -50,7 +73,11 @@ def configure(model):
     actor_cuda = model._integrated_arm in ACTOR_ARMS
     model.learner.rollout_cuda = model._integrated_arm in ROLLOUT_ARMS
     if fast:
-        model.compiler.reuse_declarations = model._integrated_arm == "registrycuda"
+        model.compiler.reuse_declarations = model._integrated_arm in REGISTRY_ARMS
+    model.actor.action_cuda = model.learner.action_cuda = model._integrated_arm in ACTION_ARMS
+    model.learner.critic_cuda = model._integrated_arm in CRITIC_ARMS
+    model.actor.prefix_cuda = model.learner.prefix_cuda = model._integrated_arm in PREFIX_ARMS
+    model.learner.actor_fit_cuda = model._integrated_arm == "actorfitcuda"
     model.actor.pack_action_draws = actor_cuda
     model.learner.actor_read_graphs = actor_cuda
     model.aligned_forecast_grid = fast
@@ -77,7 +104,13 @@ def check_identity(model, arm):
     if (
         arm != model._integrated_arm
         or model.learner.rollout_cuda != (arm in ROLLOUT_ARMS)
-        or getattr(model.compiler, "reuse_declarations", False) != (arm == "registrycuda")
+        or getattr(model.compiler, "reuse_declarations", False) != (arm in REGISTRY_ARMS)
+        or model.learner.action_cuda != (arm in ACTION_ARMS)
+        or model.actor.action_cuda != (arm in ACTION_ARMS)
+        or model.learner.critic_cuda != (arm in CRITIC_ARMS)
+        or model.learner.prefix_cuda != (arm in PREFIX_ARMS)
+        or model.actor.prefix_cuda != (arm in PREFIX_ARMS)
+        or model.learner.actor_fit_cuda != (arm == "actorfitcuda")
         or model.actor.pack_action_draws != actor_cuda
         or model.learner.actor_read_graphs != actor_cuda
         or type(model.compiler) is not (DirectFieldCompiler if fast else ComparatorCompiler)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from copy import deepcopy
 from typing import Any, Dict, List, Mapping, Optional
@@ -16,7 +17,7 @@ class Diagnostics:
             parsed = float(value)
         except (TypeError, ValueError):
             return default
-        if np.isnan(parsed) or np.isinf(parsed):
+        if not math.isfinite(parsed):
             return default
         return parsed
 
@@ -367,21 +368,17 @@ class Diagnostics:
         metrics: Dict[str, float] = {}
         per_agent = components.get("per_agent", [])
         if isinstance(per_agent, list) and per_agent:
+            rows = [row for row in per_agent if isinstance(row, Mapping)]
             numeric_keys = sorted(
                 {
                     str(key)
-                    for row in per_agent
-                    if isinstance(row, Mapping)
+                    for row in rows
                     for key, value in row.items()
                     if isinstance(value, (int, float))
                 }
             )
             for key in numeric_keys:
-                values = [
-                    self._safe_float(row.get(key), default=0.0)
-                    for row in per_agent
-                    if isinstance(row, Mapping)
-                ]
+                values = [self._safe_float(row.get(key), default=0.0) for row in rows]
                 if not values:
                     continue
                 safe_key = self._metric_safe_name(key)
@@ -419,7 +416,29 @@ class Diagnostics:
                 "per_agent": getattr(reward_fn, "last_components_by_agent", []),
                 "community": getattr(reward_fn, "last_community_components", {}),
             }
-        return deepcopy(components) if isinstance(components, Mapping) else {}
+        if not isinstance(components, Mapping):
+            return {}
+        # The scorecard returns distinct rows of scalar readings. Copy every
+        # mutable container, preserving order. Custom rewards may have nested
+        # objects or shared rows and still need deepcopy's memo.
+        if (
+            type(components) is dict
+            and components.keys() == {"per_agent", "community"}
+            and all(type(key) is str for key in components)
+            and type(components["per_agent"]) is list
+        ):
+            agents = components["per_agent"]
+            rows = [*agents, components["community"]]
+            if len(set(map(id, rows))) == len(rows) and all(
+                type(row) is dict
+                and all(type(key) is str and type(value) is float for key, value in row.items())
+                for row in rows
+            ):
+                result = components.copy()
+                result["per_agent"] = [row.copy() for row in agents]
+                result["community"] = components["community"].copy()
+                return result
+        return deepcopy(components)
 
     def _build_observation_lookup(
         self, agent_index: int, observation: List[float]

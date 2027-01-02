@@ -12,10 +12,13 @@ from algorithms.ti_marl.experiments.input_buffer import transfer_replay_inputs
 from algorithms.ti_marl.experiments.prefix_sequences import CriticSequenceGraphs
 from algorithms.ti_marl.experiments.replay_validation import ReplayValidation
 from algorithms.ti_marl.policy.joint import Choice, SiteTrace
-from tests.test_ti_marl_actor_inputs import _assert_same_bits, _recorded, device  # noqa: F401
+from tests import test_ti_marl_actor_inputs
+from tests.test_ti_marl_actor_inputs import _assert_same_bits, _recorded
 from tests.test_ti_marl_neural_replay import _model
 from tests.test_ti_marl_policy_runtime import compile_snapshot
 from tests.test_ti_marl_prefix import storage_site
+
+device = test_ti_marl_actor_inputs.device
 
 
 def test_packed_traces_preserve_site_order_across_empty_and_forced_prefixes(tmp_path, device):

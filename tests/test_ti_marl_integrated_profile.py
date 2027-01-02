@@ -47,10 +47,12 @@ def _bits(value):
     return value
 
 
-def _model(path, interfaces, ctrl, width, layers):
+def _model(path, interfaces, ctrl, width, layers, *, optimized_execution=None, seed=72203):
     cfg = agent_config(path)
     cfg.update(job={"profile": "train"}, metadata=ctrl.config["metadata"])
-    cfg["training"].update(seed=72203, steps_between_training_updates=1)
+    cfg["training"].update(seed=seed, steps_between_training_updates=1)
+    if optimized_execution is not None:
+        cfg["algorithm"]["hyperparameters"]["optimized_execution"] = optimized_execution
     cfg["algorithm"]["hyperparameters"].update(
         typed_interfaces_dir=str(interfaces),
         method_variant="V5-Choice-Critic",
@@ -246,6 +248,7 @@ def _run(path, arm, names, device, width, layers, terminate):
         graphs=rollout.get("graphs", 0),
         actor_graphs=rollout.get("actor_graphs", 0),
         density_graphs=rollout.get("density_graphs", 0),
+        replay={k: v for k, v in rollout.items() if k.startswith("replay_")},
         attempts=audit_timer.proofs["proof_attempts"],
         proofs=audit_timer.proofs["proofs_verified"],
         sampled_choices=sum(c.sampled for s in steps for t in s.traces.values() for c in t.choices),
@@ -342,16 +345,56 @@ def test_integrated_prefix(device, terminate):
         width=32,
         layers=1,
         terminate=terminate,
-        arms=("integratedref", "integrated", "actorcuda", "auditproof", "rolloutcuda", "registrycuda"),
+        arms=(
+            "integratedref",
+            "integrated",
+            "actorcuda",
+            "auditproof",
+            "rolloutcuda",
+            "registrycuda",
+            "actioncuda",
+            "criticcuda",
+            "prefixcuda",
+            "actorfitcuda",
+        ),
     )
     for arm, row in result.items():
         assert bool(row["graphs"]) == (device == "cuda" and arm != "integratedref")
         assert bool(row["actor_graphs"]) == (
-            device == "cuda" and arm in ("actorcuda", "auditproof", "rolloutcuda", "registrycuda")
+            device == "cuda"
+            and arm
+            in (
+                "actorcuda",
+                "auditproof",
+                "rolloutcuda",
+                "registrycuda",
+                "actioncuda",
+                "criticcuda",
+                "prefixcuda",
+                "actorfitcuda",
+            )
         )
-        assert bool(row["density_graphs"]) == bool(row["actor_graphs"])
-        assert row["attempts"] == row["proofs"] == (
-            4 if arm in ("auditproof", "rolloutcuda", "registrycuda") else 0
+        if arm in ("actioncuda", "criticcuda", "prefixcuda", "actorfitcuda") and device == "cuda":
+            assert row["replay"]["replay_actor_head_hits"] > 0
+        else:
+            assert bool(row["density_graphs"]) == bool(row["actor_graphs"])
+        assert (
+            row["attempts"]
+            == row["proofs"]
+            == (
+                4
+                if arm
+                in (
+                    "auditproof",
+                    "rolloutcuda",
+                    "registrycuda",
+                    "actioncuda",
+                    "criticcuda",
+                    "prefixcuda",
+                    "actorfitcuda",
+                )
+                else 0
+            )
         )
         assert row["sampled_choices"] > 0
         assert 0 < row["ppo_ms"] <= row["phases_ms"]["model_end"] <= row["total_ms"]

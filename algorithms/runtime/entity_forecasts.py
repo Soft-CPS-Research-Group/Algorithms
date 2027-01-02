@@ -144,16 +144,17 @@ def entity_deliveries(payload, names, now, step_seconds, *, method="daily_persis
             published = np.asarray(series["published_price"], dtype=bool)
             if published.shape != shape:
                 raise ValueError("Invalid published price mask")
+            published_rows = (valid & published).tolist()
+        rows = values.tolist()
+        disturbed = desc.get("disturbances_applied") is True
+        for i, j in zip(*np.nonzero(~valid)):
+            rows[i][j] = None
+            if disturbed:
+                gaps.add(names[i])
         for i, site in enumerate(names):
-            row = values[i].tolist()
-            missing = np.flatnonzero(~valid[i])
-            if missing.size and desc.get("disturbances_applied") is True:
-                gaps.add(site)
-            for j in missing:
-                row[j] = None
-            records[site][key] = row
+            records[site][key] = rows[i]
             if signal == "price_per_kwh":
-                records[site]["published_price"] = (valid[i] & published[i]).tolist()
+                records[site]["published_price"] = published_rows[i]
     for site in gaps:
         records[site] = _received_with_gaps(records[site], now)
     return records

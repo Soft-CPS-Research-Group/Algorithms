@@ -72,7 +72,11 @@ def test_episode_totals_include_unsampled_steps_and_keep_flush_separate(monkeypa
 
         monkeypatch.setattr(obj, method, measured)
 
-    audit = Mock()
+    timer = Mock()
+    timer.metrics.return_value = {"Runtime/audit_observe_calls": 2}
+    audit = Mock(
+        shared_observation=False, decision_ns=None, view=SimpleNamespace(audit_timer=timer)
+    )
     audit.before.return_value = {"sites": {}}
     monkeypatch.setattr(action_audit, "RequestedActionAudit", lambda *args: audit)
     evidence = Mock()
@@ -99,6 +103,7 @@ def test_episode_totals_include_unsampled_steps_and_keep_flush_separate(monkeypa
     (summary,) = [row for row in rows if "Episode_Duration" in row]
     if not enabled:
         assert not any(key.startswith("Runtime/") for row in rows for key in row)
+        timer.metrics.assert_not_called()
         assert "evidence" not in summary
         return
     (sample,) = [row for row in rows if "Runtime/simulator_seconds" in row]
@@ -107,6 +112,8 @@ def test_episode_totals_include_unsampled_steps_and_keep_flush_separate(monkeypa
     assert sample["Runtime/env_step_seconds"] == 3
     assert sample["Runtime/audit_before_seconds"] == 4
     assert sample["Runtime/audit_after_seconds"] == 5
+    timer.metrics.assert_called_once_with()
+    assert summary["Runtime/audit_observe_calls"] == 2
     assert summary["evidence"] == 1.0
     assert summary["Runtime/episode_steps"] == 2
     for phase, seconds in {

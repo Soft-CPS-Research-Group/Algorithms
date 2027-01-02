@@ -1,7 +1,7 @@
 """Isolate the c69c2e6 table reader on V5, keeping the original safety path."""
 
 from algorithms.comparators.operating_compiler import ComparatorCompiler
-from algorithms.comparators.rule_compiler import RuleCompiler
+from algorithms.ti_marl.experiments.observation_compiler import RuleCompiler
 
 
 class DirectObservations(RuleCompiler):

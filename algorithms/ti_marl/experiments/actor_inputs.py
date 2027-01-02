@@ -35,13 +35,16 @@ class ActorInputCache:
             or any(p.dtype != torch.float32 or p.device != device for p in actor.parameters())
         ):
             return None
-        return cls(actor.memory, device, skip_unused=actor.skip_unused_replay_prefixes)
+        obj = cls(actor.memory, device, skip_unused=actor.skip_unused_replay_prefixes)
+        obj.by_site = actor._actor_sites is not None
+        return obj
 
     def __init__(self, memory, device, *, skip_unused=False):
         self.memory = memory
         self.device = device
         self.skip_unused = skip_unused
         self.steps = {}
+        self.by_site = False
         self.token_width = memory.token.in_features
         self.domain_start = _aligned(self.token_width)
         self.previous_start = self.domain_start + 8 + memory.mode_count
@@ -95,6 +98,8 @@ class ActorInputCache:
         if packed is None:
             return None
         numbers, indices = packed
+        if self.by_site:
+            return SiteRows(self, numbers, indices)
         # The views are ephemeral. Only two dense tensors survive across epochs.
         return zip(
             numbers[:, : self.token_width].unbind(),
@@ -103,4 +108,36 @@ class ActorInputCache:
             numbers[:, -1].unbind(),
             indices.unbind(),
             strict=True,
+        )
+
+
+class SiteRows:
+    """Cursor over the existing aligned matrices, also usable by eager replay."""
+
+    def __init__(self, cache, numbers, indices):
+        self.cache = cache
+        self.numbers = numbers
+        self.indices = indices
+        self.offset = 0
+
+    def take(self, n):
+        start = self.offset
+        self.offset += n
+        return self.numbers[start : self.offset], self.indices[start : self.offset]
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.offset >= len(self.indices):
+            raise StopIteration
+        i = self.offset
+        self.offset += 1
+        data, cache = self.numbers[i], self.cache
+        return (
+            data[: cache.token_width],
+            data[cache.domain_start : cache.previous_start],
+            data[cache.previous_start : -1],
+            data[-1],
+            self.indices[i],
         )

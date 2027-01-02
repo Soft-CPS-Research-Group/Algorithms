@@ -6,8 +6,10 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 from algorithms.agents.base_agent import BaseAgent
+from algorithms.comparators.forecast_inputs import ComparatorForecastInputs
 from algorithms.comparators.nominal_forecasts import build_nominal_forecast_archive
 from algorithms.comparators.operating_compiler import ComparatorCompiler
+from algorithms.comparators.rule_compiler import DirectComparatorCompiler
 from algorithms.runtime.randomness import training_job_seed
 from algorithms.ti_marl.operational import OperatingControl
 from algorithms.ti_marl.runtime.codec import CityLearnTypedActionCodec
@@ -88,6 +90,20 @@ class ComparatorView:
     compiler_type = ComparatorCompiler
     forecast_type = ForecastInputs
 
+    @classmethod
+    def for_audit(cls, settings, model):
+        from algorithms.comparators.rule_inputs import RuleAuditView, ThesisRBC
+
+        if type(model) is ThesisRBC:
+            return RuleAuditView(settings)
+        if isinstance(model, ComparatorInterface) or getattr(model, "agent_name", None) in {
+            "NormalTargetPolicy",
+            "LocalMPC",
+            "MILP",
+        }:
+            return _IndependentComparatorAudit(settings)
+        return cls(settings)
+
     def __init__(self, settings):
         self.settings = settings
         self._attachment = None
@@ -108,6 +124,19 @@ class ComparatorView:
         self.initial_population = None
         self.reservation_error = settings.reservation_error_kw
         self.metered_export_reserve = settings.metered_export_reserve
+
+    def _new_forecast_inputs(self, seconds):
+        inputs = (
+            ComparatorForecastInputs
+            if isinstance(self.compiler, DirectComparatorCompiler)
+            else self.forecast_type
+        )
+        return inputs(
+            seconds,
+            metered_export_reserve=self.metered_export_reserve,
+            frozen_calibration=True,
+            initial_demand_kw=getattr(self, "startup_demand", None),
+        )
 
     _prepare_outlook = OperatingControl._prepare_outlook
 
@@ -168,12 +197,7 @@ class ComparatorView:
             action_space=action_space,
         )
         if calibration_changed or self.forecasts is None or self.forecasts.step_seconds != seconds:
-            self.forecasts = self.forecast_type(
-                seconds,
-                metered_export_reserve=self.metered_export_reserve,
-                frozen_calibration=True,
-                initial_demand_kw=getattr(self, "startup_demand", None),
-            )
+            self.forecasts = self._new_forecast_inputs(seconds)
 
     def snapshot_topology_state(self):
         return self._attachment, self.compiler.snapshot_state()
@@ -190,12 +214,7 @@ class ComparatorView:
         self.initial_population = None
         self.next_snapshot = self.following = None
         if self.forecasts is not None:
-            self.forecasts = self.forecast_type(
-                self.forecasts.step_seconds,
-                metered_export_reserve=self.metered_export_reserve,
-                frozen_calibration=True,
-                initial_demand_kw=getattr(self, "startup_demand", None),
-            )
+            self.forecasts = self._new_forecast_inputs(self.forecasts.step_seconds)
 
     def set_entity_observation_context(self, *, observation_payload, info=None):
         self.compiler.episode_start_time_step = (info or {}).get("episode_start_time_step", 0)
@@ -279,7 +298,7 @@ class ComparatorView:
         )
         return LocalActionBundle(site, decisions, ({"reason": str(reason), "verified": False},))
 
-    def reservation(self, agent_id, *, allow_partial_forecast_horizon=True):
+    def reservation(self, agent_id, *, allow_partial_forecast_horizon=True, audit_commands=None):
         return SiteReservation.from_snapshot(
             self.snapshot,
             agent_id,
@@ -288,10 +307,18 @@ class ComparatorView:
             reserve_programmes_in_certified_window=self.settings.reserve_programmes_in_certified_window,
             budget_seconds=self.settings.reservation_budget_seconds,
             allow_partial_forecast_horizon=allow_partial_forecast_horizon,
+            audit_commands=audit_commands,
         )
 
 
+class _IndependentComparatorAudit(ComparatorView):
+    """Use a separate compiler, service ledger and forecast history for the audit."""
+
+    compiler_type = DirectComparatorCompiler
+
+
 class ComparatorInterface(ComparatorView, BaseAgent):
+    compiler_type = DirectComparatorCompiler
     requires_entity_observation_context = True
     requires_final_pipeline_stage = True
     _use_raw_observations = True

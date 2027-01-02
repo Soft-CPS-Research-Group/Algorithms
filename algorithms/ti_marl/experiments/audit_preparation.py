@@ -3,10 +3,10 @@
 from collections import Counter
 from time import perf_counter
 
-from algorithms.comparators.rule_compiler import RuleCompiler
 from algorithms.ti_marl.experiments.direct_observations import DirectObservations
 from algorithms.ti_marl.experiments.forecast_grid import AlignedForecastInputs
 from algorithms.ti_marl.experiments.integrated import PROOF_ARMS
+from algorithms.ti_marl.experiments.observation_compiler import RuleCompiler
 from algorithms.ti_marl.experiments.observation_fields import _update_reading
 
 
@@ -45,7 +45,7 @@ class RegistryAuditCompiler(AuditCompiler):
     reuse_declarations = True
 
 
-def profiled_audit(view, settings, *, fast, proof=False, reuse_declarations=False):
+def profiled_audit(view, settings, *, fast, proof=False, reuse_declarations=False, measure=True):
     class ProfiledAudit(view):
         if fast:
             compiler_type = RegistryAuditCompiler if reuse_declarations else AuditCompiler
@@ -53,7 +53,8 @@ def profiled_audit(view, settings, *, fast, proof=False, reuse_declarations=Fals
 
         def on_episode_start(self, **kwargs):
             super().on_episode_start(**kwargs)
-            self.audit_timer = AuditTimer()
+            if measure:
+                self.audit_timer = AuditTimer()
             self._training = kwargs["training"]
 
         if proof:
@@ -66,6 +67,8 @@ def profiled_audit(view, settings, *, fast, proof=False, reuse_declarations=Fals
             def reservation_for_request(self, site, commands, witness):
                 from algorithms.ti_marl.experiments.audit_proof import reservation_for_request
 
+                if not measure:
+                    return reservation_for_request(self, site, commands, witness)
                 timer = self.audit_timer
                 timer.proofs["proof_attempts"] += 1
                 domain = timer.measure(
@@ -74,12 +77,14 @@ def profiled_audit(view, settings, *, fast, proof=False, reuse_declarations=Fals
                 timer.proofs["proofs_verified"] += int(domain.certified is not None)
                 return domain
 
-        def set_entity_observation_context(self, **kwargs):
-            return self.audit_timer.measure(
-                "observe", super().set_entity_observation_context, **kwargs
-            )
+        if measure:
 
-        def reservation(self, *args, **kwargs):
-            return self.audit_timer.measure("reservation", super().reservation, *args, **kwargs)
+            def set_entity_observation_context(self, **kwargs):
+                return self.audit_timer.measure(
+                    "observe", super().set_entity_observation_context, **kwargs
+                )
+
+            def reservation(self, *args, **kwargs):
+                return self.audit_timer.measure("reservation", super().reservation, *args, **kwargs)
 
     return ProfiledAudit(settings)

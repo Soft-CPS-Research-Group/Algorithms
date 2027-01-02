@@ -179,6 +179,7 @@ def profile_rollout(
     reverse=False,
     before_arm=None,
     pause=None,
+    arms=("auditproof", "rolloutcuda"),
 ):
     """Compare the same full or partial rollout, reporting all times in ms."""
     previous = torch.get_deterministic_debug_mode()
@@ -199,7 +200,6 @@ def profile_rollout(
             path = Path(folder)
             _, snapshot = storage_site(path / "site")
             base = ForecastInputs(900).snapshot(snapshot, {}, 0)
-            arms = ("auditproof", "rolloutcuda")
             reports, first = {}, None
             for arm in reversed(arms) if reverse else arms:
                 if before_arm:
@@ -226,12 +226,21 @@ def test_critic_rollout_and_partial_minibatch(device):
         or os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in {":4096:8", ":16:8"}
     ):
         pytest.skip("Strict CUDA workspace required")
-    reports = profile_rollout(device=device, size=7, width=32, layers=1, batch=3)
-    trial = reports["rolloutcuda"]
+    reports = profile_rollout(
+        device=device,
+        size=7,
+        width=32,
+        layers=1,
+        batch=3,
+        arms=("auditproof", "rolloutcuda", "actioncuda", "prefixcuda", "actorfitcuda"),
+    )
+    trial = reports["actioncuda"]
     assert trial["replay_sites_steps"] == trial["replay_forecasts"] == 7
     if device == "cuda":
         assert trial["replay_critic_hits"] > 0
         assert trial["replay_constraint_hits"] > 0
+        assert trial["replay_actor_head_hits"] > 0
+        assert trial["replay_critic_order_hits"] > 0
     assert trial["adam"] == reports["auditproof"]["adam"]
 
 
@@ -239,7 +248,7 @@ def test_critic_rollout_and_partial_minibatch(device):
 def test_rollout_interruption_releases_plans_and_preparation(tmp_path, phase):
     _, snap = storage_site(tmp_path / "source")
     frame = ForecastInputs(900).snapshot(snap, {}, 0)
-    model = _model(tmp_path / "model", "tm312-lab-gpu-rolloutcuda-72203")
+    model = _model(tmp_path / "model", "tm312-lab-gpu-actioncuda-72203")
     (site,) = frame.agent_ids
     traces = {site: _trace(tuple(g.group_id for g in frame.groups_for(site)), 2)}
     ppo = model.learner
@@ -258,7 +267,9 @@ def test_rollout_interruption_releases_plans_and_preparation(tmp_path, phase):
     assert len(ppo.rollout.steps) == 1
     assert ppo._actor_inputs is ppo.critic._site_inputs is None
     assert ppo.critic._sequence_graphs is ppo.actor._read_graphs is None
+    assert ppo.actor._routes is ppo.actor._head_graphs is ppo.critic._site_graphs is None
     for network in (ppo.actor, ppo.critic):
+        assert network.memory._order_graphs is None
         assert network.forecasts._replay_inputs is None
         assert not network.encoder._replay_preparation_cache
         assert getattr(network.encoder, "_rollout_graphs", None) is None

@@ -11,8 +11,8 @@ from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.runtime import action_audit
 from algorithms.runtime.step_evidence import EpisodeEvidence, audit_view_for
 from algorithms.ti_marl.experiments.audit_preparation import AuditCompiler
-from algorithms.ti_marl.experiments.observation_fields import DirectFieldCompiler
 from algorithms.ti_marl.experiments.forecast_grid import AlignedForecastInputs
+from algorithms.ti_marl.experiments.observation_fields import DirectFieldCompiler
 from algorithms.ti_marl.runtime.forecasts import ForecastInputs
 from tests.test_ti_marl_community_episodes import SyntheticCommunity, _recipe
 from tests.test_ti_marl_neural_replay import _model
@@ -202,9 +202,9 @@ def test_audit_record_evidence_and_invalidation(tmp_path, monkeypatch):
 @pytest.mark.parametrize("arm", ["integratedref", "integrated"])
 def test_meter_only_misses_contract_disagreement(arm, tmp_path, monkeypatch):
     from algorithms.ti_marl.learning.operating_reward import (
-        MissingRewardEvidence,
         OPTIONAL_TERMS,
         TERM_WEIGHTS,
+        MissingRewardEvidence,
         operating_reward,
     )
 

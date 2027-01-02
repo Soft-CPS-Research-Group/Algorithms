@@ -1216,6 +1216,15 @@ class TypedActor(nn.Module):
     ) -> Tensor:
         """Build action-conditioned contexts without using concrete asset IDs."""
 
+        if getattr(self, "action_cuda", False) and preencoded_parts is not None:
+            from algorithms.ti_marl.experiments.actor_routes import actor_group_inputs
+
+            prepared = actor_group_inputs(
+                self, requests, groups_by_request, local_latents, preencoded_parts
+            )
+            if prepared is not None:
+                return prepared.contexts(self, local_latents, preencoded_parts[1])
+
         flat_groups = [group for groups in groups_by_request for group in groups]
         if not flat_groups:
             return torch.empty((0, self.d_model), device=device)

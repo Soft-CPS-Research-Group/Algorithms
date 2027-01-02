@@ -145,3 +145,89 @@ def test_same_observations_preserve_typed_inputs_and_pre_episode_calibration(tmp
     )
     assert calibrated.outlooks[0].values[1][0] == 8
     assert calibrated.outlooks[0].calibration_error_kw == (0.25, 0.5)
+
+
+@pytest.mark.parametrize(
+    "hours,seconds,disturbed", [(24, 900, False), (24, 900, True), (2, 900, False), (2, 300, True)]
+)
+def test_comparator_forecasts_preserve_all_deliveries(tmp_path, hours, seconds, disturbed):
+    from algorithms.comparators.forecast_inputs import ComparatorForecastInputs
+
+    sites = ("Building_1", "Building_2")
+    _, base = compile_snapshot(tmp_path, buildings=sites)
+    # Retain physical access but withhold one site's policy channel.
+    base = replace(
+        base,
+        observation_parts=tuple(
+            replace(p, policy_input=False)
+            if p.owner_agent_id == sites[0] and p.observation_id == "non_shiftable_load"
+            else p
+            for p in base.observation_parts
+        ),
+    )
+    settings = {"initial_demand_kw": {sites[1]: [8.0] * 96}} if seconds == 900 else {}
+    reference, direct = [
+        cls(seconds, **settings) for cls in (ForecastInputs, ComparatorForecastInputs)
+    ]
+    for step in (0, 1, 1, 2):
+        payload = with_series(entity_payload(sites), sites, hours=hours, seconds=seconds, step=step)
+        payload["meta"]["forecast_observations"]["disturbances_applied"] = disturbed
+        forecasts = payload["forecasts"]
+        forecasts["valid"]["price_per_kwh"][0, 1] = 0
+        forecasts["valid"]["solar_kw"][1, 2:4] = 0
+        forecasts["price_per_kwh"][1, 0] = -0.0
+        rows = entity_deliveries(payload, sites, step * seconds, seconds)
+        expected, actual = [
+            src.snapshot(base, {}, step * seconds, entity_windows=rows, load_lag_steps=1)
+            for src in (reference, direct)
+        ]
+        assert actual == expected
+        for a, b in zip(actual.outlooks, expected.outlooks, strict=True):
+            for field in ("values", "policy_values"):
+                assert (
+                    np.asarray(getattr(a, field)).tobytes()
+                    == np.asarray(getattr(b, field)).tobytes()
+                )
+        assert reference.history == direct.history
+        assert reference.policy_history == direct.policy_history
+
+
+def test_comparator_forecasts_preserve_native_origins_and_restrictions():
+    from algorithms.comparators.forecast_inputs import ComparatorForecastInputs
+
+    sites = ("Building_1",)
+    payload = with_series(entity_payload(sites), sites)
+    payload["forecasts"]["valid"]["solar_kw"][0, 5] = 0
+    record = entity_deliveries(payload, sites, 900, 900)[sites[0]]
+
+    def project(cls):
+        def view():
+            return (
+                np.zeros((3, 96)),
+                np.zeros((3, 96), dtype=np.int8),
+                {(i, j): "native" for i in range(3) for j in range(8)},
+            )
+
+        physical, policy = view(), view()
+        clock, ids = cls._overlay(
+            record, 900, 1, physical, policy, visible={0, 2}, restricted={(0, 1)}, startup=4
+        )
+        return (
+            clock,
+            ids.tobytes(),
+            [(x.tobytes(), q.tobytes(), n) for x, q, n in (physical, policy)],
+        )
+
+    assert project(ForecastInputs) == project(ComparatorForecastInputs)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0])
+def test_fast_projection_still_rejects_bad_physical_deliveries(tmp_path, bad):
+    from algorithms.comparators.forecast_inputs import ComparatorForecastInputs
+
+    sites = ("Building_1",)
+    _, base = compile_snapshot(tmp_path, buildings=sites)
+    rows = entity_deliveries(with_series(entity_payload(sites), sites), sites, 0, 900)
+    rows[sites[0]]["solar_kw"][2] = bad
+    with pytest.raises(ValueError, match="Invalid forecast for solar_kw"):
+        ComparatorForecastInputs(900).snapshot(base, {}, 0, entity_windows=rows)

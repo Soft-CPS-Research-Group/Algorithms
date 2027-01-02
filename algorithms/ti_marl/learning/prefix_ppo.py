@@ -84,6 +84,10 @@ class PrefixPPO:
         self.pack_actor_inputs = False
         self.actor_read_graphs = False
         self.rollout_cuda = False
+        self.action_cuda = False
+        self.critic_cuda = False
+        self.prefix_cuda = False
+        self.actor_fit_cuda = False
         self.critic_sequence_graphs = False
         self.pack_critic_inputs = False
         self.reuse_replay_inputs = False
@@ -136,6 +140,8 @@ class PrefixPPO:
         return metrics
 
     def _update(self, *, progress_callback=None, timer=None, marks=None):
+        if self.action_cuda:
+            self.actor.release_decision_graphs()
         steps = self.rollout.steps
         if not steps:
             return {}
@@ -186,24 +192,36 @@ class PrefixPPO:
                     reports = [] if self.defer_reports and reference.is_cuda else None
                     for index in batch.tolist():
                         step, target = steps[index], targets[index]
+                        fit = None
+                        if session is not None and session.fitting is not None:
+                            fit = session.fitting.begin(step, target, len(batch))
+                        options = {} if fit is None else {"_fit":fit}
                         if not step.fits_community:
-                            values = self.critic.prefix_values(step.snapshot, step.traces)
+                            values = self.critic.prefix_values(step.snapshot, step.traces, **options)
                             base_loss = None
                         else:
                             values, base = self.critic.prefix_values(
-                                step.snapshot, step.traces, include_community=True
+                                step.snapshot, step.traces, include_community=True, **options
                             )
                             base_loss = (base - community_targets[index]).square()
-                        terms = [
-                            (value - target[site]).square().mean()
-                            for site, value in values.items()
-                            if step.traces[site].has_policy_decision
-                        ]
-                        if base_loss is not None and step.snapshot.agent_ids:
-                            terms.append(base_loss)
-                        if terms:
-                            loss = torch.stack(terms).sum()
-                            (loss / len(batch)).backward()
+                        loss = None
+                        if fit is not None and fit.ready:
+                            loss = fit.backward(base_loss)
+                        elif session is not None and session.losses is not None:
+                            loss = session.losses.loss(values, step.traces, target, base_loss)
+                        if loss is None:
+                            terms = [
+                                (value - target[site]).square().mean()
+                                for site, value in values.items()
+                                if step.traces[site].has_policy_decision
+                            ]
+                            if base_loss is not None and step.snapshot.agent_ids:
+                                terms.append(base_loss)
+                            if terms:
+                                loss = torch.stack(terms).sum()
+                        if loss is not None:
+                            if fit is None or not fit.ready:
+                                (loss / len(batch)).backward()
                             if reports is None:
                                 value_loss += float(loss.detach()) / len(steps)
                             else:

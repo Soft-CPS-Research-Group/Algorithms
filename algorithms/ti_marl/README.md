@@ -27,6 +27,12 @@ Select a row with `--set pipeline.0.hyperparameters.method_variant=NAME`. The [C
 
 Thesis variants start checkpoint initialisation with an empty on-policy rollout. A weights resume can also restore optimiser state with `restore_optimizers: true`.
 
+### Optional V5 execution optimizations
+
+For local `learned_per_site` training with the standard V5 actor, MAPPO and the set critic, set `pipeline.0.hyperparameters.optimized_execution=true`. Keep `training.steps_between_training_updates=1`. The option enables batched inputs, prefix replay and CUDA graph reuse where supported. The independent auditor checks proposed witnesses against its own observations and falls back to the full solver. Ordinary jobs retain their checkpoint format and do not collect experiment timings. Evaluation jobs and frozen stages use the ordinary path.
+
+Set `simulator.entity_encoding.batch_transfer=true` separately to group wrapper transfers. Both options default to false. Keep `require_cuda=true` when the job must fail if CUDA is unavailable.
+
 The site encoder uses the typed links from chargers to vehicle sessions and includes equipment counts and rated powers by type. When a scenario exposes the SoftCPS demand-response bundle, regenerate its interfaces to include the active request in the authorised community view. The simulator's monetary settlement for the request enters the interval reward.
 
 For confirmation, disturbances or an external Predictor, remove `forecast_observations` from the stage and configure the received archive for both the policy and audit. For archive-based experiments, `scripts/prepare_ti_marl_forecasts.py` uses each site's previous-day non-shiftable demand and absolute PV by default. To fit a separate ridge forecast for each site's two meters, pass `--meter-fit-end STEP` using an exclusive cutoff at or before the first issue. The model uses seven days of historical readings and fits its 24-hour targets strictly before the cutoff. When using `--calibration-end` with fitted forecasts, leave a separate interval after fitting for one-step forecast errors. Use the same cutoffs and initial margins for all controllers in a comparison.

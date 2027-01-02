@@ -112,6 +112,8 @@ class JointEvaluation:
 class PrefixMemory(nn.Module):
     """Attention over the ordered choices already made in one physical interval."""
 
+    _order_graphs = None
+
     def __init__(self, width: int, mode_count: int):
         super().__init__()
         self.mode_count = mode_count
@@ -125,6 +127,10 @@ class PrefixMemory(nn.Module):
     def start(self, ordered_groups: list[Tensor], context: Tensor) -> tuple[Tensor, ...]:
         if not ordered_groups:
             return (context,)
+        if self._order_graphs is not None:
+            result = self._order_graphs.start(ordered_groups, context)
+            if result is not None:
+                return result
         _, hidden = self.order_encoder(
             torch.stack(ordered_groups).unsqueeze(0), context[None, None]
         )
@@ -209,7 +215,7 @@ class ConstraintMessages(nn.Module):
         linked = adjacency.abs().sum(0)[:, None] > 0
         return to_limits, to_equipment, linked
 
-    def forward(self, contexts: Mapping[str, Tensor], limits, *, prepared=None):
+    def forward(self, contexts: Mapping[str, Tensor], limits, *, prepared=None, graphs=None):
         if not contexts or (not limits and prepared is None):
             return contexts
         keys = tuple(contexts)
@@ -224,7 +230,8 @@ class ConstraintMessages(nn.Module):
             to_limits, to_equipment, linked = self._routing(adjacency)
             tokens = self._messages(tokens, limits, to_limits, to_equipment, linked)
         else:
-            graphs = getattr(self, "_rollout_graphs", None)
+            if graphs is None:
+                graphs = getattr(self, "_rollout_graphs", None)
             result = graphs.run(tokens, prepared) if graphs is not None else None
             tokens = self._propagate(tokens, prepared) if result is None else result
         return dict(zip(keys, tokens.unbind()))
@@ -276,6 +283,12 @@ class JointActor(TypedActor):
     """Sample all modes first, fix a witness, then sample each required power."""
 
     _read_graphs = None
+    _actor_sites = None
+    _head_graphs = None
+    _decision_graphs = None
+    _routes = None
+    action_cuda = False
+    prefix_cuda = False
 
     def __init__(self, *args, variant: str, operating_bounds=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -317,13 +330,51 @@ class JointActor(TypedActor):
         device = next(self.parameters()).device
         local, parts = self._encode_actor_requests(requests, device)
         groups = [snapshot.groups_for(site) for site in snapshot.agent_ids]
-        local = local + self.forecasts(snapshot, snapshot.agent_ids) + self.site_inventory(groups)
+        prepared = None
+        if self._routes is not None:
+            prepared = self._routes.get(self, snapshot, groups, local)
+        elif self.action_cuda and type(self.memory) is PrefixMemory and not torch.is_grad_enabled():
+            from algorithms.ti_marl.experiments.actor_routes import ActorRoutes
+
+            # This decision's local routes have no lifetime beyond _contexts.
+            prepared = ActorRoutes(self).get(self, snapshot, groups, local)
+        local = local + self.forecasts(snapshot, snapshot.agent_ids)
+        if prepared is None:
+            local = local + self.site_inventory(groups)
+        else:
+            local = local + self.site_inventory(groups, prepared=prepared.inventory)
         flat = self._group_contexts_many(requests, groups, local, device, preencoded_parts=parts)
+        if (
+            self.prefix_cuda and prepared is not None and len(groups) >= 12
+            and type(self) is JointActor and type(self.memory) is PrefixMemory
+            and type(self.connections) is ConstraintMessages
+            and not self.training and not torch.is_grad_enabled() and local.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from algorithms.ti_marl.experiments.constraint_graphs import ConstraintGraphs
+
+            # Keep these addresses only for this decision, including failures.
+            stream = getattr(self._decision_graphs, "stream", None)
+            graphs = ConstraintGraphs(self.connections, inference=True, stream=stream)
+            try:
+                return self._site_contexts(snapshot, groups, local, flat, prepared, graphs)
+            finally:
+                graphs.close()
+        return self._site_contexts(snapshot, groups, local, flat, prepared)
+
+    def _site_contexts(self, snapshot, groups, local, flat, prepared, graphs=None):
         offset, result = 0, {}
         for i, (site, site_groups) in enumerate(zip(snapshot.agent_ids, groups)):
             group_context = {g.group_id: flat[offset + j] for j, g in enumerate(site_groups)}
-            limits = [limit for limit in snapshot.constraints if limit.owner_agent_id == site]
-            result[site] = local[i], self.connections(group_context, limits)
+            if prepared is None:
+                limits = [limit for limit in snapshot.constraints if limit.owner_agent_id == site]
+                result[site] = local[i], self.connections(group_context, limits)
+            elif graphs is not None:
+                result[site] = local[i], self.connections(
+                    group_context, (), prepared=prepared.connections[i], graphs=graphs
+                )
+            else:
+                result[site] = local[i], self.connections(group_context, (), prepared=prepared.connections[i])
             offset += len(site_groups)
         return result
 
@@ -331,6 +382,10 @@ class JointActor(TypedActor):
         self, group_context: Tensor, state: tuple[Tensor, ...], c: Choice, *,
         domain=None, allowed=None, validate_args=None,
     ):
+        context = self._conditioned_context(group_context, state, c, domain)
+        return self._choice_distribution(context, c, allowed, validate_args)
+
+    def _conditioned_context(self, group_context, state, c, domain):
         context = None
         if self._read_graphs is not None and domain is not None:
             context = self._read_graphs.conditioned(state, group_context, domain)
@@ -339,6 +394,9 @@ class JointActor(TypedActor):
             if domain is None:
                 domain = context.new_tensor(c.domain_features(self.memory.mode_count))
             context = self.condition(context + self.domain_context(domain))
+        return context
+
+    def _choice_distribution(self, context, c, allowed, validate_args):
         if c.stage == "mode":
             logits = self.mode_heads[c.group_type](context)
             index = list(c.allowed) if allowed is None else allowed
@@ -409,7 +467,29 @@ class JointActor(TypedActor):
         host_checks = packed and (
             getattr(self._distribution, "__func__", None) is JointActor._distribution
         )
-        if host_checks:
+        captured = None
+        if host_checks and self._decision_graphs is not None:
+            captured = self._decision_graphs.parameters(c, group_context, state)
+        if captured is not None and c.stage == "mode":
+            probabilities, logits = captured
+            idx = rng.choice(len(probabilities), p=probabilities / probabilities.sum())
+            mode = c.allowed[int(idx)]
+            parameters = tuple(logits.tolist())
+            return replace(c, mode=mode, old_log_prob=parameters[c.allowed.index(mode)],
+                           behavior_parameters=parameters)
+        if captured is not None and self.prefix_cuda and self._score is JointActor._score:
+            result = self._decision_graphs.score_power(captured, c, rng)
+            if result is not None:
+                sample, log_prob = result
+                if not 0.0 <= sample <= 1.0:
+                    strict = self._distribution(group_context, state, c)
+                    self._score(strict, c, group_context, sample=group_context.new_tensor(sample),
+                                with_entropy=False)
+                return replace(c, unit_sample=sample, fraction=c.lower + (c.upper - c.lower) * sample,
+                               old_log_prob=log_prob, behavior_parameters=captured)
+        if captured is not None:
+            dist = Beta(*group_context.new_tensor(captured).unbind(), validate_args=False)
+        elif host_checks:
             dist = self._distribution(group_context, state, c, validate_args=False)
         else:
             dist = self._distribution(group_context, state, c)
@@ -440,8 +520,11 @@ class JointActor(TypedActor):
                 return replace(c, old_log_prob=parameters[index], behavior_parameters=parameters)
         else:
             if packed and type(dist) is Beta and not dist.batch_shape:
-                pair = torch.stack((dist.concentration1, dist.concentration0))
-                parameters = tuple(pair.detach().tolist())
+                if captured is None:
+                    pair = torch.stack((dist.concentration1, dist.concentration0))
+                    parameters = tuple(pair.detach().tolist())
+                else:
+                    parameters = captured
                 if host_checks and not all(math.isfinite(v) and v > 0.0 for v in parameters):
                     dist = self._distribution(group_context, state, c)
                 raw = self._draw(dist, deterministic, rng, beta_parameters=parameters)
@@ -668,7 +751,21 @@ class JointActor(TypedActor):
                 collect_witness=audit_witnesses is not None,
             )
 
-        results = dispatch_sites(contexts, decide)
+        try:
+            if (
+                self.action_cuda and type(self) is JointActor and type(self.memory) is PrefixMemory
+                and seeds and self.domain_context.weight.is_cuda and not self.training
+                and not torch.is_grad_enabled()
+            ):
+                from algorithms.ti_marl.experiments.decision_graphs import DecisionGraphs
+
+                if self._decision_graphs is None:
+                    self._decision_graphs = DecisionGraphs(self)
+                self._decision_graphs.prepare()
+            results = dispatch_sites(contexts, decide)
+        except BaseException:
+            self.release_decision_graphs()
+            raise
         if audit_witnesses is not None:
             for site, row in zip(contexts, results, strict=True):
                 if row[4] is not None:
@@ -678,6 +775,11 @@ class JointActor(TypedActor):
             {site: row[2] for site, row in zip(contexts, results)},
             {site: row[3] for site, row in zip(contexts, results)},
         )
+
+    def release_decision_graphs(self):
+        graphs, self._decision_graphs = self._decision_graphs, None
+        if graphs is not None:
+            graphs.close()
 
     @torch.no_grad()
     def _construct_site(
@@ -774,13 +876,20 @@ class JointActor(TypedActor):
     def _replay(self, snapshot, traces, include_kl, checks=None, prepared=None):
         result = {}
         validate_args = None if checks is None else False
-        for site, (latent, contexts) in self._contexts(snapshot).items():
+        sites = self._contexts(snapshot)
+        plans = {}
+        if self._actor_sites is not None and include_kl and checks is not None:
+            plans = self._actor_sites.prepare(self, sites, traces, prepared)
+        for site, (latent, contexts) in sites.items():
             trace = traces[site]
             # Only a sampled choice reads the actor's prefix. Forced choices
             # before that read still contribute to its context and gradients.
             # Keep the full order in the GRU and leave the critic untouched.
             last_read = _last_replay_read(trace.choices, self.skip_unused_replay_prefixes)
             ordered = [contexts[g] for g in trace.order]
+            if site in plans:
+                result[site] = self._actor_sites.replay(plans[site], ordered, latent, prepared, checks)
+                continue
             state = self.memory.start(ordered, latent) if last_read >= 0 else ()
             scores = []
             for k, choice in enumerate(trace.choices):
@@ -801,11 +910,20 @@ class JointActor(TypedActor):
                     else:
                         allowed = indices[1 : 1 + len(choice.allowed)]
                         sample = indices[0] if choice.stage == "mode" else unit
-                        dist = self._distribution(
-                            group, state, choice, domain=domain, allowed=allowed,
-                            validate_args=validate_args,
-                        )
-                        if include_kl and self._read_graphs is not None and self._read_graphs.density is not None:
+                        if include_kl and self._head_graphs is not None and checks is not None:
+                            context = self._conditioned_context(group, state, choice, domain)
+                            packed_scores = self._head_graphs.score(
+                                context, choice, allowed, sample,
+                                previous_params[:len(choice.behavior_parameters)], checks,
+                            )
+                            if packed_scores is None:
+                                dist = self._choice_distribution(context, choice, allowed, validate_args)
+                        else:
+                            dist = self._distribution(
+                                group, state, choice, domain=domain, allowed=allowed,
+                                validate_args=validate_args,
+                            )
+                        if packed_scores is None and include_kl and self._read_graphs is not None and self._read_graphs.density is not None:
                             packed_scores = self._read_graphs.density.score(
                                 dist, sample, previous_params[: len(choice.behavior_parameters)],
                                 choice, checks,
@@ -851,6 +969,7 @@ class PrefixCritic(nn.Module):
 
     _sequence_graphs = None
     _site_inputs = None
+    _site_graphs = None
 
     def __init__(
         self, type_registry, *, d_model: int, relation_layers: int, centralised: bool = True, operating_bounds: bool = False
@@ -903,7 +1022,7 @@ class PrefixCritic(nn.Module):
             if TypedActor._group_part_relation(group, part) == 0
         ]
 
-    def prefix_values(self, snapshot, traces=None, *, include_community=False):
+    def prefix_values(self, snapshot, traces=None, *, include_community=False, _fit=None):
         if self.fixed_allocation:
             snapshot = fixed_allocation_view(snapshot)
         if self.charger_only:
@@ -933,6 +1052,18 @@ class PrefixCritic(nn.Module):
         else:
             queries = self.site_query(local)
         values, offset = {}, 0
+        packed_step = None
+        if self._site_graphs is not None and prepared is not None and traces is not None:
+            packed_step = self._site_graphs.packed_step(
+                self, sites, groups_by_site, prepared.connections, traces, queries
+            )
+        selected = None
+        fitting = _fit is not None and packed_step is not None
+        if fitting:
+            fit_groups = []
+        if prepared is not None and prepared.disjoint is not None:
+            picks, counts = prepared.disjoint
+            selected = iter(encoded[picks].split(counts))
         for i, site in enumerate(sites):
             groups = groups_by_site[i]
             context = {}
@@ -941,11 +1072,27 @@ class PrefixCritic(nn.Module):
                     self._part_indices(g, parts[i], offset)
                     if prepared is None else prepared.indices[i][k]
                 )
+                # Keep independent selections. Reusing an unbound row can
+                # regroup gradient additions when several groups share a type.
                 token = self.group_type.weight[self.group_index[g.group_type]]
-                if len(indices):
+                if selected is not None:
+                    rows = next(selected)
+                    if len(rows):
+                        token = token + rows.mean(0)
+                elif len(indices):
                     token = token + encoded[indices].mean(0)
                 context[g.group_id] = token
             offset += len(parts[i])
+            if fitting:
+                fit_groups.append(torch.stack(tuple(context.values())))
+                continue
+            if self._site_graphs is not None and prepared is not None and traces is not None:
+                result = self._site_graphs.values(
+                    self, context, prepared.connections[i], traces[site], queries, i, packed_step
+                )
+                if result is not None:
+                    values[site] = result
+                    continue
             if prepared is None:
                 limits = [limit for limit in snapshot.constraints if limit.owner_agent_id == site]
                 context = self.connections(context, limits)
@@ -975,6 +1122,8 @@ class PrefixCritic(nn.Module):
                 prefix_indices.append(len(states) - 1)
             prefix_values = self.value_head(torch.stack(states)).squeeze(-1)
             values[site] = prefix_values[prefix_indices]
+        if fitting:
+            values = _fit.evaluate(sites, fit_groups, prepared.connections, packed_step)
         if include_community:
             base_context = community if self.centralised else local.mean(dim=0)
             return values, self.community_reward_value(base_context).squeeze(-1)

@@ -340,6 +340,10 @@ class _OperationalBaselinePolicy(RulePolicyBase):
                     "community_import_kw": max(0.0, net),
                 }
 
+        # Resolve each connector once for priority and dispatch. A live
+        # rating can replace charger_info during dispatch, so identity of
+        # the row alone is insufficient. Never carry state across decisions.
+        self._decision_ev_readings = {} if self.prioritise_service_deadlines else None
         try:
             for agent_idx, raw_obs in enumerate(observations):
                 if getattr(self, "thesis_thresholds", None):
@@ -512,6 +516,7 @@ class _OperationalBaselinePolicy(RulePolicyBase):
 
                 actions.append(agent_actions)
         finally:
+            self._decision_ev_readings = None
             self._dispatch_budgets = {}
             self._shared_community_budget = None
 
@@ -1587,6 +1592,29 @@ class _OperationalBaselinePolicy(RulePolicyBase):
         return float("nan")
 
     def _connected_ev_context(
+        self,
+        agent_idx: int,
+        obs: np.ndarray,
+        obs_map: Mapping[str, int],
+        charger_info: Optional[ChargerInfo],
+        action_name: str,
+    ) -> Dict[str, float | bool | None]:
+        cache = getattr(self, "_decision_ev_readings", None)
+        if cache is None:
+            return self._read_ev_context(agent_idx, obs, obs_map, charger_info, action_name)
+        key = agent_idx, action_name
+        previous = cache.get(key)
+        if (
+            previous is None
+            or previous[0] is not obs
+            or previous[1] is not obs_map
+            or previous[2] is not charger_info
+        ):
+            context = self._read_ev_context(agent_idx, obs, obs_map, charger_info, action_name)
+            cache[key] = (obs, obs_map, charger_info, context)
+        return cache[key][3].copy()
+
+    def _read_ev_context(
         self,
         agent_idx: int,
         obs: np.ndarray,

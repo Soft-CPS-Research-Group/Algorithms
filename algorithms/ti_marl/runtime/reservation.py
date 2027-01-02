@@ -8,6 +8,7 @@ State and solver ownership are local to one physical site and decision.
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import replace
 from hashlib import sha256
@@ -136,6 +137,7 @@ class SiteReservation:
         envelopes=None,
         allow_partial_forecast_horizon=True,
         charging_rule_decisions=None,
+        audit_commands=None,
     ):
         deadline = monotonic() + budget_seconds
         inputs = read_site_inputs(snapshot, agent_id, step_seconds, tolerance_soc, envelopes)
@@ -165,6 +167,7 @@ class SiteReservation:
             budget_seconds=remaining,
             allow_partial_forecast_horizon=allow_partial_forecast_horizon,
             charging_rule_decisions=charging_rule_decisions,
+            audit_commands=audit_commands,
             block_offset_seconds=getattr(snapshot, "clock_seconds", snapshot.timestamp_seconds)
             % 3600.0,
         )
@@ -218,6 +221,7 @@ class SiteReservation:
         shared_ev_charge_margin=False,
         declared_modes=None,
         charging_rule_decisions=None,
+        audit_commands=None,
         _forecast_alert=None,
     ):
         if not 0 < step_seconds <= 86400 or not math.isfinite(step_seconds):
@@ -228,7 +232,11 @@ class SiteReservation:
             raise ValueError("Invalid site construction order")
         self.limits = inputs.limits
         self.notes = inputs.diagnostics
-        self.model = self.model_type(budget_seconds)
+        self._certified_request = None
+        if audit_commands is not None and self.model_type is LinearModel:
+            self.model = self.model_type(budget_seconds, defer_solver=True)
+        else:
+            self.model = self.model_type(budget_seconds)
         self.modes = {}
         self.controls = {}
         self.binary = {}
@@ -305,7 +313,8 @@ class SiteReservation:
         initial_bounds = tuple(self.model.bounds) if forecast_rows else ()
         initial_rows = len(self.model.rows)
         try:
-            self._prioritise()
+            if audit_commands is None or not self._certify_storage_request(audit_commands):
+                self._prioritise()
         except ReservationInfeasible:
             if forecast_rows and self._forecast_causes_conflict(
                 forecast_rows, initial_bounds, initial_rows
@@ -474,10 +483,12 @@ class SiteReservation:
         if len(lower) != len(upper) or any(not 0 <= lo <= hi for lo, hi in zip(lower, upper)):
             raise ReservationUnavailable(f"{unit.key}: invalid programme power envelope")
         end = start + len(lower) * unit.programme_step_seconds
-        for t, (lo, hi) in enumerate(zip(self.edges, self.edges[1:])):
-            if hi <= start or lo >= end or (t == 0 and bit is None):
-                # Running power is already included in the live net meter.
-                continue
+        # Only intersecting intervals can change either envelope. A running
+        # programme already contributes to the current measured power.
+        begin = max(int(bit is None), bisect_right(self.edges, start) - 1)
+        finish = min(self.n, bisect_left(self.edges, end))
+        for t in range(begin, finish):
+            lo, hi = self.edges[t], self.edges[t + 1]
             first = max(0, math.floor((lo - start) / unit.programme_step_seconds))
             stop = min(len(lower), math.ceil((hi - start) / unit.programme_step_seconds))
             self.programmes["import", unit.key, t][bit] = max(upper[first:stop])
@@ -497,8 +508,10 @@ class SiteReservation:
         after = self.model.var(keep * guaranteed, keep * min(b.capacity_kwh, reachable))
         self.energy[key, t + 1] = after
         balance = {after: 1.0, before: -keep}
-        _sum_terms(balance, charge, -keep * hours * b.charge_efficiency)
-        _sum_terms(balance, discharge, keep * hours / b.discharge_efficiency)
+        if charge:
+            _sum_terms(balance, charge, -keep * hours * b.charge_efficiency)
+        if discharge:
+            _sum_terms(balance, discharge, keep * hours / b.discharge_efficiency)
         self.model.row(balance, lo=0.0, hi=0.0)
         if b.discharge_reserve_kwh > 0 and discharge:
             # Even an idle battery retains its previously guaranteed energy
@@ -586,24 +599,34 @@ class SiteReservation:
         if limit.direction not in {"import", "export"}:
             raise ReservationUnavailable(f"Unknown limit direction {limit.direction}")
         sign = 1.0 if limit.direction == "import" else -1.0
+        # Bind immutable coefficients once per electrical limit. Keep the
+        # original summation order for every interval, including running loads.
+        members = []
+        for key, factor in limit.coefficients.items():
+            if key not in self.units:
+                raise ReservationUnavailable(f"Unknown member {key} of {limit.key}")
+            unit = self.units[key]
+            unknown = unit.unconfirmed_import_kw if sign > 0 else unit.unconfirmed_export_kw
+            fixed = self.charging_rule_decisions and key in self.charging_rule_decisions
+            members.append((key, factor, sign * factor, factor * unknown, unit if fixed else None))
         for t in range(self.n):
             terms = {}
             operating = 0.0
-            for key, factor in limit.coefficients.items():
-                if key not in self.units:
-                    raise ReservationUnavailable(f"Unknown member {key} of {limit.key}")
-                _sum_terms(terms, self.flow[key, t], sign * factor)
-                unit = self.units[key]
-                unknown = unit.unconfirmed_import_kw if sign > 0 else unit.unconfirmed_export_kw
-                operating += factor * unknown
-                if t and self.charging_rule_decisions and key in self.charging_rule_decisions:
-                    operating += factor * self._rule_future_adverse_kw(unit, t, sign)
-                for bit, power in self.programmes[limit.direction, key, t].items():
-                    if bit is None:
-                        operating += sign * factor * power
-                    else:
-                        terms[bit] = terms.get(bit, 0.0) + sign * factor * power
-            lo, hi = self.edges[t : t + 2]
+            for key, factor, scale, unknown_kw, fixed_unit in members:
+                flow = self.flow.get((key, t))
+                if flow:
+                    _sum_terms(terms, flow, scale)
+                operating += unknown_kw
+                if t and fixed_unit is not None:
+                    operating += factor * self._rule_future_adverse_kw(fixed_unit, t, sign)
+                programme = self.programmes.get((limit.direction, key, t))
+                if programme:
+                    for bit, power in programme.items():
+                        if bit is None:
+                            operating += scale * power
+                        else:
+                            terms[bit] = terms.get(bit, 0.0) + scale * power
+            lo, hi = self.edges[t], self.edges[t + 1]
             bound = limit.at(lo, self.block_offset)
             if t == 0 and not limit.constant:
                 # A held command can span a civil quarter even at subminute
@@ -851,7 +874,7 @@ class SiteReservation:
         return result
 
     def _energy_at(self, unit, seconds):
-        left = int(np.searchsorted(self.edges, seconds, side="right")) - 1
+        left = bisect_right(self.edges, seconds) - 1
         if seconds == self.edges[left]:
             return {self.energy[unit.key, left]: 1.0}
         # Between two boundaries the command is held constant. Apply the
@@ -1318,12 +1341,80 @@ class SiteReservation:
             "horizon_seconds": self.edges[-1],
         }
 
+    def _certify_storage_request(self, commands):
+        """Prove a single-interval storage request against the independent model.
+
+        Without service objectives, a feasible requested point also witnesses
+        feasibility before fixing the commands. Never infer feasibility from
+        the energy calculation alone or change any bounds to obtain it.
+        """
+        model = self.model
+        if (
+            self.n != 1 or not self.units or commands.keys() != self.units.keys()
+            or self.coverage or self.service_status or self.forecast_alert is not None
+            or self.rolling_service_reserve or self.shared_ev_charge_margin
+            or self.departure_margin or self.declared_modes or self.charging_rule_decisions
+            or model.loaded or self.model_type is not LinearModel
+        ):
+            return False
+        x = np.zeros(len(model.bounds))
+        hours = self.dt / 3600.0
+        for key, unit in self.units.items():
+            battery = unit.battery
+            if (battery is None or unit.deadline_seconds is not None or unit.target_kwh is not None
+                    or unit.programme_kw or not self.modes[key].keys() <= {
+                        "IDLE", "CHARGE_STATIONARY", "DISCHARGE_STATIONARY"
+                    }):
+                return False
+            mode, signed_kw = commands[key]
+            initial = self.energy[key, 0]
+            x[initial] = model.bounds[initial][0]
+            keep = (1.0 - battery.hourly_loss) ** hours
+            after = keep * x[initial]
+            if mode != "IDLE":
+                slot = key, 0, mode
+                if slot not in self.controls or not math.isfinite(signed_kw):
+                    return False
+                power = abs(signed_kw)
+                x[self.binary[slot]] = 1.0
+                x[self.controls[slot]] = power
+                if mode == "CHARGE_STATIONARY":
+                    after += keep * hours * battery.charge_efficiency * power
+                else:
+                    after -= keep * hours / battery.discharge_efficiency * power
+            elif signed_kw != 0.0:
+                return False
+            x[self.energy[key, 1]] = after
+        start = len(model.rows)
+        try:
+            self._constrain_request(commands)
+            if not model._current_problem().verify(x, strict=True):
+                return False
+            model.remaining_seconds()
+            self.witness = x
+            self._certified_request = dict(commands)
+            return True
+        except ReservationUnavailable:
+            return False
+        finally:
+            # A failed candidate must leave the *unconstrained* problem for
+            # the ordinary feasibility solve and its conflict diagnostics.
+            if self._certified_request is None:
+                del model.rows[start:]
+                del model.limits[start:]
+                model.matrix = None
+
     def check_request(self, commands):
         """Check the exact first action with all future discrete choices still free.
 
         The model is private to this audit. Add equalities, preserving every
         existing bound, including the protected service and forced-mode rows.
         """
+        if self._certified_request is not None:
+            if commands != self._certified_request:
+                raise ReservationUnavailable("Request changed after independent verification")
+            self.model.remaining_seconds()
+            return
         if commands.keys() != self.units.keys():
             raise ReservationUnavailable("Requested actions do not cover the site's equipment")
         self._constrain_request(commands)

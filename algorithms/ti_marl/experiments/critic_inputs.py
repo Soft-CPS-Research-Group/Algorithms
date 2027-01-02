@@ -15,13 +15,15 @@ class _Prepared:
     counts: torch.Tensor
     indices: tuple
     connections: tuple
+    disjoint: tuple | None
 
 
 class CriticSiteInputs:
     """Keep local routing and indices only until the fixed-credit pass ends."""
 
-    def __init__(self, critic):
+    def __init__(self, critic, *, compact=False):
         self.owner = id(critic)
+        self.compact = compact
         self.entries = {}
 
     def close(self):
@@ -47,12 +49,12 @@ class CriticSiteInputs:
         # here too, so a temporary snapshot cannot alias another cache entry.
         key = id(snapshot)
         if key not in self.entries:
-            data = self._pack(critic, snapshot, groups_by_site, parts, local)
+            data = self._pack(critic, snapshot, groups_by_site, parts, local, compact=self.compact)
             self.entries[key] = (snapshot, data)
         return self.entries[key][1]
 
     @staticmethod
-    def _pack(critic, snapshot, groups_by_site, parts, local):
+    def _pack(critic, snapshot, groups_by_site, parts, local, *, compact=False):
         limits = {}
         for limit in snapshot.constraints:
             limits.setdefault(limit.owner_agent_id, []).append(limit)
@@ -89,6 +91,11 @@ class CriticSiteInputs:
 
         packed = local.new_tensor(numbers)
         picks = torch.tensor(positions, dtype=torch.long, device=local.device)
+        disjoint = None
+        # A separate global gather for every group allocates a dense gradient
+        # per group. Only merge the gathers if no two selected rows coincide.
+        if compact and positions and len(set(positions)) == len(positions):
+            disjoint = picks, tuple(s.stop - s.start for site in selections for s in site)
 
         def matrix(span):
             section, rows = span
@@ -105,4 +112,5 @@ class CriticSiteInputs:
             counts=matrix(counts)[0],
             indices=tuple(tuple(picks[s] for s in site) for site in selections),
             connections=tuple(map(prepare_route, routes)),
+            disjoint=disjoint,
         )

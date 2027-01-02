@@ -220,6 +220,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         self.model = model
 
         entity_encoding_cfg = simulator_cfg.get("entity_encoding", {}) or {}
+        self._batch_entity_transfer = entity_encoding_cfg.get("batch_transfer") is True
         default_entity_encoding_enabled = self._entity_interface_mode
         self._entity_encoding_enabled = bool(
             entity_encoding_cfg.get("enabled", default_entity_encoding_enabled)
@@ -567,6 +568,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             clip=self._entity_encoding_clip,
             encoding_profile=self._entity_encoding_profile,
         )
+        self._entity_adapter.batch_entity_transfer = self._batch_entity_transfer
 
     def _apply_entity_layout(
         self,
@@ -575,6 +577,7 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         *,
         model_observations: bool = False,
         attach_model: bool = True,
+        rollback_state: Optional[Mapping[str, Any]] = None,
     ) -> List[np.ndarray]:
         if not self._entity_interface_mode or self._entity_adapter is None:
             return []
@@ -583,9 +586,13 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
         candidate_topology_change = force_attach or self._entity_adapter.needs_rebuild(
             observation_payload
         )
-        previous_layout_state = (
-            self._snapshot_entity_layout_state() if candidate_topology_change else None
-        )
+        previous_layout_state = None
+        if candidate_topology_change:
+            previous_layout_state = (
+                rollback_state
+                if rollback_state is not None
+                else self._snapshot_entity_layout_state()
+            )
         model_topology_snapshot = None
         restore_model_topology = None
         try:
@@ -1042,6 +1049,9 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                 clip=self._entity_encoding_clip,
                 encoding_profile=profile,
             )
+            self._entity_profile_adapters[
+                profile
+            ].batch_entity_transfer = self._batch_entity_transfer
 
     def _encode_profiled_observations(
         self,
@@ -1058,6 +1068,11 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
             return self._profiled_observation_cache_value
         encoded: Dict[str, List[np.ndarray]] = {}
         for profile, adapter in self._entity_profile_adapters.items():
+            if isinstance(adapter, EntityContractAdapter):
+                packed = adapter.normalize_batch(observations, self.observation_space)
+                if packed is not None:
+                    encoded[profile] = packed
+                    continue
             encoded[profile] = [
                 adapter.normalize_observation(
                     agent_index=index,
@@ -1271,6 +1286,15 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                 f"Action agent count mismatch: predicted={len(actions)}, expected={len(bounds)}"
             )
         policy = self.config.get("simulator", {}).get("action_policy", "clip")
+        if (
+            getattr(self, "_batch_entity_transfer", False)
+            and self._entity_interface_mode
+            and len(actions) > 1
+            and type(actions) is list
+        ):
+            packed = self._clip_finite_rows(actions, bounds)
+            if packed is not None:
+                return packed
         result = []
         for index, (raw, (low, high)) in enumerate(zip(actions, bounds)):
             values = np.asarray(raw, dtype=np.float64)
@@ -1292,6 +1316,31 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
                 )
             result.append(clipped.tolist())
         return result
+
+    @staticmethod
+    def _clip_finite_rows(actions, bounds):
+        """Validate all ordinary rows together. Keep ordered diagnostics for exceptions."""
+        values, spans = [], []
+        for row, (lower, upper) in zip(actions, bounds, strict=True):
+            if (
+                type(row) is not list
+                or lower.shape != (len(row),)
+                or upper.shape != lower.shape
+                or any(type(x) is not float for x in row)
+            ):
+                return None
+            start = len(values)
+            values.extend(row)
+            spans.append(slice(start, len(values)))
+        flat = np.asarray(values, dtype=np.float64)
+        if not np.isfinite(flat).all():
+            return None
+        low, high = zip(*bounds)
+        # Use the live limits and retain np.clip's treatment of signed zero.
+        clipped = np.clip(flat, np.concatenate(low), np.concatenate(high))
+        if not np.array_equal(flat, clipped):
+            return None
+        return [clipped[span].tolist() for span in spans]
 
     def _get_action_bounds_cache(self) -> List[tuple[np.ndarray, np.ndarray]]:
         cached = getattr(self, "_action_bounds_cache", None)
@@ -1545,6 +1594,10 @@ class SimulationController(ResourceLifecycle, Diagnostics, RLC):
 
     def get_all_encoded_observations(self, observations: List[List[float]]) -> List[np.ndarray]:
         """Optimized version without joblib for better performance."""
+        if self._entity_interface_mode and isinstance(self._entity_adapter, EntityContractAdapter):
+            packed = self._entity_adapter.normalize_batch(observations, self.observation_space)
+            if packed is not None:
+                return packed
         return [self.get_encoded_observations(idx, obs) for idx, obs in enumerate(observations)]
 
     def describe_environment(self) -> dict:

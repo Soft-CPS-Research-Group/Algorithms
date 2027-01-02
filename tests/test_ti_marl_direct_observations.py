@@ -1,6 +1,7 @@
 """Check the TI-MARL table reader against the original V5 observation pathway."""
 from types import SimpleNamespace
 from unittest.mock import patch
+
 import numpy as np
 import torch
 
@@ -8,10 +9,10 @@ from algorithms.comparators.interface import ComparatorView
 from algorithms.comparators.operating_compiler import ComparatorCompiler
 from algorithms.runtime.step_evidence import audit_view_for
 from algorithms.ti_marl.experiments.direct_observations import DirectObservations
-from tests.test_ti_marl_step_cost import controller
 from algorithms.ti_marl.runtime.adapters import SimulatorAdapter
 from tests.test_ti_marl_policy_runtime import attach_agent
-from tests.ti_marl_fixtures import entity_payload, with_series, stuck_sensor_status
+from tests.test_ti_marl_step_cost import controller
+from tests.ti_marl_fixtures import entity_payload, stuck_sensor_status, with_series
 
 
 def test_separate_compiler_and_audit(tmp_path):

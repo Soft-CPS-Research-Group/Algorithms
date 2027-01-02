@@ -23,6 +23,7 @@ from algorithms.runtime.randomness import training_job_seed
 from algorithms.ti_marl.compiler.compiler import TypedInterfaceCompiler
 from algorithms.ti_marl.contracts.compatibility import CompatibilitySignature
 from algorithms.ti_marl.contracts.models import LocalActionBundle, TypedTransition, canonical_value
+from algorithms.ti_marl.experiments.integrated import ACTION_ARMS, PROOF_ARMS
 from algorithms.ti_marl.learning.behavior_cloning import (
     TypedBehaviorCloningWarmStart,
 )
@@ -54,7 +55,7 @@ if TYPE_CHECKING:
 
 _TIMING_TRIAL_NAME = (
     r"tm312-lab-gpu-(timing|reuse|boundary|audit|neural|tablesref|tables|tableaudit|"
-    r"integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda)-(7220[34])"
+    r"integratedref|integrated|actorcuda|auditproof|rolloutcuda|registrycuda|actioncuda|criticcuda|prefixcuda|actorfitcuda)-(7220[34])"
 )
 
 
@@ -173,9 +174,16 @@ class TypedController(BaseAgent):
                 from algorithms.ti_marl.experiments.direct_observations import DirectObservations
 
                 compiler_class = DirectObservations
-        from algorithms.ti_marl.experiments.integrated import FAST_ARMS, training_arm
+        from algorithms.ti_marl.experiments.integrated import (
+            FAST_ARMS,
+            optimized_training,
+            training_arm,
+        )
 
-        self._integrated_arm = training_arm(config, hyper)
+        self._optimized_execution = optimized_training(config, hyper)
+        self._integrated_arm = (
+            "actorfitcuda" if self._optimized_execution else training_arm(config, hyper)
+        )
         self._integrated_fast = self._integrated_arm in FAST_ARMS
         if self._integrated_fast:
             from algorithms.ti_marl.experiments.observation_fields import DirectFieldCompiler
@@ -870,6 +878,8 @@ class TypedController(BaseAgent):
         }
 
     def restore_topology_state(self, snapshot: Mapping[str, Any]) -> None:
+        if self._integrated_arm in ACTION_ARMS:
+            self.actor.release_decision_graphs()
         self.compiler.restore_state(snapshot["compiler"])
         self._building_names = tuple(snapshot["building_names"])
         self.codec.__dict__.clear()
@@ -1023,7 +1033,7 @@ class TypedController(BaseAgent):
         if self.group_critic is not None:
             self.group_critic.eval()
         actor_options = {}
-        if self._integrated_arm in ("auditproof", "rolloutcuda", "registrycuda") and not deterministic:
+        if self._integrated_arm in PROOF_ARMS and not deterministic:
             actor_options["audit_witnesses"] = {}
         if self.thesis_method:
             actor_options["decision_deadline"] = self._decision_deadline
@@ -1064,6 +1074,10 @@ class TypedController(BaseAgent):
         else:
             final_bundles = self.projector.project(self._current_snapshot, raw_bundles)
             self.projector.assert_feasible(self._current_snapshot, final_bundles)
+        if self._integrated_arm in ACTION_ARMS:
+            from algorithms.ti_marl.experiments.snapshot_json import prepare_snapshot
+
+            prepare_snapshot(self._current_snapshot)
         typed_commands = self.command_builder.build(
             self._current_snapshot,
             final_bundles,
@@ -1618,6 +1632,11 @@ class TypedController(BaseAgent):
         removed: set[str],
     ) -> None:
         bootstrap = set(current.agent_ids) & set(following.agent_ids) - removed
+        if self._integrated_arm in ACTION_ARMS:
+            from algorithms.ti_marl.experiments.snapshot_json import prepare_snapshot
+
+            prepare_snapshot(current)
+            prepare_snapshot(following)
         typed_transition = TypedTransition(
             snapshot_hash=current.snapshot_hash,
             next_snapshot_hash=following.snapshot_hash,
@@ -1667,6 +1686,8 @@ class TypedController(BaseAgent):
         self._pending = None
 
     def on_episode_end(self, *, episode: int, training: bool) -> None:
+        if self._integrated_arm in ACTION_ARMS:
+            self.actor.release_decision_graphs()
         if (
             self.behavior_cloning is not None
             and training
@@ -1711,9 +1732,11 @@ class TypedController(BaseAgent):
         self._training_progress_callback = callback
 
     def on_episode_start(self, *, episode: int, training: bool) -> None:
+        if self._integrated_arm in ACTION_ARMS:
+            self.actor.release_decision_graphs()
         self._current_episode = int(episode)
         self._current_episode_is_training = bool(training)
-        if self._integrated_arm:
+        if self._integrated_arm and not self._optimized_execution:
             from algorithms.ti_marl.experiments.ppo_timing import PhaseTimer
 
             self.learner.phase_timer = PhaseTimer(self.device) if training else None
@@ -1788,7 +1811,10 @@ class TypedController(BaseAgent):
         }
         name = (self.config.get("metadata") or {}).get("run_name") or ""
         timed = re.fullmatch(_TIMING_TRIAL_NAME, name)
-        if self._integrated_arm and not timed:
+        if self._optimized_execution:
+            if timed:
+                raise ValueError("Optimized jobs cannot save timing checkpoints")
+        elif self._integrated_arm and not timed:
             raise ValueError("Missing integrated timing identity")
         if timed:
             arm, seed = timed[1], training_job_seed(self.config)
@@ -1825,6 +1851,8 @@ class TypedController(BaseAgent):
         return str(path)
 
     def load_checkpoint(self, checkpoint_path: str) -> None:
+        if self._integrated_arm in ACTION_ARMS:
+            self.actor.release_decision_graphs()
         path = Path(checkpoint_path)
         if path.is_dir():
             path = path / "latest_checkpoint.pth"

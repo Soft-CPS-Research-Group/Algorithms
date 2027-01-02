@@ -34,6 +34,18 @@ class ReplayValidation:
             if sample is not None:
                 self.samples.append(sample)
 
+    def record_head(self, mode, current, previous, sample):
+        """Record owned replay outputs, preserving the original validation order."""
+        if mode:
+            self.logits.extend((current, previous))
+            self.indices[current.numel()].append(sample)
+        else:
+            a, b = current.unbind()
+            pa, pb = previous.unbind()
+            self.alphas.extend((a, pa))
+            self.betas.extend((b, pb))
+            self.samples.append(sample)
+
     @torch.no_grad()
     def valid(self) -> bool:
         if not self.scalar_inputs:
